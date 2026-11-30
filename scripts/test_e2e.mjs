@@ -2257,6 +2257,456 @@ try {
     }
   });
 
+  // 31. 回归测试：90s 无变化心跳不得截断 4.5~6 分钟官方刷新周期内的历史未结算记录（3P 零误报 + Gemini 多人公平分摊 + 零全表扫描）
+  await test("billing:no-change-90s-snapshots-never-truncate-unsettled-usage-window", async () => {
+    let t = Date.parse("2026-11-29T10:00:00Z");
+    const dbLag = new DatabaseSync(":memory:");
+    const storeLag = new LedgerStore(wrapNodeSqliteAdapter(dbLag), { nowFn: () => t });
+    await storeLag.ensureSchema(SCHEMA_SQL);
+    await storeLag.updateSettings({
+      ledger_mode: "prepaid",
+      gemini_fen_per_weekly_pct: 100,
+      third_party_fen_per_weekly_pct: 180,
+      blackhole_min_single_drop_pct: 0.5,
+      blackhole_warn_missing_pct: 5.0,
+    });
+    const d0 = await storeLag.getAdminDashboard(t);
+    const own = d0.members.find((m) => m.role === "owner");
+    const memA = await storeLag.createMember({ name: "成员甲", initialBalanceFen: 2000 });
+    const memB = await storeLag.createMember({ name: "成员乙", initialBalanceFen: 2000 });
+    await storeLag.confirmMemberRules(memA.member_token);
+    await storeLag.confirmMemberRules(memB.member_token);
+
+    // 验证 settleWeeklyDrop 核心查询命中 idx_usage_reports_unsettled（零全表扫描）
+    const settlePlan = dbLag
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT u.id, u.member_id, m.role, u.weighted_units
+           FROM usage_reports u
+           JOIN members m ON m.id = u.member_id
+          WHERE u.pool_key = ?
+            AND u.settled_snapshot_id IS NULL
+            AND u.slice_start_ms >= ?
+            AND u.slice_start_ms <= ?`
+      )
+      .all("3p", t - 7 * 24 * 3600 * 1000, t);
+    const settlePlanText = settlePlan.map((r) => String(r.detail || "")).join(" | ");
+    assert.ok(!/\bSCAN\s+usage_reports\b/i.test(settlePlanText), `settleWeeklyDrop 不得全表扫描 usage_reports: ${settlePlanText}`);
+    assert.ok(/idx_usage_reports_unsettled/i.test(settlePlanText), `settleWeeklyDrop 必须命中 idx_usage_reports_unsettled: ${settlePlanText}`);
+
+    const resetGem = "2026-12-03T07:02:12Z";
+    const reset3p = "2026-12-02T18:32:03Z";
+
+    // 1) 基线快照：Gemini 50.0%，3P 10.0%
+    await storeLag.ingestHeartbeat(own.memberToken, {
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 50.0, resetAt: resetGem, capturedAtMs: t },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 10.0, resetAt: reset3p, capturedAtMs: t },
+      ],
+    });
+
+    // 2) 模拟真实场景：官方 4.5 分钟才刷新一次水位，中间两次 90s 心跳水位无变化
+    //    t+60s: 组长跑 4 步 Claude（总计 ~800k 等效单位），成员甲跑 1 步 Gemini（100k 等效单位）
+    t += 60_000;
+    await storeLag.ingestHeartbeat(own.memberToken, {
+      usageEvents: [
+        { id: "c3p:s1", modelName: "claude-opus-5-5-high", uncachedInputTokens: 20000, cacheReadTokens: 400000, outputTokens: 15000, timestampMs: t - 30_000 },
+        { id: "c3p:s2", modelName: "claude-opus-5-5-high", uncachedInputTokens: 20000, cacheReadTokens: 400000, outputTokens: 15000, timestampMs: t - 10_000 },
+      ],
+    });
+    await storeLag.ingestHeartbeat(memA.member_token, {
+      usageEvents: [
+        { id: "ga:s1", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 60000, outputTokens: 10000, timestampMs: t - 5000 }, // 100k wu
+      ],
+    });
+
+    //    t+90s: 第一次无变化心跳（50.0% / 10.0%）
+    t += 30_000;
+    await storeLag.ingestHeartbeat(own.memberToken, {
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 50.0, resetAt: resetGem, capturedAtMs: t },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 10.0, resetAt: reset3p, capturedAtMs: t },
+      ],
+    });
+
+    //    t+150s: 组长再跑 2 步 Claude，成员乙跑 1 步 Gemini（100k 等效单位）
+    t += 60_000;
+    await storeLag.ingestHeartbeat(own.memberToken, {
+      usageEvents: [
+        { id: "c3p:s3", modelName: "claude-opus-5-5-high", uncachedInputTokens: 20000, cacheReadTokens: 400000, outputTokens: 15000, timestampMs: t - 15_000 },
+        { id: "c3p:s4", modelName: "claude-opus-5-5-high", uncachedInputTokens: 20000, cacheReadTokens: 400000, outputTokens: 15000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeLag.ingestHeartbeat(memB.member_token, {
+      usageEvents: [
+        { id: "gb:s1", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 60000, outputTokens: 10000, timestampMs: t - 5000 }, // 100k wu
+      ],
+    });
+
+    //    t+180s: 第二次无变化心跳（50.0% / 10.0%）
+    t += 30_000;
+    await storeLag.ingestHeartbeat(own.memberToken, {
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 50.0, resetAt: resetGem, capturedAtMs: t },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 10.0, resetAt: reset3p, capturedAtMs: t },
+      ],
+    });
+
+    //    t+240s: 组长跑 1 步轻量 Claude（仅 80k 等效单位，若旧 Bug 丢掉前 4 步就会卡死防背锅上限！）+ 1 步 Gemini（200k 等效单位）
+    t += 60_000;
+    await storeLag.ingestHeartbeat(own.memberToken, {
+      usageEvents: [
+        { id: "c3p:s5", modelName: "claude-opus-5-5-high", uncachedInputTokens: 5000, cacheReadTokens: 300000, outputTokens: 1250, timestampMs: t - 5000 },
+        { id: "go:s1", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 120000, outputTokens: 20000, timestampMs: t - 5000 }, // 200k wu
+      ],
+    });
+
+    //    t+270s (4.5min): 官方水位终于刷新！Gemini 50% -> 48% (-2%)，3P 10% -> 5% (-5%)
+    t += 30_000;
+    await storeLag.ingestHeartbeat(own.memberToken, {
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 48.0, resetAt: resetGem, capturedAtMs: t },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 5.0, resetAt: reset3p, capturedAtMs: t },
+      ],
+    });
+
+    // 3) 模拟收尾空窗：组长在 t+300s 跑完最后 2 步 Claude 后停手，官方在 t+540s（经历 2 次无变化心跳后）才把最后 5% 扣到 0%
+    t += 30_000;
+    await storeLag.ingestHeartbeat(own.memberToken, {
+      usageEvents: [
+        { id: "c3p:s6", modelName: "claude-opus-5-5-high", uncachedInputTokens: 20000, cacheReadTokens: 400000, outputTokens: 20000, timestampMs: t - 10_000 },
+        { id: "c3p:s7", modelName: "claude-opus-5-5-high", uncachedInputTokens: 20000, cacheReadTokens: 400000, outputTokens: 20000, timestampMs: t - 2000 },
+      ],
+    });
+    for (let i = 0; i < 2; i++) {
+      t += 90_000;
+      await storeLag.ingestHeartbeat(own.memberToken, {
+        quotaSnapshots: [{ poolKey: "3p", windowKey: "weekly", remainingPct: 5.0, resetAt: reset3p, capturedAtMs: t }],
+      });
+    }
+    t += 90_000; // 官方收尾掉量 5.0% -> 0.0%
+    await storeLag.ingestHeartbeat(own.memberToken, {
+      quotaSnapshots: [{ poolKey: "3p", windowKey: "weekly", remainingPct: 0.0, resetAt: reset3p, capturedAtMs: t }],
+    });
+
+    const dashFinal = await storeLag.getAdminDashboard(t);
+    const ownAfter = dashFinal.members.find((m) => m.id === own.id);
+    const memAAfter = dashFinal.members.find((m) => m.id === memA.id);
+    const memBAfter = dashFinal.members.find((m) => m.id === memB.id);
+
+    assert.equal(ownAfter.week.thirdPartyPct, 10.0, "3P 全部 10.0% 真实消耗必须 100% 归入组长，绝不得被无变化心跳截断");
+    assert.equal(
+      dashFinal.alerts.filter((a) => a.kind.startsWith("blackhole")).length,
+      0,
+      "真实完整上报的消耗历经多次 90s 无变化心跳后绝不得误报黑洞预警"
+    );
+    assert.equal(memAAfter.week.geminiPct, 0.5, "成员甲在 3 分钟前的 Gemini 用量必须准确分摊 25%（0.5%）");
+    assert.equal(memBAfter.week.geminiPct, 0.5, "成员乙在 2 分钟前的 Gemini 用量必须准确分摊 25%（0.5%）");
+    assert.equal(ownAfter.week.geminiPct, 1.0, "组长的 Gemini 用量应分摊 50%（1.0%）");
+
+    const unsettledCnt = await storeLag.db.first("SELECT COUNT(*) AS cnt FROM usage_reports WHERE settled_snapshot_id IS NULL");
+    assert.equal(Number(unsettledCnt.cnt), 0, "所有已覆盖的 3P 与 Gemini 记录均须完成结账，零滞留孤儿行");
+  });
+
+  // 32. D1 读耗压降核心验证：预汇总表（usage_slice_rollups / member_week_totals）精确对齐、幂等重放、跨切片边界毫秒精确与 v161->v162 并发回填
+  await test("perf:d1-materialized-rollups-parity-idempotency-boundary-and-upgrade-backfill", async () => {
+    let t = Date.parse("2026-11-30T10:02:30Z"); // 刻意选在 5 分钟切片 [10:00, 10:05) 正中，测试跨切片边界
+    const dbR = new DatabaseSync(":memory:");
+    const storeR = new LedgerStore(wrapNodeSqliteAdapter(dbR), { nowFn: () => t });
+    await storeR.ensureSchema(SCHEMA_SQL);
+    await storeR.updateSettings({
+      ledger_mode: "prepaid",
+      restrict_3p_for_members: true,
+      gemini_fen_per_weekly_pct: 100,
+      third_party_fen_per_weekly_pct: 180,
+    });
+
+    // 1) EXPLAIN QUERY PLAN 验证所有新预汇总查询 100% 走主键索引 SEARCH、零 SCAN
+    const rollupPlans = [
+      {
+        label: "recent5hRollups",
+        sql: `SELECT member_id, pool_key, SUM(weighted_units) AS total_units, SUM(request_count) AS reqs
+                FROM usage_slice_rollups
+               WHERE pool_key IN ('gemini', '3p') AND slice_start_ms > ?
+               GROUP BY +member_id, +pool_key`,
+        params: [t - 5 * 3600 * 1000],
+      },
+      {
+        label: "recent5hBoundarySlice",
+        sql: `SELECT member_id, pool_key, SUM(weighted_units) AS total_units, SUM(request_count) AS reqs
+                FROM usage_reports
+               WHERE slice_start_ms = ? AND pool_key IN ('gemini', '3p')
+                 AND (CASE WHEN event_ts_ms > 0 THEN event_ts_ms ELSE slice_start_ms END) >= ?
+               GROUP BY +member_id, +pool_key`,
+        params: [Math.floor((t - 5 * 3600 * 1000) / 300_000) * 300_000, t - 5 * 3600 * 1000],
+      },
+      {
+        label: "cycle3pRollups",
+        sql: `SELECT member_id, SUM(request_count) AS reqs
+                FROM usage_slice_rollups
+               WHERE pool_key = '3p' AND slice_start_ms > ?
+               GROUP BY +member_id`,
+        params: [t - 7 * 24 * 3600 * 1000],
+      },
+      {
+        label: "memberWeekTotals",
+        sql: `SELECT member_id, pool_key, attributed_pct, charge_fen, weighted_units
+                FROM member_week_totals
+               WHERE (pool_key = 'gemini' AND week_bucket = ?) OR (pool_key = '3p' AND week_bucket = ?)`,
+        params: ["rst_2026-12-03T15:02:00Z", "rst_2026-12-03T02:32:00Z"],
+      },
+    ];
+    for (const q of rollupPlans) {
+      const planRows = dbR.prepare(`EXPLAIN QUERY PLAN ${q.sql}`).all(...q.params);
+      const detailText = planRows.map((r) => String(r.detail || "")).join(" | ");
+      assert.ok(!/\bSCAN\s+(usage_slice_rollups|member_week_totals|usage_reports)\b/i.test(detailText), `${q.label} 不得全表扫描: ${detailText}`);
+      assert.ok(/\bSEARCH\b/i.test(detailText), `${q.label} 必须命中主键/索引 SEARCH: ${detailText}`);
+    }
+
+    const d0 = await storeR.getAdminDashboard(t);
+    const own = d0.members.find((m) => m.role === "owner");
+    const memA = await storeR.createMember({ name: "组员甲", initialBalanceFen: 5000 });
+    await storeR.confirmMemberRules(memA.member_token);
+
+    // 2) 边界毫秒精度测试：5 小时截断点为 05:02:30Z，同处 [05:00, 05:05) 切片内：
+    //    - 05:01:00Z（截断点前 90s）必须被排除；
+    //    - 05:03:00Z（截断点后 30s）必须被计入；
+    //    - 08:10:00Z（后续完整切片内多条事件）走 usage_slice_rollups 汇总
+    const resetGem = "2026-12-07T10:02:30Z";
+    const reset3p = "2026-12-07T06:02:30Z"; // 本 3P 周期起点 = 2026-11-30T06:02:30Z（落在 [06:00, 06:05) 中间）
+    const evsOwner = [
+      { id: "o_before_5h", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 900000, outputTokens: 100000, timestampMs: Date.parse("2026-11-30T05:01:00Z") },
+      { id: "o_after_5h", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 60000, outputTokens: 10000, timestampMs: Date.parse("2026-11-30T05:03:00Z") }, // 100k wu
+      { id: "o_full_1", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 60000, outputTokens: 10000, timestampMs: Date.parse("2026-11-30T08:10:10Z") },   // 100k wu
+      { id: "o_full_2", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 60000, outputTokens: 10000, timestampMs: Date.parse("2026-11-30T08:12:40Z") },   // 100k wu (同切片)
+    ];
+    const evsMemA = [
+      { id: "a_full_1", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 60000, outputTokens: 10000, timestampMs: Date.parse("2026-11-30T08:11:00Z") },   // 100k wu
+      // 3P 边界测试：06:01:00Z 在本 3P 周期起点前，不得算本周期 3P 违规！
+      { id: "a_3p_old_cycle", modelName: "claude-opus-5-5-high", uncachedInputTokens: 10000, outputTokens: 1000, timestampMs: Date.parse("2026-11-30T06:01:00Z") },
+    ];
+
+    // 首次提交 + 模拟网络抖动重复提交完全相同的批次（验证幂等不双算！）
+    await storeR.ingestHeartbeat(own.memberToken, {
+      usageEvents: evsOwner,
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 90.0, resetAt: resetGem, capturedAtMs: t - 120_000 },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 80.0, resetAt: reset3p, capturedAtMs: t - 120_000 },
+      ],
+    });
+    await storeR.ingestHeartbeat(own.memberToken, { usageEvents: evsOwner }); // 重复重放
+    await storeR.ingestHeartbeat(memA.member_token, { usageEvents: evsMemA });
+    await storeR.ingestHeartbeat(memA.member_token, { usageEvents: evsMemA }); // 重复重放
+
+    // 触发 3 次连续周掉量（每次 -1%），验证 member_week_totals 多次累加与 slice_allocations 完全一致
+    for (let step = 1; step <= 3; step++) {
+      t += 60_000;
+      await storeR.ingestHeartbeat(own.memberToken, {
+        usageEvents: [
+          { id: `o_drop_${step}_1`, modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 60000, outputTokens: 10000, timestampMs: t - 5000 },
+          { id: `o_drop_${step}_2`, modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 60000, outputTokens: 10000, timestampMs: t - 2000 },
+        ],
+      });
+      await storeR.ingestHeartbeat(memA.member_token, {
+        usageEvents: [
+          { id: `a_drop_${step}_1`, modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 120000, outputTokens: 20000, timestampMs: t - 3000 },
+        ],
+      });
+      await storeR.ingestHeartbeat(own.memberToken, {
+        quotaSnapshots: [
+          { poolKey: "gemini", windowKey: "weekly", remainingPct: 90.0 - step * 1.0, resetAt: resetGem, capturedAtMs: t },
+        ],
+      });
+    }
+
+    // 对比 member_week_totals 与 slice_allocations 原始 SUM：必须完全一致，且每人每池仅占 1 行！
+    const mwtCnt = await storeR.db.first("SELECT COUNT(*) AS cnt FROM member_week_totals");
+    const allocCnt = await storeR.db.first("SELECT COUNT(*) AS cnt FROM slice_allocations");
+    assert.equal(Number(mwtCnt.cnt), 2, "2 位成员在 gemini 池的周期总计表只能有 2 行");
+    assert.equal(Number(allocCnt.cnt), 6, "3 次掉量 × 2 人应产生 6 条明细，但总计表仍恒为 2 行");
+
+    const selfA = await storeR.getMemberSelfView(memA.id, t);
+    const rawSumA = await storeR.db.first(
+      "SELECT SUM(attributed_pct) AS pct, SUM(charge_fen) AS fen FROM slice_allocations WHERE member_id = ? AND pool_key = 'gemini'",
+      [memA.id]
+    );
+    assert.equal(selfA.weekSummary.geminiPct, Math.round(Number(rawSumA.pct) * 100) / 100, "member_week_totals 百分比必须与明细求和完全一致");
+    assert.equal(selfA.weekSummary.geminiChargeFen, Math.round(Number(rawSumA.fen)), "member_week_totals 扣费金额必须与明细求和完全一致");
+    assert.equal(selfA.usageRules.poolRestriction.thirdPartyViolated, false, "落在 3P 新周期边界前 90s 的旧 3P 记录绝不得误判为本周期 3P 违规");
+    assert.equal(selfA.peers.find((p) => p.isSelf)?.poolViolated, false, "peers 列表同理不得误判边界前旧 3P 记录");
+
+    // 紧接着补入一条落在 3P 新周期边界后 30s（同处 [06:00, 06:05) 切片内）的真实 3P 记录 -> 必须立刻精准触发违规！
+    await storeR.ingestHeartbeat(memA.member_token, {
+      usageEvents: [
+        { id: "a_3p_new_cycle", modelName: "claude-opus-5-5-high", uncachedInputTokens: 10000, outputTokens: 1000, timestampMs: Date.parse("2026-11-30T06:03:00Z") },
+      ],
+    });
+    const selfAAfter3p = await storeR.getMemberSelfView(memA.id, t);
+    assert.equal(selfAAfter3p.usageRules.poolRestriction.thirdPartyViolated, true, "边界后 30s 的本周期 3P 记录必须精准识别为违规");
+    assert.equal(selfAAfter3p.usageRules.poolRestriction.recent3pRequests, 1, "同切片内仅计入边界后 1 次请求，不混入边界前 1 次旧请求");
+    assert.equal(selfAAfter3p.peers.find((p) => p.isSelf)?.poolViolated, true, "peers 列表同步识别本周期 3P 违规");
+
+    // 校验 5 小时占比：05:01:00Z 的 900k+ 巨头事件被精确剔除！
+    const tCheck = Date.parse("2026-11-30T10:02:30Z");
+    const h5AtBoundary = await storeR.computeRecent5hStats(tCheck);
+    const own5h = h5AtBoundary.shareMap.get(own.id);
+    const memA5h = h5AtBoundary.shareMap.get(memA.id);
+    // 05:03(100k) + 08:10(100k) + 08:12(100k) = 300k for owner; 08:11(100k) = 100k for memA (+ drop steps happened after 10:02:30Z, wait: they have slice_start_ms >= 10:00 so also in > boundarySliceMs)
+    // 验证 usage_slice_rollups 与 usage_reports 原始求和 100% 吻合（防幂等重放双算）
+    const rawReqs = await storeR.db.first("SELECT SUM(request_count) AS c, SUM(weighted_units) AS u FROM usage_reports");
+    const rollReqs = await storeR.db.first("SELECT SUM(request_count) AS c, SUM(weighted_units) AS u FROM usage_slice_rollups");
+    assert.equal(Number(rollReqs.c), Number(rawReqs.c), "重复重放心跳后 usage_slice_rollups 请求数必须与 usage_reports 完全一致");
+    assert.ok(Math.abs(Number(rollReqs.u) - Number(rawReqs.u)) < 1e-6, "usage_slice_rollups 加权单位必须与 usage_reports 完全一致");
+    assert.ok(own5h.geminiSharePct < 80, `05:01:00Z 超窗巨头事件必须被精确排除（实测组长占比 ${own5h.geminiSharePct}%）`);
+    assert.ok(memA5h.geminiSharePct > 20, `有效窗内成员甲占比应显著大于 20%（实测 ${memA5h.geminiSharePct}%）`);
+
+    // 3) 验证 v161 -> v162 原地升级回填 & 并发重复回填 100% 幂等不双算
+    await storeR.db.run("DELETE FROM usage_slice_rollups");
+    await storeR.db.run("DELETE FROM member_week_totals");
+    await storeR.db.run("UPDATE settings SET value = '161' WHERE key = '_internal_schema_ver'");
+    await storeR.ensureSchema(SCHEMA_SQL);
+    // 模拟另一并发冷启动再次触发 v161->v162 回填
+    await storeR.db.run("UPDATE settings SET value = '161' WHERE key = '_internal_schema_ver'");
+    await storeR.ensureSchema(SCHEMA_SQL);
+
+    const rollAfterBackfill = await storeR.db.first("SELECT SUM(request_count) AS c, SUM(weighted_units) AS u FROM usage_slice_rollups");
+    const mwtAfterBackfill = await storeR.db.first("SELECT SUM(attributed_pct) AS pct, SUM(charge_fen) AS fen FROM member_week_totals");
+    const rawAllocTotal = await storeR.db.first("SELECT SUM(attributed_pct) AS pct, SUM(charge_fen) AS fen FROM slice_allocations");
+    assert.equal(Number(rollAfterBackfill.c), Number(rawReqs.c), "v161->v162 重复并发回填后 usage_slice_rollups 绝不得双算");
+    assert.ok(Math.abs(Number(mwtAfterBackfill.pct) - Number(rawAllocTotal.pct)) < 1e-6, "v161->v162 重复并发回填后 member_week_totals 百分比绝不得双算");
+    assert.equal(Number(mwtAfterBackfill.fen), Number(rawAllocTotal.fen), "v161->v162 重复并发回填后 member_week_totals 费用绝不得双算");
+
+    // 4) 验证 maybePruneOldData 同步清理 30 天前的 usage_slice_rollups
+    const futureMs = t + 35 * 24 * 3600 * 1000;
+    await storeR.maybePruneOldData(futureMs);
+    const remainingRollups = await storeR.db.first("SELECT COUNT(*) AS cnt FROM usage_slice_rollups");
+    assert.equal(Number(remainingRollups.cnt), 0, "超过 30 天的 usage_slice_rollups 必须随定期清理一并回收");
+  });
+
+  // 33. 回归测试：官服同周期回弹（如 +2.53%，reset_at 未变）绝不误判重置或发假 -80% 黑洞告警 + 单调最低水位线杜绝锯齿重复扣费 + v162->v163 自动回填最低水位
+  await test("billing:same-cycle-quota-rebound-never-false-resets-and-low-water-prevents-sawtooth-overbilling", async () => {
+    const resetW1 = "2026-12-03T07:02:12Z";
+    const resetW2 = "2026-12-10T07:02:12Z";
+
+    // 1) 纯函数 evaluateQuotaDelta 断言：同 reset_at 上涨 +2.53% / +8% 均判为 isRebound 而非 isReset
+    const dRebound = evaluateQuotaDelta(16.88, 19.41, resetW1, resetW1, { lowWaterPct: 16.88 });
+    assert.equal(dRebound.isReset, false, "reset_at 未变时 +2.53% 回弹绝不得误判为周期重置");
+    assert.equal(dRebound.isRebound, true, "同周期水位回升应标为 isRebound");
+    assert.equal(dRebound.dropPct, 0);
+    assert.equal(dRebound.postResetDropPct, 0);
+
+    const dInsideBuffer = evaluateQuotaDelta(19.41, 17.5, resetW1, resetW1, { lowWaterPct: 16.88 });
+    assert.equal(dInsideBuffer.dropPct, 0, "在最低水位线 16.88% 上方的回落不得重复扣费");
+
+    const dBreakLow = evaluateQuotaDelta(17.5, 16.0, resetW1, resetW1, { lowWaterPct: 16.88 });
+    assert.equal(dBreakLow.dropPct, 0.88, "跌破最低水位线时仅应结算 16.88 - 16.00 = 0.88% 净新增掉量");
+
+    const dRealReset = evaluateQuotaDelta(16.0, 92.0, resetW1, resetW2, { lowWaterPct: 16.0 });
+    assert.equal(dRealReset.isReset, true, "reset_at 推进 7 天必须识别为真正官方重置");
+    assert.equal(dRealReset.postResetDropPct, 8.0);
+
+    // 2) 全链路端到端锯齿回弹测试（100% 复现线上 16.88% -> 19.41% 场景）
+    let t = Date.parse("2026-11-30T10:00:00Z");
+    const dbW = new DatabaseSync(":memory:");
+    const storeW = new LedgerStore(wrapNodeSqliteAdapter(dbW), { nowFn: () => t });
+    await storeW.ensureSchema(SCHEMA_SQL);
+    await storeW.updateSettings({
+      ledger_mode: "prepaid",
+      gemini_fen_per_weekly_pct: 100,
+      blackhole_warn_missing_pct: 5.0,
+      blackhole_critical_missing_pct: 15.0,
+    });
+    const d0 = await storeW.getAdminDashboard(t);
+    const own = d0.members.find((m) => m.role === "owner");
+    const mem = await storeW.createMember({ name: "组员丙", initialBalanceFen: 5000 });
+    await storeW.confirmMemberRules(mem.member_token);
+
+    // 基线 20.00%
+    await storeW.ingestHeartbeat(own.memberToken, {
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 20.0, resetAt: resetW1, capturedAtMs: t }],
+    });
+
+    // 正常下跌 20.00% -> 16.88%（净掉 3.12%，双方各占 50%）
+    t += 90_000;
+    await storeW.ingestHeartbeat(own.memberToken, {
+      usageEvents: [{ id: "saw_o1", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 600000, outputTokens: 100000, timestampMs: t - 20_000 }],
+    });
+    await storeW.ingestHeartbeat(mem.member_token, {
+      usageEvents: [{ id: "saw_m1", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 600000, outputTokens: 100000, timestampMs: t - 10_000 }],
+    });
+    await storeW.ingestHeartbeat(own.memberToken, {
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 16.88, resetAt: resetW1, capturedAtMs: t }],
+    });
+
+    // 复现真实事故：90s 后官服回弹 16.88% -> 19.41%（+2.53%，reset_at 未变！）
+    t += 90_000;
+    await storeW.ingestHeartbeat(own.memberToken, {
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 19.41, resetAt: resetW1, capturedAtMs: t }],
+    });
+
+    const dashAfterRebound = await storeW.getAdminDashboard(t);
+    assert.equal(
+      dashAfterRebound.alerts.filter((a) => a.kind === "quota_reset" || a.kind.startsWith("blackhole")).length,
+      0,
+      "同 reset_at 回弹 +2.53% 绝不得触发 quota_reset 或 -80.59% 假黑洞告警"
+    );
+
+    // 锯齿回落仍在 16.88% 上方（19.41% -> 17.50%）：不得重复扣费，且期间上报的 Token 留在未结算池等待真正破新低
+    t += 90_000;
+    await storeW.ingestHeartbeat(mem.member_token, {
+      usageEvents: [{ id: "saw_m2", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 600000, outputTokens: 100000, timestampMs: t - 10_000 }],
+    });
+    await storeW.ingestHeartbeat(own.memberToken, {
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 17.5, resetAt: resetW1, capturedAtMs: t }],
+    });
+    const memAfterBuffer = (await storeW.getAdminDashboard(t)).members.find((m) => m.id === mem.id);
+    assert.equal(memAfterBuffer.week.geminiPct, 1.56, "最低水位线 16.88% 上方波动绝不得新增任何百分比扣费");
+
+    // 真正突破新低（17.50% -> 16.00%）：只结算净新增 16.88 - 16.00 = 0.88% 给期间活跃的组员丙！
+    t += 90_000;
+    await storeW.ingestHeartbeat(own.memberToken, {
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 16.0, resetAt: resetW1, capturedAtMs: t }],
+    });
+    const dashAfterBreak = await storeW.getAdminDashboard(t);
+    const ownFinal = dashAfterBreak.members.find((m) => m.id === own.id);
+    const memFinal = dashAfterBreak.members.find((m) => m.id === mem.id);
+    assert.equal(ownFinal.week.geminiPct, 1.56, "组长本周期保持 1.56%");
+    assert.equal(memFinal.week.geminiPct, 2.44, "组员丙仅结算 1.56% + 净新增 0.88% = 2.44%");
+    assert.equal(
+      Math.round((ownFinal.week.geminiPct + memFinal.week.geminiPct) * 100) / 100,
+      4.0,
+      "全组总占比恒精确等于 20.00% - 16.00% = 4.00%，彻底根除锯齿超收"
+    );
+
+    // 3) 验证 v162 -> v163 原地升级自动从既有 pool_snapshots 回填本周期最低水位线
+    await storeW.db.run("DELETE FROM settings WHERE key = '_internal_cycle_watermarks'");
+    await storeW.db.run("UPDATE settings SET value = '162' WHERE key = '_internal_schema_ver'");
+    // 模拟升级前最新快照已回弹到 18.50%，但历史低点是 16.00%
+    t += 90_000;
+    await storeW.db.run(
+      "INSERT INTO pool_snapshots (pool_key, window_key, remaining_pct, reset_at, reporter_member_id, captured_at_ms, account_hash) VALUES ('gemini', 'weekly', 18.5, ?, ?, ?, '')",
+      [resetW1, own.id, t]
+    );
+    await storeW.ensureSchema(SCHEMA_SQL);
+    const seededRow = await storeW.db.first("SELECT value FROM settings WHERE key = '_internal_cycle_watermarks'");
+    const seededObj = JSON.parse(seededRow.value);
+    assert.equal(seededObj.gemini.minRemainingPct, 16.0, "v162->v163 迁移必须自动识别出历史最低水位 16.0% 而非回弹后的 18.5%");
+
+    // 4) 验证真正跨周重置（reset_at 推进 7 天）后最低水位线正确重置并正常结算新周消耗
+    t = Date.parse("2026-12-03T07:10:00Z");
+    await storeW.ingestHeartbeat(mem.member_token, {
+      usageEvents: [{ id: "saw_w2_m1", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 600000, outputTokens: 100000, timestampMs: t - 30_000 }],
+    });
+    await storeW.ingestHeartbeat(own.memberToken, {
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 97.5, resetAt: resetW2, capturedAtMs: t }],
+    });
+    const dashW2 = await storeW.getAdminDashboard(t);
+    const memW2 = dashW2.members.find((m) => m.id === mem.id);
+    assert.equal(memW2.week.geminiPct, 2.5, "真跨周重置后新周期首段消耗 2.5% 必须准确入账");
+    const wmW2 = JSON.parse((await storeW.db.first("SELECT value FROM settings WHERE key = '_internal_cycle_watermarks'")).value);
+    assert.equal(wmW2.gemini.minRemainingPct, 97.5, "真跨周重置后最低水位线必须更新为新周期水位 97.5%");
+  });
+
   console.log(`\nALL E2E TESTS PASSED (${passed}/${passed})`);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });

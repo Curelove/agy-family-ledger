@@ -48,6 +48,31 @@ CREATE TABLE IF NOT EXISTS usage_reports (
 CREATE INDEX IF NOT EXISTS idx_usage_reports_slice_pool ON usage_reports (slice_start_ms, pool_key);
 CREATE INDEX IF NOT EXISTS idx_usage_reports_member ON usage_reports (member_id, slice_start_ms);
 
+-- 5 分钟桶预汇总表（零二级索引，主键即覆盖近 5 小时占比、7 天汇总与 3P 周期查询，大幅降低 D1 读行数）
+CREATE TABLE IF NOT EXISTS usage_slice_rollups (
+  pool_key TEXT NOT NULL,
+  slice_start_ms INTEGER NOT NULL,
+  member_id TEXT NOT NULL,
+  request_count INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  weighted_units REAL NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (pool_key, slice_start_ms, member_id)
+);
+
+-- 成员周期分摊总计表（每人每池每周仅 1 行，替代高频重扫 slice_allocations）
+CREATE TABLE IF NOT EXISTS member_week_totals (
+  pool_key TEXT NOT NULL,
+  week_bucket TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  attributed_pct REAL NOT NULL DEFAULT 0,
+  charge_fen INTEGER NOT NULL DEFAULT 0,
+  weighted_units REAL NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (pool_key, week_bucket, member_id)
+);
+
 -- 全组官方配额水位快照（来自 RetrieveUserQuotaSummary）
 CREATE TABLE IF NOT EXISTS pool_snapshots (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

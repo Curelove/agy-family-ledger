@@ -419,60 +419,71 @@ export function formatPricingRuleSummary(settings = DEFAULT_SETTINGS) {
 }
 
 /**
- * 判断两次配额水位快照之间是「正常消耗下降」「官方配额重置回升」还是「跨号/异常锚点倒退切换」
- * 返回：{ dropPct, isReset, isAnchorSwitch, resetJumpPct, postResetDropPct }
+ * 判断两次配额水位快照之间是「正常净消耗下降」「同周期官服回弹」「官方配额重置」还是「跨号/异常锚点倒退切换」
+ * 返回：{ dropPct, isReset, isRebound, isAnchorSwitch, resetJumpPct, postResetDropPct }
  * - 若 nextResetMs < prevResetMs - 6h（重置时间大幅倒退，典型发生于不同账号或不同计费周期切换），
  *   返回 isAnchorSwitch: true, dropPct: 0, isReset: false，仅更新锚点，绝不误判重置或扣费。
- * - 当检测到跨周期重置且新周期已经从 100% 消耗至 clampedNext（例如 82%）时，
- *   postResetDropPct 返回 18.0，便于把离线跨重置后的新周期真实消耗入账，不再蒸发。
+ * - 当新旧快照均带有合法 reset_at 时，仅以 nextResetMs - prevResetMs > 1h 作为跨周期重置的权威判据；
+ *   同一 reset_at 周期内官服动态回算/预扣退回导致的水位上涨（哪怕超过 +2%）一律判为同周期回弹（isRebound: true），绝不误判重置或引爆假黑洞告警。
+ * - 仅在缺失 reset_at 时才启用高门槛兜底（上涨 >= 15% 且回满至 >= 90%）推断重置。
+ * - 若传入 options.lowWaterPct（本周期历史最低水位线），则只有当 clampedNext 真正跌破该低水位线时才产生净新增 dropPct，
+ *   彻底消除官服锯齿回弹引发的反复重复扣费与总占比突破 100%。
  */
-export function evaluateQuotaDelta(prevPct, nextPct, prevResetAt = "", nextResetAt = "") {
+export function evaluateQuotaDelta(prevPct, nextPct, prevResetAt = "", nextResetAt = "", options = {}) {
   const p = Number(prevPct);
   const n = Number(nextPct);
   if (!Number.isFinite(p) || !Number.isFinite(n)) {
-    return { dropPct: 0, isReset: false, isAnchorSwitch: false, resetJumpPct: 0, postResetDropPct: 0 };
+    return { dropPct: 0, isReset: false, isRebound: false, isAnchorSwitch: false, resetJumpPct: 0, postResetDropPct: 0 };
   }
   const clampedPrev = Math.max(0, Math.min(100, p));
   const clampedNext = Math.max(0, Math.min(100, n));
 
   const prevResetMs = prevResetAt ? Date.parse(prevResetAt) : NaN;
   const nextResetMs = nextResetAt ? Date.parse(nextResetAt) : NaN;
+  const hasBothResetTimes = Number.isFinite(prevResetMs) && Number.isFinite(nextResetMs);
 
-  const resetTimeRewound =
-    Number.isFinite(prevResetMs) &&
-    Number.isFinite(nextResetMs) &&
-    nextResetMs < prevResetMs - 6 * 3600 * 1000;
+  const resetTimeRewound = hasBothResetTimes && nextResetMs < prevResetMs - 6 * 3600 * 1000;
   if (resetTimeRewound) {
     return {
       dropPct: 0,
       isReset: false,
+      isRebound: false,
       isAnchorSwitch: true,
       resetJumpPct: 0,
       postResetDropPct: 0,
     };
   }
 
-  const resetTimeShifted =
-    Number.isFinite(prevResetMs) &&
-    Number.isFinite(nextResetMs) &&
-    nextResetMs - prevResetMs > 3600 * 1000;
+  const resetTimeShifted = hasBothResetTimes && nextResetMs - prevResetMs > 3600 * 1000;
+  const fallbackResetWithoutTimestamp =
+    !hasBothResetTimes && clampedNext - clampedPrev >= 15.0 && clampedNext >= 90.0;
 
-  if (resetTimeShifted || clampedNext - clampedPrev > 2.0) {
+  if (resetTimeShifted || fallbackResetWithoutTimestamp) {
     const postResetDropPct =
       clampedNext < 99.95 ? Math.round((100 - clampedNext) * 1000) / 1000 : 0;
     return {
       dropPct: 0,
       isReset: true,
+      isRebound: false,
       isAnchorSwitch: false,
       resetJumpPct: Math.round((clampedNext - clampedPrev) * 100) / 100,
       postResetDropPct,
     };
   }
 
-  const rawDrop = clampedPrev - clampedNext;
+  const rawLowWater = options && options.lowWaterPct !== undefined && options.lowWaterPct !== null
+    ? Number(options.lowWaterPct)
+    : NaN;
+  const effectiveBaseline = Number.isFinite(rawLowWater)
+    ? Math.min(clampedPrev, Math.max(0, Math.min(100, rawLowWater)))
+    : clampedPrev;
+
+  const isRebound = clampedNext > clampedPrev + 0.0005;
+  const rawDrop = effectiveBaseline - clampedNext;
   return {
     dropPct: rawDrop > 0 ? Math.round(rawDrop * 1000) / 1000 : 0,
     isReset: false,
+    isRebound,
     isAnchorSwitch: false,
     resetJumpPct: 0,
     postResetDropPct: 0,

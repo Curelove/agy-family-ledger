@@ -27,8 +27,9 @@ import {
 
 const BLACKHOLE_BUFFER_KEY = "_internal_blackhole_buffer";
 const PRUNE_META_KEY = "_internal_last_prune_ms";
+const CYCLE_WATERMARK_KEY = "_internal_cycle_watermarks";
 const SCHEMA_VER_KEY = "_internal_schema_ver";
-const CURRENT_SCHEMA_VER = 161;
+const CURRENT_SCHEMA_VER = 163;
 const SLICE_MS = 5 * 60 * 1000;
 const RULE_PRICING_KEYS = [
   "ledger_mode",
@@ -187,10 +188,14 @@ export class LedgerStore {
 
   async ensureSchema(schemaSql) {
     // 快速路径：若数据库已处于最新结构版本（如 Cloudflare Worker 冷启动新实例），仅用 1 次主键查询跳过全部 DDL 与 ALTER
+    let prevSchemaVer = 0;
     try {
       const verRow = await this.db.first("SELECT value FROM settings WHERE key = ?", [SCHEMA_VER_KEY]);
-      if (verRow?.value && Number(JSON.parse(verRow.value)) >= CURRENT_SCHEMA_VER) {
-        return;
+      if (verRow?.value) {
+        prevSchemaVer = Number(JSON.parse(verRow.value)) || 0;
+        if (prevSchemaVer >= CURRENT_SCHEMA_VER) {
+          return;
+        }
       }
     } catch {
       // 首次空库尚未建 settings 表时自然落入完整初始化流程
@@ -220,7 +225,7 @@ export class LedgerStore {
       }
     }
 
-    // 补齐全部查询与结算所需复合索引及审计表（杜绝 D1 高频心跳全表扫描）
+    // 补齐全部查询与结算所需复合索引、预汇总表及审计表（杜绝 D1 高频心跳全表扫描与反复重算明细）
     const extraDdl = `
       CREATE INDEX IF NOT EXISTS idx_usage_reports_slice_pool ON usage_reports (slice_start_ms, pool_key);
       CREATE INDEX IF NOT EXISTS idx_usage_reports_member ON usage_reports (member_id, slice_start_ms);
@@ -234,6 +239,27 @@ export class LedgerStore {
       CREATE INDEX IF NOT EXISTS idx_alerts_ack ON alerts (acknowledged, created_at);
       CREATE INDEX IF NOT EXISTS idx_alerts_dedup ON alerts (kind, pool_key, member_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_alerts_qq ON alerts (qq_notified, created_at);
+      CREATE TABLE IF NOT EXISTS usage_slice_rollups (
+        pool_key TEXT NOT NULL,
+        slice_start_ms INTEGER NOT NULL,
+        member_id TEXT NOT NULL,
+        request_count INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        weighted_units REAL NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (pool_key, slice_start_ms, member_id)
+      );
+      CREATE TABLE IF NOT EXISTS member_week_totals (
+        pool_key TEXT NOT NULL,
+        week_bucket TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        attributed_pct REAL NOT NULL DEFAULT 0,
+        charge_fen INTEGER NOT NULL DEFAULT 0,
+        weighted_units REAL NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (pool_key, week_bucket, member_id)
+      );
       CREATE TABLE IF NOT EXISTS rule_changes (
         id TEXT PRIMARY KEY,
         rule_version INTEGER NOT NULL,
@@ -270,6 +296,79 @@ export class LedgerStore {
       });
     }
 
+    // v162 一次性幂等回填预汇总表（使用 INSERT OR REPLACE，即便多实例并发冷启动也绝不双算）
+    if (prevSchemaVer < 162) {
+      await this.db.run(
+        `INSERT OR REPLACE INTO usage_slice_rollups
+           (pool_key, slice_start_ms, member_id, request_count, input_tokens, output_tokens, weighted_units, updated_at)
+         SELECT pool_key, slice_start_ms, member_id,
+                SUM(request_count),
+                SUM(uncached_input_tokens + cache_read_tokens + cache_write_tokens),
+                SUM(output_tokens),
+                SUM(weighted_units),
+                ?
+           FROM usage_reports
+          GROUP BY pool_key, slice_start_ms, member_id`,
+        [nowIso]
+      );
+      await this.db.run(
+        `INSERT OR REPLACE INTO member_week_totals
+           (pool_key, week_bucket, member_id, attributed_pct, charge_fen, weighted_units, updated_at)
+         SELECT pool_key, week_bucket, member_id,
+                SUM(attributed_pct),
+                SUM(charge_fen),
+                SUM(weighted_units),
+                ?
+           FROM slice_allocations
+          GROUP BY pool_key, week_bucket, member_id`,
+        [nowIso]
+      );
+    }
+
+    // v163 一次性初始化各周池本周期历史最低水位线（Low-Water Mark），避免升级瞬间对既有回弹区间二次计费
+    if (prevSchemaVer < 163) {
+      const seededWatermarks = {};
+      for (const pk of ["gemini", "3p"]) {
+        const latest = await this.db.first(
+          `SELECT remaining_pct, reset_at, captured_at_ms
+             FROM pool_snapshots
+            WHERE pool_key = ? AND window_key = 'weekly'
+            ORDER BY captured_at_ms DESC, id DESC
+            LIMIT 1`,
+          [pk]
+        );
+        if (!latest) continue;
+        const latestResetAt = String(latest.reset_at || "");
+        const latestCapMs = Number(latest.captured_at_ms || 0);
+        const minRow = await this.db.first(
+          `SELECT MIN(remaining_pct) AS min_pct
+             FROM pool_snapshots
+            WHERE pool_key = ?
+              AND window_key = 'weekly'
+              AND captured_at_ms >= ?
+              AND COALESCE(reset_at, '') = ?`,
+          [pk, Math.max(0, latestCapMs - 8 * 24 * 3600 * 1000), latestResetAt]
+        );
+        const latestPct = Number(latest.remaining_pct);
+        const minPct = Number.isFinite(Number(minRow?.min_pct))
+          ? Math.min(latestPct, Number(minRow.min_pct))
+          : latestPct;
+        const resetAtMs = latestResetAt ? Date.parse(latestResetAt) : NaN;
+        seededWatermarks[pk] = {
+          weekBucket: deriveWeekBucket(latestResetAt, latestCapMs),
+          resetAtMs: Number.isFinite(resetAtMs) ? resetAtMs : null,
+          minRemainingPct: Math.round(minPct * 1000) / 1000,
+          updatedAtMs: latestCapMs,
+        };
+      }
+      if (Object.keys(seededWatermarks).length > 0) {
+        await this.db.run(
+          "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+          [CYCLE_WATERMARK_KEY, JSON.stringify(seededWatermarks), nowIso]
+        );
+      }
+    }
+
     await this.db.run(
       "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
       [SCHEMA_VER_KEY, JSON.stringify(CURRENT_SCHEMA_VER), nowIso]
@@ -281,10 +380,20 @@ export class LedgerStore {
     const out = { ...DEFAULT_SETTINGS };
     let hasExplicitLedgerMode = false;
     let lastPruneMs = 0;
+    let cycleWatermarks = {};
     for (const r of rows) {
       if (r.key === PRUNE_META_KEY) {
         try {
           lastPruneMs = Number(JSON.parse(r.value)) || 0;
+        } catch {}
+        continue;
+      }
+      if (r.key === CYCLE_WATERMARK_KEY) {
+        try {
+          const parsed = JSON.parse(r.value);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            cycleWatermarks = parsed;
+          }
         } catch {}
         continue;
       }
@@ -313,7 +422,15 @@ export class LedgerStore {
       out.plan_tier === "pro" || out.plan_tier === "ultra" ? out.plan_tier : "auto";
     out.has_separate_argon_pool = Boolean(out.has_separate_argon_pool);
     Object.defineProperty(out, "_lastPruneMs", { value: lastPruneMs, enumerable: false });
+    Object.defineProperty(out, "_cycleWatermarks", { value: cycleWatermarks, enumerable: false, writable: true });
     return out;
+  }
+
+  async saveCycleWatermarks(watermarks, nowIso = new Date(this.nowFn()).toISOString()) {
+    await this.db.run(
+      "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+      [CYCLE_WATERMARK_KEY, JSON.stringify(watermarks || {}), nowIso]
+    );
   }
 
   async updateSettings(patch = {}) {
@@ -487,6 +604,10 @@ export class LedgerStore {
         "DELETE FROM usage_reports WHERE settled_snapshot_id IS NOT NULL AND slice_start_ms < ?",
         [cutoff30d]
       );
+      await this.db.run(
+        "DELETE FROM usage_slice_rollups WHERE pool_key IN ('gemini', '3p') AND slice_start_ms < ?",
+        [cutoff30d]
+      );
       const nowIso = new Date(nowMs).toISOString();
       await this.db.run(
         "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
@@ -631,6 +752,8 @@ export class LedgerStore {
     }
 
     await this.db.run("DELETE FROM usage_reports WHERE member_id = ?", [memberId]);
+    await this.db.run("DELETE FROM usage_slice_rollups WHERE member_id = ?", [memberId]);
+    await this.db.run("DELETE FROM member_week_totals WHERE member_id = ?", [memberId]);
     await this.db.run("DELETE FROM members WHERE id = ?", [memberId]);
     return { ok: true, archived: false, deletedId: memberId, message: "已移除该成员" };
   }
@@ -735,13 +858,24 @@ export class LedgerStore {
   async markUsageReportsSettled(ids = [], snapshotId) {
     if (!Array.isArray(ids) || ids.length === 0 || !snapshotId) return;
     const chunkSize = 40;
+    const stmts = [];
     for (let i = 0; i < ids.length; i += chunkSize) {
       const chunk = ids.slice(i, i + chunkSize);
       const placeholders = chunk.map(() => "?").join(", ");
-      await this.db.run(
-        `UPDATE usage_reports SET settled_snapshot_id = ? WHERE settled_snapshot_id IS NULL AND id IN (${placeholders})`,
-        [snapshotId, ...chunk]
-      );
+      stmts.push({
+        sql: `UPDATE usage_reports SET settled_snapshot_id = ? WHERE settled_snapshot_id IS NULL AND id IN (${placeholders})`,
+        params: [snapshotId, ...chunk],
+      });
+    }
+    if (typeof this.db.batch === "function") {
+      const batchSize = 20;
+      for (let i = 0; i < stmts.length; i += batchSize) {
+        await this.db.batch(stmts.slice(i, i + batchSize));
+      }
+    } else {
+      for (const s of stmts) {
+        await this.db.run(s.sql, s.params);
+      }
     }
   }
 
@@ -854,6 +988,19 @@ export class LedgerStore {
         ]
       );
       const inserted = (ins?.changes ?? ins?.meta?.changes ?? 1) > 0;
+      if (inserted) {
+        await this.db.run(
+          `INSERT INTO member_week_totals
+             (pool_key, week_bucket, member_id, attributed_pct, charge_fen, weighted_units, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(pool_key, week_bucket, member_id) DO UPDATE SET
+             attributed_pct = attributed_pct + excluded.attributed_pct,
+             charge_fen = charge_fen + excluded.charge_fen,
+             weighted_units = weighted_units + excluded.weighted_units,
+             updated_at = excluded.updated_at`,
+          [poolKey, weekBucket, a.memberId, a.attributedPct, a.chargeFen, a.weightedUnits, nowIso]
+        );
+      }
       if (inserted && a.chargeFen > 0) {
         const targetBefore = await this.db.first(
           "SELECT id, name, balance_fen, low_balance_fen, role FROM members WHERE id = ?",
@@ -1056,11 +1203,34 @@ export class LedgerStore {
         pendingStmts.push({
           sql: insertSql,
           poolKey,
+          sliceStartMs,
           reqCount,
+          inputTokens: uncached + cacheRead + cacheWrite,
+          outputTokens: output,
+          weightedUnits: weighted,
           params: [fullId, member.id, sliceStartMs, Math.round(tsMs), poolKey, modelName, reqCount, uncached, cacheRead, cacheWrite, output, weighted, nowIso],
         });
       }
     }
+
+    const rollupMap = new Map();
+    const recordRollupDelta = (stmtItem) => {
+      if (!stmtItem) return;
+      const key = `${stmtItem.poolKey}|${stmtItem.sliceStartMs}`;
+      const cur = rollupMap.get(key) || {
+        poolKey: stmtItem.poolKey,
+        sliceStartMs: stmtItem.sliceStartMs,
+        reqCount: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        weightedUnits: 0,
+      };
+      cur.reqCount += stmtItem.reqCount || 0;
+      cur.inputTokens += stmtItem.inputTokens || 0;
+      cur.outputTokens += stmtItem.outputTokens || 0;
+      cur.weightedUnits += stmtItem.weightedUnits || 0;
+      rollupMap.set(key, cur);
+    };
 
     const BATCH_CHUNK = 50;
     for (let i = 0; i < pendingStmts.length; i += BATCH_CHUNK) {
@@ -1071,6 +1241,7 @@ export class LedgerStore {
           if ((res?.changes ?? res?.meta?.changes ?? 0) > 0) {
             acceptedEvents++;
             if (chunk[idx]?.poolKey === "3p") accepted3pRequests += chunk[idx].reqCount || 1;
+            recordRollupDelta(chunk[idx]);
           }
         });
       } else {
@@ -1079,6 +1250,33 @@ export class LedgerStore {
           if ((res?.changes ?? res?.meta?.changes ?? 0) > 0) {
             acceptedEvents++;
             if (s.poolKey === "3p") accepted3pRequests += s.reqCount || 1;
+            recordRollupDelta(s);
+          }
+        }
+      }
+    }
+
+    if (rollupMap.size > 0) {
+      const rollupSql = `INSERT INTO usage_slice_rollups
+            (pool_key, slice_start_ms, member_id, request_count, input_tokens, output_tokens, weighted_units, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(pool_key, slice_start_ms, member_id) DO UPDATE SET
+             request_count = request_count + excluded.request_count,
+             input_tokens = input_tokens + excluded.input_tokens,
+             output_tokens = output_tokens + excluded.output_tokens,
+             weighted_units = weighted_units + excluded.weighted_units,
+             updated_at = excluded.updated_at`;
+      const rollupStmts = Array.from(rollupMap.values()).map((d) => ({
+        sql: rollupSql,
+        params: [d.poolKey, d.sliceStartMs, member.id, d.reqCount, d.inputTokens, d.outputTokens, d.weightedUnits, nowIso],
+      }));
+      for (let i = 0; i < rollupStmts.length; i += BATCH_CHUNK) {
+        const chunk = rollupStmts.slice(i, i + BATCH_CHUNK);
+        if (typeof this.db.batch === "function") {
+          await this.db.batch(chunk);
+        } else {
+          for (const s of chunk) {
+            await this.db.run(s.sql, s.params);
           }
         }
       }
@@ -1156,10 +1354,11 @@ export class LedgerStore {
 
         if (prev && capturedAtMs < Number(prev.captured_at_ms)) continue;
 
+        const roundedPct = Math.round(pct * 1000) / 1000;
         const insSnap = await this.db.run(
           `INSERT INTO pool_snapshots (pool_key, window_key, remaining_pct, reset_at, reporter_member_id, captured_at_ms, account_hash)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          [poolKey, windowKey, Math.round(pct * 1000) / 1000, resetAt, member.id, capturedAtMs, accountHash]
+          [poolKey, windowKey, roundedPct, resetAt, member.id, capturedAtMs, accountHash]
         );
         let snapshotId = Number(insSnap?.lastInsertRowid ?? insSnap?.meta?.last_row_id ?? 0);
         if (!snapshotId) {
@@ -1170,13 +1369,76 @@ export class LedgerStore {
           snapshotId = Number(latestRow?.id || 0);
         }
 
+        const watermarks =
+          settings._cycleWatermarks && typeof settings._cycleWatermarks === "object"
+            ? settings._cycleWatermarks
+            : {};
+        const setCycleWatermark = async (effectiveResetStr, minPctVal) => {
+          const rMs = effectiveResetStr ? Date.parse(effectiveResetStr) : NaN;
+          watermarks[poolKey] = {
+            weekBucket: deriveWeekBucket(effectiveResetStr || "", capturedAtMs),
+            resetAtMs: Number.isFinite(rMs) ? rMs : null,
+            minRemainingPct: Math.round(Math.max(0, Math.min(100, Number(minPctVal))) * 1000) / 1000,
+            updatedAtMs: capturedAtMs,
+          };
+          settings._cycleWatermarks = watermarks;
+          await this.saveCycleWatermarks(watermarks, nowIso);
+        };
+
+        if (windowKey === "weekly" && !prev && snapshotId > 0) {
+          await setCycleWatermark(resetAt || "", roundedPct);
+          // 首次建锚基线：封账基线 10 分钟之前的历史未结算记录（保留近 10 分钟以覆盖官方配额刷新延迟）
+          const preBaselineCutoffMs = capturedAtMs - 10 * 60 * 1000;
+          await this.db.run(
+            `UPDATE usage_reports
+                SET settled_snapshot_id = ?
+              WHERE pool_key = ?
+                AND settled_snapshot_id IS NULL
+                AND slice_start_ms <= ?
+                AND (CASE WHEN event_ts_ms > 0 THEN event_ts_ms ELSE slice_start_ms END) < ?`,
+            [-snapshotId, poolKey, alignSliceStartMs(preBaselineCutoffMs), preBaselineCutoffMs]
+          );
+          continue;
+        }
+
         if (windowKey === "weekly" && prev) {
-          const delta = evaluateQuotaDelta(prev.remaining_pct, pct, prev.reset_at, resetAt);
+          const effectiveResetStr = resetAt || prev.reset_at || "";
+          const curWeekBucket = deriveWeekBucket(effectiveResetStr, capturedAtMs);
+          const curResetMs = effectiveResetStr ? Date.parse(effectiveResetStr) : NaN;
+          const existingWm = watermarks[poolKey];
+          const wmMatchesCycle = Boolean(
+            existingWm &&
+              Number.isFinite(Number(existingWm.minRemainingPct)) &&
+              (existingWm.weekBucket === curWeekBucket ||
+                (Number.isFinite(Number(existingWm.resetAtMs)) &&
+                  Number.isFinite(curResetMs) &&
+                  Math.abs(curResetMs - Number(existingWm.resetAtMs)) <= 3600 * 1000))
+          );
+          const lowWaterPct = wmMatchesCycle
+            ? Number(existingWm.minRemainingPct)
+            : Number(prev.remaining_pct);
+
+          const delta = evaluateQuotaDelta(prev.remaining_pct, roundedPct, prev.reset_at, resetAt, {
+            lowWaterPct,
+          });
           if (delta.isAnchorSwitch) {
-            // 第三道防线：重置时间大幅倒退（>6h）视为跨号/跨周期锚点切换，仅更新水位锚点，绝不误判重置或扣费
+            await setCycleWatermark(resetAt || "", roundedPct);
+            // 第三道防线：重置时间大幅倒退（>6h）视为跨号/跨周期锚点切换，仅更新水位锚点并封账切换前未结算旧记录，绝不误判重置或扣费
+            if (snapshotId > 0) {
+              await this.db.run(
+                `UPDATE usage_reports
+                    SET settled_snapshot_id = ?
+                  WHERE pool_key = ?
+                    AND settled_snapshot_id IS NULL
+                    AND slice_start_ms <= ?
+                    AND (CASE WHEN event_ts_ms > 0 THEN event_ts_ms ELSE slice_start_ms END) < ?`,
+                [-snapshotId, poolKey, alignSliceStartMs(capturedAtMs), capturedAtMs]
+              );
+            }
             continue;
           }
           if (delta.isReset) {
+            await setCycleWatermark(resetAt || "", roundedPct);
             // 跨周重置秒级边界封账：将重置分界点前的旧周未结算记录标记为 -snapshotId，绝不漏入新周扣费
             const prevResetMs = prev.reset_at ? Date.parse(prev.reset_at) : NaN;
             const resetBoundaryMs =
@@ -1210,8 +1472,8 @@ export class LedgerStore {
               title: `${poolKey === "3p" ? "Claude 3P 池" : "Gemini 池"}已触发官方配额重置`,
               detail:
                 delta.postResetDropPct > 0
-                  ? `官方周期已重置，当前剩余 ${pct.toFixed(1)}%（新周期已消耗 ${delta.postResetDropPct.toFixed(1)}%，已按新周期自动结算），未对旧周期重复扣费。`
-                  : `官方剩余水位由 ${Number(prev.remaining_pct).toFixed(1)}% 回升至 ${pct.toFixed(1)}%，已开启新周期，未产生任何误扣。`,
+                  ? `官方周期已重置，当前剩余 ${roundedPct.toFixed(1)}%（新周期已消耗 ${delta.postResetDropPct.toFixed(1)}%，已按新周期自动结算），未对旧周期重复扣费。`
+                  : `官方剩余水位由 ${Number(prev.remaining_pct).toFixed(1)}% 回升至 ${roundedPct.toFixed(1)}%，已开启新周期，未产生任何误扣。`,
               nowMs,
             });
 
@@ -1241,8 +1503,18 @@ export class LedgerStore {
           }
 
           if (delta.dropPct > 0 && snapshotId > 0) {
+            await setCycleWatermark(effectiveResetStr, roundedPct);
+            // 结算回溯边界不得被「水位无变化的 90 秒心跳 prev.captured_at_ms」截断：
+            // 已参与过前次结算的记录均已打上 settled_snapshot_id（跨周重置/切锚为负 ID），
+            // 因此只需按本周期起点与 maxLookbackMs 兜底，拉取全部 settled_snapshot_id IS NULL 的未结算记录即可。
+            const effectiveResetAt = effectiveResetStr;
+            const effectiveResetMs = curResetMs;
+            const cycleStartMs = Number.isFinite(effectiveResetMs)
+              ? Math.min(Number(prev.captured_at_ms), effectiveResetMs - 7 * 24 * 3600 * 1000)
+              : 0;
             const maxLookbackMs = authority === "owner_only" ? 7 * 24 * 3600 * 1000 : 60 * 60 * 1000;
-            const fromSlice = alignSliceStartMs(Math.max(Number(prev.captured_at_ms), capturedAtMs - maxLookbackMs));
+            const lookbackFloorMs = Math.max(cycleStartMs, capturedAtMs - maxLookbackMs);
+            const fromSlice = alignSliceStartMs(lookbackFloorMs);
             const toSlice = alignSliceStartMs(capturedAtMs);
             await this.settleWeeklyDrop({
               poolKey,
@@ -1250,14 +1522,16 @@ export class LedgerStore {
               dropPct: delta.dropPct,
               fromSliceMs: fromSlice,
               toSliceMs: toSlice,
-              minEventTsMs: Number(prev.captured_at_ms),
-              resetAt: resetAt || prev.reset_at || "",
+              minEventTsMs: lookbackFloorMs,
+              resetAt: effectiveResetAt,
               capturedAtMs,
               nowMs,
               nowIso,
               settings,
               newAlerts,
             });
+          } else if (!wmMatchesCycle) {
+            await setCycleWatermark(effectiveResetStr, Math.min(Number(prev.remaining_pct), roundedPct));
           }
         }
       }
@@ -1304,30 +1578,56 @@ export class LedgerStore {
 
   /**
    * 统计最近 5 小时窗口内各成员的等效用量相对占比（便于晚高峰错峰协同）
+   * - 完整 5 分钟切片全部走 usage_slice_rollups 预汇总表，将单次读行数压缩 95%+；
+   * - 仅当 5 小时截断点落在某个 5 分钟切片内部时，对该单一切片精确补查 usage_reports，保证毫秒级口径零偏差。
    */
   async computeRecent5hStats(nowMs) {
     const cutoff5h = nowMs - 5 * 3600 * 1000;
-    const minSliceMs = cutoff5h - SLICE_MS;
-    const rows = await this.db.all(
-      `SELECT member_id, pool_key, SUM(weighted_units) AS total_units, SUM(request_count) AS reqs
-         FROM usage_reports
-        WHERE slice_start_ms >= ?
-          AND (CASE WHEN event_ts_ms > 0 THEN event_ts_ms ELSE slice_start_ms END) >= ?
-        GROUP BY +member_id, +pool_key`,
-      [minSliceMs, cutoff5h]
+    const boundarySliceMs = alignSliceStartMs(cutoff5h);
+    const exactAligned = cutoff5h <= boundarySliceMs;
+    const rollupRows = await this.db.all(
+      exactAligned
+        ? `SELECT member_id, pool_key, SUM(weighted_units) AS total_units, SUM(request_count) AS reqs
+             FROM usage_slice_rollups
+            WHERE pool_key IN ('gemini', '3p')
+              AND slice_start_ms >= ?
+            GROUP BY +member_id, +pool_key`
+        : `SELECT member_id, pool_key, SUM(weighted_units) AS total_units, SUM(request_count) AS reqs
+             FROM usage_slice_rollups
+            WHERE pool_key IN ('gemini', '3p')
+              AND slice_start_ms > ?
+            GROUP BY +member_id, +pool_key`,
+      [boundarySliceMs]
     );
+    const boundaryRows = exactAligned
+      ? []
+      : await this.db.all(
+          `SELECT member_id, pool_key, SUM(weighted_units) AS total_units, SUM(request_count) AS reqs
+             FROM usage_reports
+            WHERE slice_start_ms = ?
+              AND pool_key IN ('gemini', '3p')
+              AND (CASE WHEN event_ts_ms > 0 THEN event_ts_ms ELSE slice_start_ms END) >= ?
+            GROUP BY +member_id, +pool_key`,
+          [boundarySliceMs, cutoff5h]
+        );
+
     const poolTotals = { gemini: 0, "3p": 0 };
     const perMember = new Map();
-    for (const r of rows) {
-      const pk = r.pool_key === "3p" ? "3p" : "gemini";
-      const u = Math.max(0, Number(r.total_units || 0));
-      poolTotals[pk] += u;
-      const cur = perMember.get(r.member_id) || { geminiUnits: 0, thirdPartyUnits: 0, requests5h: 0 };
-      if (pk === "3p") cur.thirdPartyUnits += u;
-      else cur.geminiUnits += u;
-      cur.requests5h += Number(r.reqs || 0);
-      perMember.set(r.member_id, cur);
-    }
+    const accumulate = (rows) => {
+      for (const r of rows) {
+        const pk = r.pool_key === "3p" ? "3p" : "gemini";
+        const u = Math.max(0, Number(r.total_units || 0));
+        poolTotals[pk] += u;
+        const cur = perMember.get(r.member_id) || { geminiUnits: 0, thirdPartyUnits: 0, requests5h: 0 };
+        if (pk === "3p") cur.thirdPartyUnits += u;
+        else cur.geminiUnits += u;
+        cur.requests5h += Number(r.reqs || 0);
+        perMember.set(r.member_id, cur);
+      }
+    };
+    accumulate(rollupRows);
+    accumulate(boundaryRows);
+
     const shareMap = new Map();
     for (const [mid, v] of perMember.entries()) {
       shareMap.set(mid, {
@@ -1337,6 +1637,48 @@ export class LedgerStore {
       });
     }
     return { shareMap, has5hGemini: poolTotals.gemini > 0, has5hThirdParty: poolTotals["3p"] > 0 };
+  }
+
+  /**
+   * 统计本 3P 周周期内各成员的原始 3P 请求次数：
+   * 完整切片走 usage_slice_rollups（主键前导 pool_key='3p'），仅在跨切片边界时补查单一切片 usage_reports。
+   */
+  async computeCycle3pRequestMap(p3CycleStartMs) {
+    const boundarySliceMs = alignSliceStartMs(p3CycleStartMs);
+    const exactAligned = p3CycleStartMs <= boundarySliceMs;
+    const rollupRows = await this.db.all(
+      exactAligned
+        ? `SELECT member_id, SUM(request_count) AS reqs
+             FROM usage_slice_rollups
+            WHERE pool_key = '3p'
+              AND slice_start_ms >= ?
+            GROUP BY +member_id`
+        : `SELECT member_id, SUM(request_count) AS reqs
+             FROM usage_slice_rollups
+            WHERE pool_key = '3p'
+              AND slice_start_ms > ?
+            GROUP BY +member_id`,
+      [boundarySliceMs]
+    );
+    const map = new Map();
+    for (const r of rollupRows) {
+      map.set(r.member_id, (map.get(r.member_id) || 0) + Number(r.reqs || 0));
+    }
+    if (!exactAligned) {
+      const boundaryRows = await this.db.all(
+        `SELECT member_id, SUM(request_count) AS reqs
+           FROM usage_reports
+          WHERE slice_start_ms = ?
+            AND pool_key = '3p'
+            AND (CASE WHEN event_ts_ms > 0 THEN event_ts_ms ELSE slice_start_ms END) >= ?
+          GROUP BY +member_id`,
+        [boundarySliceMs, p3CycleStartMs]
+      );
+      for (const r of boundaryRows) {
+        map.set(r.member_id, (map.get(r.member_id) || 0) + Number(r.reqs || 0));
+      }
+    }
+    return map;
   }
 
   async getMemberSelfView(memberId, nowMs = this.nowFn(), options = {}) {
@@ -1360,14 +1702,13 @@ export class LedgerStore {
     const pools = await this.getLatestPoolSnapshots();
     const weekBuckets = this.getActiveWeekBuckets(pools, nowMs);
 
-    // 严格按当前有效 week_bucket 统计「本周期」消耗，彻底消除周重置后旧周数据叠加超过 100% 的问题
-    const weekStats = await this.db.all(
-      `SELECT pool_key, SUM(attributed_pct) AS total_pct, SUM(charge_fen) AS total_charge_fen, SUM(weighted_units) AS total_units
-         FROM slice_allocations
-        WHERE member_id = ?
-          AND ((pool_key = 'gemini' AND week_bucket = ?) OR (pool_key = '3p' AND week_bucket = ?))
-        GROUP BY pool_key`,
-      [memberId, weekBuckets.gemini, weekBuckets["3p"]]
+    // 一次主键范围查询读取 member_week_totals（全组每人每池仅 1 行），同时供给本人本周期统计与全组成员汇总
+    const weekTotalRows = await this.db.all(
+      `SELECT member_id, pool_key, attributed_pct, charge_fen, weighted_units
+         FROM member_week_totals
+        WHERE (pool_key = 'gemini' AND week_bucket = ?)
+           OR (pool_key = '3p' AND week_bucket = ?)`,
+      [weekBuckets.gemini, weekBuckets["3p"]]
     );
 
     const weekSummary = {
@@ -1376,14 +1717,25 @@ export class LedgerStore {
       thirdPartyPct: 0,
       thirdPartyChargeFen: 0,
     };
-    for (const r of weekStats) {
+    const pMap = new Map();
+    for (const r of weekTotalRows) {
+      const pctRounded = Math.round(Number(r.attributed_pct || 0) * 100) / 100;
+      const chargeRounded = Math.round(Number(r.charge_fen || 0));
+      const cur = pMap.get(r.member_id) || { geminiPct: 0, thirdPartyPct: 0 };
       if (r.pool_key === "3p") {
-        weekSummary.thirdPartyPct = Math.round(Number(r.total_pct || 0) * 100) / 100;
-        weekSummary.thirdPartyChargeFen = Math.round(Number(r.total_charge_fen || 0));
+        cur.thirdPartyPct = pctRounded;
+        if (r.member_id === memberId) {
+          weekSummary.thirdPartyPct = pctRounded;
+          weekSummary.thirdPartyChargeFen = chargeRounded;
+        }
       } else {
-        weekSummary.geminiPct = Math.round(Number(r.total_pct || 0) * 100) / 100;
-        weekSummary.geminiChargeFen = Math.round(Number(r.total_charge_fen || 0));
+        cur.geminiPct = pctRounded;
+        if (r.member_id === memberId) {
+          weekSummary.geminiPct = pctRounded;
+          weekSummary.geminiChargeFen = chargeRounded;
+        }
       }
+      pMap.set(r.member_id, cur);
     }
 
     const recentTx = await this.db.all(
@@ -1419,21 +1771,9 @@ export class LedgerStore {
     const p3CycleStartMs = Number.isFinite(p3ResetMs)
       ? Math.max(nowMs - 7 * 24 * 3600 * 1000, p3ResetMs - 7 * 24 * 3600 * 1000)
       : nowMs - 7 * 24 * 3600 * 1000;
-    const p3ReqRows = settings.restrict_3p_for_members
-      ? await this.db.all(
-          `SELECT member_id, SUM(request_count) AS reqs
-             FROM usage_reports
-            WHERE slice_start_ms >= ?
-              AND pool_key = '3p'
-              AND (CASE WHEN event_ts_ms > 0 THEN event_ts_ms ELSE slice_start_ms END) >= ?
-            GROUP BY +member_id`,
-          [p3CycleStartMs - SLICE_MS, p3CycleStartMs]
-        )
-      : [];
-    const p3ReqMap = new Map();
-    for (const r of p3ReqRows) {
-      p3ReqMap.set(r.member_id, Number(r.reqs || 0));
-    }
+    const p3ReqMap = settings.restrict_3p_for_members
+      ? await this.computeCycle3pRequestMap(p3CycleStartMs)
+      : new Map();
 
     const isPrepaid = settings.ledger_mode === "prepaid";
     const currentRuleVersion = Math.max(1, Number(settings.rule_version) || 1);
@@ -1474,25 +1814,14 @@ export class LedgerStore {
 
     const showPeerShares = settings.show_peer_shares_to_members !== false;
     let peers = [];
+    let ownerTierFromPeers = null;
     if (showPeerShares) {
       const offlineGraceMs = Math.max(3, Number(settings.offline_grace_minutes) || 12) * 60 * 1000;
       const peerMembers = await this.db.all(
-        "SELECT id, name, role, last_seen_at, COALESCE(collection_status, 'active') AS collection_status FROM members WHERE status = 'active' ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, created_at ASC"
+        "SELECT id, name, role, last_seen_at, COALESCE(collection_status, 'active') AS collection_status, COALESCE(account_tier, '') AS account_tier FROM members WHERE status = 'active' ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, created_at ASC"
       );
-      const peerAllocs = await this.db.all(
-        `SELECT member_id, pool_key, SUM(attributed_pct) AS total_pct
-           FROM slice_allocations
-          WHERE (pool_key = 'gemini' AND week_bucket = ?) OR (pool_key = '3p' AND week_bucket = ?)
-          GROUP BY +member_id, +pool_key`,
-        [weekBuckets.gemini, weekBuckets["3p"]]
-      );
-      const pMap = new Map();
-      for (const r of peerAllocs) {
-        const cur = pMap.get(r.member_id) || { geminiPct: 0, thirdPartyPct: 0 };
-        if (r.pool_key === "3p") cur.thirdPartyPct = Math.round(Number(r.total_pct || 0) * 100) / 100;
-        else cur.geminiPct = Math.round(Number(r.total_pct || 0) * 100) / 100;
-        pMap.set(r.member_id, cur);
-      }
+      const firstOwner = peerMembers.find((pm) => pm.role === "owner");
+      ownerTierFromPeers = normalizeAccountTier(firstOwner?.account_tier || "");
       const capPct = usageRules.memberWeeklyCapPct;
       const applyCapOwner = usageRules.applyCapToOwner;
       const restrict3p = Boolean(usageRules.restrict3pForMembers);
@@ -1523,7 +1852,15 @@ export class LedgerStore {
       });
     }
 
-    const effectivePlanTier = await this.resolveEffectivePlanTier(settings);
+    const rawPlanTier = String(settings?.plan_tier || "auto").toLowerCase();
+    const effectivePlanTier =
+      rawPlanTier === "pro" || rawPlanTier === "ultra"
+        ? rawPlanTier
+        : ownerTierFromPeers !== null
+          ? ownerTierFromPeers
+          : member.role === "owner"
+            ? normalizeAccountTier(member.account_tier || "")
+            : await this.resolveEffectivePlanTier(settings);
     return {
       id: member.id,
       name: member.name,
@@ -1590,17 +1927,18 @@ export class LedgerStore {
     );
 
     const allocRows = await this.db.all(
-      `SELECT member_id, pool_key, SUM(attributed_pct) AS total_pct, SUM(charge_fen) AS total_charge_fen, SUM(weighted_units) AS total_units
-         FROM slice_allocations
-        WHERE (pool_key = 'gemini' AND week_bucket = ?) OR (pool_key = '3p' AND week_bucket = ?)
-        GROUP BY +member_id, +pool_key`,
+      `SELECT member_id, pool_key, attributed_pct AS total_pct, charge_fen AS total_charge_fen, weighted_units AS total_units
+         FROM member_week_totals
+        WHERE (pool_key = 'gemini' AND week_bucket = ?)
+           OR (pool_key = '3p' AND week_bucket = ?)`,
       [weekBuckets.gemini, weekBuckets["3p"]]
     );
 
     const rawReportRows = await this.db.all(
-      `SELECT member_id, pool_key, SUM(request_count) AS reqs, SUM(uncached_input_tokens + cache_read_tokens + cache_write_tokens) AS in_toks, SUM(output_tokens) AS out_toks
-         FROM usage_reports
-        WHERE slice_start_ms >= ?
+      `SELECT member_id, pool_key, SUM(request_count) AS reqs, SUM(input_tokens) AS in_toks, SUM(output_tokens) AS out_toks
+         FROM usage_slice_rollups
+        WHERE pool_key IN ('gemini', '3p')
+          AND slice_start_ms >= ?
         GROUP BY +member_id, +pool_key`,
       [nowMs - 7 * 24 * 3600 * 1000]
     );
@@ -1634,21 +1972,9 @@ export class LedgerStore {
     const p3CycleAdminStartMs = Number.isFinite(p3ResetAdminMs)
       ? Math.max(nowMs - 7 * 24 * 3600 * 1000, p3ResetAdminMs - 7 * 24 * 3600 * 1000)
       : nowMs - 7 * 24 * 3600 * 1000;
-    const p3ReqAdminRows = settings.restrict_3p_for_members
-      ? await this.db.all(
-          `SELECT member_id, SUM(request_count) AS reqs
-             FROM usage_reports
-            WHERE slice_start_ms >= ?
-              AND pool_key = '3p'
-              AND (CASE WHEN event_ts_ms > 0 THEN event_ts_ms ELSE slice_start_ms END) >= ?
-            GROUP BY +member_id`,
-          [p3CycleAdminStartMs - SLICE_MS, p3CycleAdminStartMs]
-        )
-      : [];
-    const p3ReqAdminMap = new Map();
-    for (const r of p3ReqAdminRows) {
-      p3ReqAdminMap.set(r.member_id, Number(r.reqs || 0));
-    }
+    const p3ReqAdminMap = settings.restrict_3p_for_members
+      ? await this.computeCycle3pRequestMap(p3CycleAdminStartMs)
+      : new Map();
 
     const usageRules = evaluateUsageRulesStatus({
       settings,
