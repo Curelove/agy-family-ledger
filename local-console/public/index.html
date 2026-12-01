@@ -48,6 +48,24 @@
       </div>
     </header>
 
+    <section class="group-rail" id="group-rail" aria-label="家庭组切换">
+      <div class="group-rail-tabs" id="group-rail-tabs" role="tablist" aria-label="已建家庭组列表">
+        <button type="button" class="group-tab active" role="tab" aria-selected="true">
+          <span class="group-tab-name">正在读取家庭组…</span>
+        </button>
+      </div>
+      <div class="group-rail-actions">
+        <button type="button" class="btn-ghost btn-compact" id="btn-open-create-group">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span>新建家庭组</span>
+        </button>
+        <button type="button" class="btn-ghost btn-compact" id="btn-sync-all-owners" title="将全部活跃家庭组的组长凭证无损合并写入本机 Antigravity 插件">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span id="btn-sync-all-owners-label">同步全部组长档案到本机</span>
+        </button>
+      </div>
+    </section>
+
     <nav class="index-tabs" role="tablist" aria-label="看板导航">
       <button class="index-tab active" data-tab="overview" role="tab" aria-selected="true">看板总览</button>
       <button class="index-tab" data-tab="alerts" role="tab" aria-selected="false">
@@ -57,11 +75,16 @@
       <button class="index-tab" data-tab="settings" role="tab" aria-selected="false">设置</button>
     </nav>
 
-    <main class="ledger-page">
+    <main class="ledger-page" id="ledger-page">
+      <div class="console-error-bar" id="console-error-bar" role="alert" hidden>
+        <span id="console-error-text">读取云端数据超时，请检查网络或管理员密钥后重试。</span>
+        <button type="button" class="btn-soft" id="btn-retry-load">立即重试</button>
+      </div>
+
       <!-- 视图 1：看板总览 -->
       <section class="tab-view active" id="view-overview">
         <div class="local-warn-box" id="owner-sync-warn" style="margin-bottom:16px;" hidden>
-          <span>检测到本机已安装的组长插件当前指向（<strong id="owner-old-url">--</strong>），与当前管理台存储位置不一致。若需同步切换，请点击下方组长行右侧的「装到本机」更新配置，无需重启即可生效。</span>
+          <span>检测到本机已安装的组长插件当前指向（<strong id="owner-old-url">--</strong>），与当前管理台存储位置不一致。若需同步切换，请点击上方「同步全部组长档案到本机」或组长行右侧的「装到本机」更新配置，无需重启即可生效。</span>
         </div>
 
         <div class="waterline-band">
@@ -84,7 +107,7 @@
             <div class="meter-foot">
               <span>5 小时窗口剩余：<strong id="ov-gem-5h-pct">--</strong></span>
               <span class="floor-foot" id="ov-gem-floor-foot" hidden></span>
-              <span id="ov-gem-reset">等待组长插件同步</span>
+              <span id="ov-gem-reset">等待组长或已验真成员首次同步</span>
             </div>
           </div>
 
@@ -109,8 +132,16 @@
             <div class="meter-foot">
               <span>5 小时窗口剩余：<strong id="ov-3p-5h-pct">--</strong></span>
               <span class="floor-foot" id="ov-3p-floor-foot" hidden></span>
-              <span id="ov-3p-reset">等待组长插件同步</span>
+              <span id="ov-3p-reset">等待组长或已验真成员首次同步</span>
             </div>
+          </div>
+
+          <div class="waterline-source-row">
+            <span class="waterline-source-main">
+              <span class="source-dot" id="ov-quota-source-dot"></span>
+              <span id="ov-quota-source-text">等待组长或已验真成员首次同步水位</span>
+            </span>
+            <span class="waterline-source-policy" id="ov-quota-authority-text">组长为主 · 离线自动接管</span>
           </div>
         </div>
 
@@ -287,12 +318,31 @@
               <div class="price-hint-line" id="usage-rule-preview">当前未设置使用约定，成员侧边栏将保持精简。</div>
             </div>
 
-            <div class="toggle-row">
-              <div>
-                <div class="toggle-title">仅由组长设备同步官方总剩余额度</div>
-                <div class="toggle-sub">开启后普通成员只上报自身 Token 计数，不能修改总剩余额度；组长关机期间成员记录照常保存，开机后自动合并计算。</div>
+            <div class="form-field">
+              <label>官方总剩余额度同步权限</label>
+              <div class="choice-rail" role="radiogroup" aria-label="官方总剩余额度同步权限">
+                <label class="choice-item">
+                  <input type="radio" name="quota-authority" value="owner_with_failover" checked/>
+                  <div>
+                    <div class="choice-title">组长为主，离线自动由单名验真成员接管（推荐）</div>
+                    <div class="choice-sub">组长在线时以组长为唯一水位源；组长切号或离线后，由单名已验真新版成员（v1.6+）接管水位同步，组长上线即刻收回。</div>
+                  </div>
+                </label>
+                <label class="choice-item">
+                  <input type="radio" name="quota-authority" value="owner_only"/>
+                  <div>
+                    <div class="choice-title">仅由组长设备同步总剩余额度</div>
+                    <div class="choice-sub">普通成员只上报自身 Token 计数，不能更新总剩余水位；组长关机期间成员记录照常保存，上线后自动合并结算。</div>
+                  </div>
+                </label>
+                <label class="choice-item">
+                  <input type="radio" name="quota-authority" value="all_members"/>
+                  <div>
+                    <div class="choice-title">全员均可上报总剩余额度</div>
+                    <div class="choice-sub">适用于无固定组长在线的自由协作组，所有已验真成员均可刷新水位。</div>
+                  </div>
+                </label>
               </div>
-              <input type="checkbox" id="set-owner-only-quota" class="switch" checked/>
             </div>
 
             <div class="toggle-row">
@@ -411,10 +461,28 @@
               </div>
             </div>
 
+            <div class="settings-panel" id="group-manage-panel">
+              <div class="update-panel-head">
+                <h2 style="margin:0;">家庭组归档与恢复</h2>
+                <span class="status-stamp" id="grp-manage-id-badge">default</span>
+              </div>
+              <p class="price-hint-line" id="grp-manage-desc" style="margin:10px 0 12px;">
+                支持在同一套云端数据库中管理多个家庭组。已发生过余额或账务的家庭组仅支持软归档，历史账目永久保留且可随时恢复。
+              </p>
+              <div class="btn-pair">
+                <button type="button" class="btn-ghost" id="btn-open-create-group-settings">新建家庭组</button>
+                <button type="button" class="btn-danger-soft" id="btn-archive-current-group" hidden>归档当前家庭组</button>
+              </div>
+              <div class="archived-groups-box" id="archived-groups-box" hidden>
+                <div class="sub-box-title" style="margin-bottom:6px;">已归档家庭组</div>
+                <div class="archived-groups-list" id="archived-groups-list"></div>
+              </div>
+            </div>
+
             <div class="settings-panel" id="console-update-panel">
               <div class="update-panel-head">
                 <h2 style="margin:0;">版本与 GitHub 更新</h2>
-                <span class="status-stamp" id="console-cur-ver-badge">v1.6.0</span>
+                <span class="status-stamp" id="console-cur-ver-badge">v1.7.0</span>
               </div>
               <div class="toggle-row" style="margin-top:12px;">
                 <div>
@@ -442,6 +510,39 @@
     </main>
   </div>
 
+  <!-- 弹窗：新建家庭组 -->
+  <div class="modal-backdrop" id="modal-create-group" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-create-group-title">
+      <div class="modal-head">
+        <h3 id="modal-create-group-title">新建家庭组</h3>
+        <button class="icon-close" data-close-modal="modal-create-group" aria-label="关闭">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="form-field">
+          <label for="create-group-name">家庭组名称</label>
+          <input id="create-group-name" type="text" maxlength="40" placeholder="例如：二号家庭组、工作室共用组"/>
+        </div>
+        <div class="form-field">
+          <label for="create-group-copy-from">初始规则模板</label>
+          <select id="create-group-copy-from">
+            <option value="">使用默认纯看板规则</option>
+          </select>
+        </div>
+        <div class="form-field" style="margin-bottom:0;">
+          <label for="create-group-owner-email">预锁该组组长邮箱（选填，仅浏览器本地算 20 位短指纹，明文不上传）</label>
+          <input id="create-group-owner-email" type="email" autocomplete="off" placeholder="例如：owner-group2@gmail.com"/>
+          <div class="hash-preview-line" id="create-group-hash-preview">填后将直接为新组组长预锁账号指纹，避免切号时误绑其他组邮箱。</div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn-ghost" data-close-modal="modal-create-group">取消</button>
+        <button class="btn-ink" id="btn-confirm-create-group">创建家庭组</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 弹窗：添加成员 -->
   <div class="modal-backdrop" id="modal-add-member" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-add-title">
@@ -455,6 +556,25 @@
         <div class="form-field">
           <label for="add-name">成员称呼</label>
           <input id="add-name" type="text" placeholder="例如：林屿、小明"/>
+        </div>
+        <div class="form-field">
+          <label>入组起算方式</label>
+          <div class="choice-rail" role="radiogroup" aria-label="入组起算方式">
+            <label class="choice-item">
+              <input type="radio" name="add-join-stage" value="pending_join" checked/>
+              <div>
+                <div class="choice-title">先验身待入组（默认推荐）</div>
+                <div class="choice-sub">成员先装插件粘贴绑定码待命，期间个人消耗绝不计入本组；拉入家庭组后自动检测起算，也可随时一键确认入组。</div>
+              </div>
+            </label>
+            <label class="choice-item">
+              <input type="radio" name="add-join-stage" value="active"/>
+              <div>
+                <div class="choice-title">已在家庭组内</div>
+                <div class="choice-sub">成员已在当前 Google 家庭组中，绑定后立即开始统计本周期用量。</div>
+              </div>
+            </label>
+          </div>
         </div>
         <div class="field-pair" id="add-prepaid-fields" hidden>
           <div class="form-field">
@@ -518,6 +638,7 @@
             <code id="inv-code-text">--</code>
             <button class="btn-soft" id="btn-copy-code-only">仅复制绑定码</button>
           </div>
+          <div class="price-hint-line" id="inv-pending-note" style="margin-top:7px;" hidden></div>
           <div class="price-hint-line" id="inv-account-lock-note" style="margin-top:7px;" hidden></div>
         </div>
       </div>

@@ -8,6 +8,9 @@
   "boundAccountMasked": "",
   "targetAccountHash": "",
   "manualPaused": false,
+  "profiles": [],
+  "selectedViewProfileId": "",
+  "followActiveAccount": true,
   "autoCheckUpdates": true,
   "ignoredUpdateVersion": ""
 }

@@ -1,5 +1,5 @@
 /**
- * Antigravity 家庭组共享额度看板 · 核心纯函数计算引擎 (v1.6.0)
+ * Antigravity 家庭组共享额度看板 · 核心纯函数计算引擎 (v1.7.0)
  *
  * 设计原则：
  * 1. 所有金额使用整数「分」（100 分 = 1.00 元），避免浮点精度误差。
@@ -54,7 +54,7 @@ export const DEFAULT_SETTINGS = {
   broadcast_blackhole_to_members: true, // 检测到未统计掉量异常时同步在全体组员侧边栏顶部公示提醒（组长标为已读后撤下）
   offline_grace_minutes: 12,
   calibration_dry_run: true, // 与 ledger_mode 保持同步，兼容旧数据
-  quota_snapshot_authority: "owner_only", // 'owner_only' | 'all_members'
+  quota_snapshot_authority: "owner_with_failover", // 'owner_with_failover' | 'owner_only' | 'all_members'
   show_peer_shares_to_members: true, // 允许成员看到组内各人的本周期与近 5 小时用量（不含余额与凭证）
 };
 
@@ -149,17 +149,81 @@ export function normalizeAccountTier(raw = "") {
   return "";
 }
 
+export function getPlanTierRank(raw = "") {
+  const t = normalizeAccountTier(raw);
+  if (t === "free") return 1;
+  if (t === "pro") return 2;
+  if (t === "ultra") return 3;
+  return 0;
+}
+
+export function normalizeQuotaAuthority(raw = "") {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "owner_only" || s === "all_members" || s === "owner_with_failover") {
+    return s;
+  }
+  return "owner_with_failover";
+}
+
+export function normalizeJoinStage(raw = "") {
+  return String(raw || "").trim().toLowerCase() === "pending_join" ? "pending_join" : "active";
+}
+
 export function normalizeCollectionStatus(raw = "") {
   const s = String(raw || "").trim().toLowerCase();
   if (
     s === "active" ||
     s === "paused_account_mismatch" ||
     s === "paused_manual" ||
-    s === "paused_identity_unavailable"
+    s === "paused_identity_unavailable" ||
+    s === "pending_join"
   ) {
     return s;
   }
   return "active";
+}
+
+/**
+ * 同成员多设备状态聚合（v1.7.0）：
+ * - 只要任意 1 台在线设备的 collectionStatus === 'active'，该成员的有效状态即为 'active'；
+ * - 仅当全部在线设备均处于暂停/待入组态时，才返回最近活跃那台设备的状态；
+ * - 无在线设备记录（如 v1.5.0 客户端）时回退至 fallbackStatus。
+ */
+export function resolveEffectiveMemberStatus(
+  devicesJson = "{}",
+  fallbackStatus = "active",
+  nowMs = Date.now(),
+  offlineGraceMs = 12 * 60 * 1000
+) {
+  let map = {};
+  try {
+    const parsed = typeof devicesJson === "string" ? JSON.parse(devicesJson || "{}") : devicesJson;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      map = parsed;
+    }
+  } catch {
+    map = {};
+  }
+  const grace = Math.max(60_000, Number(offlineGraceMs) || 12 * 60 * 1000);
+  const onlineEntries = [];
+  for (const v of Object.values(map)) {
+    if (!v || typeof v !== "object") continue;
+    const seenMs = Number(v.lastSeenMs || (v.lastSeenAt ? Date.parse(v.lastSeenAt) : 0) || 0);
+    if (seenMs > 0 && nowMs - seenMs <= grace) {
+      onlineEntries.push({
+        lastSeenMs: seenMs,
+        status: normalizeCollectionStatus(v.collectionStatus || "active"),
+      });
+    }
+  }
+  if (onlineEntries.length === 0) {
+    return normalizeCollectionStatus(fallbackStatus);
+  }
+  if (onlineEntries.some((d) => d.status === "active")) {
+    return "active";
+  }
+  onlineEntries.sort((a, b) => b.lastSeenMs - a.lastSeenMs);
+  return onlineEntries[0].status;
 }
 
 /**

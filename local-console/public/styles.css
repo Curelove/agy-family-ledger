@@ -128,6 +128,23 @@ button {
   transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
 }
 button:active { transform: translateY(1px); }
+button:disabled { opacity: 0.56; cursor: not-allowed; transform: none; }
+
+.btn-compact {
+  padding: 6px 11px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.btn-pine-soft {
+  background: var(--pine-soft);
+  color: var(--pine);
+  border-color: #C7DFDA;
+  padding: 5px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.btn-pine-soft:hover { background: #D4E8E4; border-color: #A8CFC7; }
 
 .btn-ink {
   background: var(--ink);
@@ -169,6 +186,95 @@ button:active { transform: translateY(1px); }
   font-weight: 600;
 }
 .btn-link:hover { background: var(--copper-soft); }
+
+/* 家庭组纸质书签切换轨（置于页眉与页签之间，保持高度稳态） */
+.group-rail {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: var(--well-surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 6px 8px;
+  margin-bottom: 14px;
+  min-height: 46px;
+}
+.group-rail-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex: 1 1 280px;
+  min-width: 0;
+  padding: 1px 0;
+}
+.group-rail-tabs::-webkit-scrollbar { display: none; }
+
+.group-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 240px;
+}
+.group-tab:hover {
+  background: rgba(255, 253, 249, 0.65);
+  color: var(--ink);
+}
+.group-tab.active {
+  background: var(--page-surface);
+  color: var(--ink);
+  border-color: var(--line-strong);
+  box-shadow: 0 1px 4px rgba(34, 30, 27, 0.08);
+}
+.group-tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 145px;
+}
+.group-tab-pct {
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--paper-bg);
+  color: var(--ink-soft);
+}
+.group-tab.active .group-tab-pct {
+  background: var(--pine-soft);
+  color: var(--pine);
+}
+.group-tab-pct.low {
+  background: var(--vermilion-soft);
+  color: var(--vermilion);
+}
+.group-tab-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--vermilion);
+  flex-shrink: 0;
+}
+.group-rail-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
 
 /* 顶部纸质索引导航（统一底轨承载 + 单焦点抬升） */
 .index-tabs {
@@ -226,6 +332,26 @@ button:active { transform: translateY(1px); }
   box-shadow: var(--shadow-page);
   position: relative;
   z-index: 1;
+  transition: opacity 0.16s ease;
+}
+.ledger-page.is-loading {
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.console-error-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: var(--vermilion-soft);
+  border: 1px solid #E7B8AF;
+  color: #8F3022;
+  border-radius: 10px;
+  padding: 10px 14px;
+  font-size: 13px;
+  margin-bottom: 16px;
 }
 
 .tab-view { display: none; }
@@ -234,11 +360,44 @@ button:active { transform: translateY(1px); }
 .waterline-band {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr);
-  gap: 22px;
+  gap: 14px 22px;
   background: var(--paper-bg);
   border-radius: 12px;
-  padding: 16px 20px;
+  padding: 16px 20px 13px;
   margin-bottom: 18px;
+}
+
+.waterline-source-row {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+.waterline-source-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink-soft);
+  font-weight: 600;
+}
+.source-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #BDB3A5;
+  flex-shrink: 0;
+}
+.source-dot.owner { background: var(--leaf); }
+.source-dot.failover { background: var(--copper); }
+.waterline-source-policy {
+  font-size: 12px;
+  color: var(--muted);
 }
 
 .meter-divider { background: var(--line); }
@@ -410,6 +569,7 @@ button:active { transform: translateY(1px); }
 }
 .member-card:hover { border-color: var(--line-strong); }
 .member-card.low-bal { border-left: 3px solid var(--vermilion); }
+.member-card.pending-join { border-left: 3px solid var(--copper); }
 
 .member-row {
   display: flex;
@@ -1023,6 +1183,32 @@ a.ext-btn-primary {
 }
 a.ext-btn-primary:hover { background: #22564E; }
 
+.archived-groups-box {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--line-strong);
+}
+.archived-groups-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.archived-group-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--page-surface);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 8px 11px;
+  font-size: 12.5px;
+}
+.archived-group-meta {
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .empty-box {
   padding: 24px 16px;
   text-align: center;
@@ -1059,6 +1245,9 @@ a.ext-btn-primary:hover { background: #22564E; }
 @media (max-width: 640px) {
   .ledger-shell { padding: 12px 12px 24px; }
   .ledger-page { padding: 16px 14px 20px; }
+  .group-rail { padding: 6px; gap: 8px; }
+  .group-rail-tabs { flex-basis: 100%; }
+  .group-rail-actions { width: 100%; justify-content: flex-start; }
   .waterline-band { grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 14px; }
   .meter-divider { height: 1px; width: 100%; }
   .field-pair, .drawer-grid { grid-template-columns: minmax(0, 1fr); }

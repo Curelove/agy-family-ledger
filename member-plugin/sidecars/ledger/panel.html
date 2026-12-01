@@ -50,6 +50,90 @@
   .dot.warn { background: var(--amber); }
   .dot.err { background: var(--vermilion); }
 
+  /* 多家庭组纸质书签切换条（单档案用户自动隐藏） */
+  .profile-rail {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px;
+    background: var(--well);
+    border-radius: 10px;
+    margin-bottom: 11px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .profile-rail::-webkit-scrollbar { display: none; }
+  .profile-tab {
+    appearance: none !important;
+    -webkit-appearance: none !important;
+    background: transparent !important;
+    border: 1px solid transparent !important;
+    border-radius: 7px;
+    padding: 5px 9px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-soft);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background 0.14s, color 0.14s, box-shadow 0.14s;
+  }
+  .profile-tab:hover { background: rgba(255, 253, 249, 0.65) !important; color: var(--ink); }
+  .profile-tab.is-viewed {
+    background: var(--card) !important;
+    border-color: var(--border) !important;
+    color: var(--ink);
+    box-shadow: 0 1px 3px rgba(35, 31, 28, 0.08);
+  }
+  .profile-tab:disabled { opacity: 0.65; cursor: wait; }
+  .profile-tab-pct {
+    font-variant-numeric: tabular-nums;
+    font-size: 11.5px;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .profile-tab.is-viewed .profile-tab-pct { color: var(--pine); }
+  .profile-tab-alert {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--vermilion); flex-shrink: 0;
+  }
+  .profile-tab-add {
+    padding: 5px 8px;
+    color: var(--muted);
+  }
+  .profile-tab-add:hover { color: var(--ink); }
+
+  .bystander-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: #EEF4F2;
+    border: 1px solid #C6DFD9;
+    border-left: 4px solid var(--pine);
+    border-radius: 10px;
+    padding: 8px 10px;
+    margin-bottom: 11px;
+    font-size: 12px;
+    color: #1F4E47;
+  }
+  .bystander-text { min-width: 0; flex: 1; line-height: 1.45; }
+  .quota-source-line {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 8px;
+    padding-top: 7px;
+    border-top: 1px dashed var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .quota-source-line strong { color: var(--ink-soft); font-weight: 600; }
+
   .acct-guard-bar {
     display: flex;
     align-items: center;
@@ -130,6 +214,14 @@
     border-left-color: #9A6B38;
     color: #553A1E;
   }
+  .acct-guard-card.is-pending-join {
+    background: #FBF6EC;
+    border-color: #E2CCA7;
+    border-left-color: var(--amber);
+    color: #5E3A14;
+  }
+  .acct-guard-card.is-pending-join .acct-guard-card-title { color: #53310D; }
+  .acct-guard-card.is-pending-join .acct-guard-card-badge { background: var(--amber); color: #FFFDF9; }
   .acct-guard-card-head {
     display: flex;
     align-items: center;
@@ -758,6 +850,15 @@
     </div>
   </div>
 
+  <!-- 多家庭组切换条（仅配置 >=2 个家庭组档案时显示，单组用户自动隐藏） -->
+  <nav class="profile-rail" id="profile-rail" aria-label="家庭组切换" hidden></nav>
+
+  <!-- 旁观预览提示条（切看非当前登录号所属家庭组时显示，严格只读零写库） -->
+  <div class="bystander-bar" id="bystander-bar" hidden>
+    <span class="bystander-text" id="bystander-text">旁观预览中</span>
+    <button type="button" class="acct-btn-soft" id="btn-follow-active" hidden>回到当前号</button>
+  </div>
+
   <!-- 本机多账号守卫状态条（正常匹配态 · 单行紧凑） -->
   <div class="acct-guard-bar" id="acct-guard-bar" hidden>
     <div class="acct-guard-left">
@@ -880,6 +981,9 @@
         <span id="p3-reset">重置时间待同步</span>
       </div>
     </div>
+    <div class="quota-source-line" id="quota-source-line" hidden>
+      <span id="quota-source-text">等待组长或已验真成员首次同步水位</span>
+    </div>
   </section>
 
   <!-- 全组使用约定（仅在组长配置了保留底线、单人参考上限或文字说明时展示） -->
@@ -964,12 +1068,19 @@
   <!-- 连接设置（日常收起） -->
   <details id="cfg-details">
     <summary>
-      <span>连接配置</span>
+      <span>连接与多家庭组配置</span>
       <span style="color:var(--muted);font-weight:400;" id="cfg-status">未连接</span>
     </summary>
     <div class="details-body">
       <div class="field">
-        <label for="inp-invite">更换单行绑定码</label>
+        <label for="inp-add-profile">添加新家庭组绑定码（多组共存，按登录号自动切换）</label>
+        <input id="inp-add-profile" placeholder="粘贴另一个家庭组的单行绑定码…"/>
+      </div>
+      <div style="margin-bottom:12px;">
+        <button type="button" id="btn-add-profile" style="width:100%;">添加并切入该家庭组</button>
+      </div>
+      <div class="field">
+        <label for="inp-invite">更换当前组单行绑定码</label>
         <input id="inp-invite" placeholder="https://agy-family-ledger.xxxx.workers.dev#agf_xxxx..."/>
       </div>
       <div class="field">
@@ -1031,7 +1142,7 @@ function postHeaders() {
 
 function renderUpdateUi(state) {
   const meta = state?.pluginMeta || {};
-  const curVer = String(meta.version || state?.clientVersion || "1.6.0");
+  const curVer = String(meta.version || state?.clientVersion || "1.7.0");
   const fallbackReleasesUrl = String(meta.releasesUrl || "https://github.com/Curelove/agy-family-ledger/releases");
   const autoCheck = state?.config?.autoCheckUpdates !== false;
 
@@ -1192,6 +1303,7 @@ function renderAlertStack(cards) {
         (c.badge ? '<span class="alert-callout-badge">' + esc(c.badge) + "</span>" : "") +
         "</div>" +
         '<div class="alert-callout-body">' + esc(c.body) + "</div>" +
+        (c.retryAction ? '<div style="padding-left:24px;margin-top:4px;"><button type="button" data-alert-retry="1">立即重试</button></div>' : "") +
         "</article>"
     )
     .join("");
@@ -1221,6 +1333,8 @@ const GUARD_ICONS = {
     '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="10" y1="15" x2="10" y2="9"/><line x1="14" y1="15" x2="14" y2="9"/></svg>',
   linkOff:
     '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/><line x1="2" y1="2" x2="22" y2="22"/></svg>',
+  clock:
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>',
 };
 
 function fmtTierLabel(tier) {
@@ -1228,6 +1342,87 @@ function fmtTierLabel(tier) {
   if (tier === "pro") return "Pro";
   if (tier === "free") return "Free";
   return "";
+}
+
+function fmtHHMM(ms) {
+  if (!ms || !Number.isFinite(Number(ms))) return "";
+  const d = new Date(Number(ms));
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+}
+
+function formatQuotaSourceLabel(qs, hasPools) {
+  if (!qs || typeof qs !== "object") {
+    return hasPools ? "" : "等待组长或已验真成员首次同步水位";
+  }
+  const tStr = fmtHHMM(qs.lastCapturedAtMs);
+  if (qs.state === "member_failover") {
+    return "水位由组员 " + (qs.reporterName || "已验真成员") + " 接管同步中" + (tStr ? "（" + tStr + "）" : "");
+  }
+  if (qs.state === "owner_active") {
+    return "水位由组长实时同步" + (tStr ? "（" + tStr + "）" : "");
+  }
+  if (tStr) {
+    return "全组离线 · 水位停留在 " + tStr;
+  }
+  return "等待组长或已验真成员首次同步水位";
+}
+
+let profileSwitchBusy = false;
+
+function renderMultiGroupUi(state) {
+  const rail = $("profile-rail");
+  const bystanderBar = $("bystander-bar");
+  const mg = state?.multiGroup || null;
+  const profiles = Array.isArray(mg?.profiles) ? mg.profiles : [];
+
+  if (profiles.length <= 1) {
+    rail.hidden = true;
+    rail.innerHTML = "";
+    bystanderBar.hidden = true;
+    $("btn-unbind-cfg").textContent = "断开";
+    return;
+  }
+
+  $("btn-unbind-cfg").textContent = "移除当前组";
+  rail.hidden = false;
+  rail.innerHTML =
+    profiles
+      .map((p) => {
+        const dotCls = p.isActiveCollector ? "dot ok" : "dot";
+        const pctStr = typeof p.geminiWeeklyPct === "number" ? p.geminiWeeklyPct.toFixed(0) + "%" : "--";
+        const alertDot = p.hasAlert ? '<span class="profile-tab-alert" title="有未读异常或同步提示"></span>' : "";
+        return (
+          '<button type="button" class="profile-tab' + (p.isViewed ? " is-viewed" : "") + '"' +
+          ' data-select-profile="' + esc(p.profileId) + '"' +
+          (profileSwitchBusy ? " disabled" : "") +
+          ' title="' + esc(p.label) + (p.isActiveCollector ? "（当前登录采集中）" : "（点击只读旁观）") + '">' +
+          '<span class="' + dotCls + '"></span>' +
+          '<span>' + esc(p.label || "家庭组") + "</span>" +
+          '<span class="profile-tab-pct">' + esc(pctStr) + "</span>" +
+          alertDot +
+          "</button>"
+        );
+      })
+      .join("") +
+    '<button type="button" class="profile-tab profile-tab-add" id="btn-rail-add-profile" title="添加更多家庭组">+</button>';
+
+  const isBystander = Boolean(mg?.isViewingBystander);
+  bystanderBar.hidden = !isBystander;
+  if (isBystander) {
+    const qs = state?.memberView?.quotaSource || null;
+    const tStr = fmtHHMM(qs?.lastCapturedAtMs);
+    let desc = "旁观预览（等待首次同步水位）";
+    if (qs?.state === "member_failover") {
+      desc = "旁观预览（组员 " + (qs.reporterName || "已验真成员") + " 接管水位中）";
+    } else if (qs?.state === "owner_active") {
+      desc = "旁观预览（组长同步中" + (tStr ? " · " + tStr : "") + "）";
+    } else if (tStr) {
+      desc = "旁观预览（全组离线 · 停留在 " + tStr + "）";
+    }
+    $("bystander-text").textContent = desc;
+    $("btn-follow-active").hidden = !Boolean(mg?.activeCollectProfileId);
+  }
 }
 
 let rebindConfirmOpen = false;
@@ -1238,11 +1433,40 @@ function renderAccountGuardUi(state) {
   const configured = Boolean(state?.configured);
   const blocked = state?.accountBlocked || null;
   const ag = state?.accountGuard || {};
+  const mg = state?.multiGroup || {};
   const cs = String(ag.collectionState || (configured ? "ACTIVE_MATCH" : "UNBOUND"));
 
   if (!configured || blocked) {
     bar.hidden = true;
     card.hidden = true;
+    return;
+  }
+
+  // 多组模式下正在旁观其他组，且本机当前登录号已在后台正常采集对应家庭组 -> 仅显示上方平和旁观条，不弹切号告警卡
+  if (mg.isViewingBystander && mg.activeCollectProfileId) {
+    bar.hidden = true;
+    card.hidden = true;
+    return;
+  }
+
+  if (cs === "PENDING_JOIN") {
+    bar.hidden = true;
+    card.hidden = false;
+    card.className = "acct-guard-card is-pending-join";
+    $("acct-card-ico").innerHTML = GUARD_ICONS.clock;
+    $("acct-card-title").textContent = "待入组验身中（个人消耗不计入本组）";
+    $("acct-card-badge").textContent = "待入组";
+
+    const curMasked = ag.currentAccountMasked || ag.boundAccountMasked || "当前账号";
+    const tierLabel = fmtTierLabel(ag.currentAccountTier || ag.joinProbe?.latestTier || "");
+    const probeNote = tierLabel ? "当前检测到档位 " + tierLabel + "，" : "";
+    $("acct-card-body").textContent =
+      "已为 " + curMasked + " 开启预装待命：" + probeNote + "拉入 Google 家庭组前你的个人消耗与配额均不会计入本组账本。入组后插件会自动识别并从入组那一刻起算。";
+    const actionsEl = $("acct-card-actions");
+    actionsEl.hidden = false;
+    actionsEl.innerHTML = '<button type="button" class="amber-btn" id="btn-check-join-now">立即检测入组</button>';
+    $("acct-rebind-box").hidden = true;
+    rebindConfirmOpen = false;
     return;
   }
 
@@ -1369,6 +1593,9 @@ function renderSyncQueueUi(state) {
   } else if (inFlight) {
     cls = "is-syncing";
     label = pending > 0 ? "正在同步 " + pending + " 条…" : "正在同步…";
+  } else if (colState === "PENDING_JOIN") {
+    cls = "is-pending";
+    label = "待入组验身";
   } else if (colState === "PAUSED_ACCOUNT_MISMATCH") {
     cls = "is-idle";
     label = "切号已暂停";
@@ -1480,6 +1707,7 @@ function render(state) {
   }
 
   const colState = String(state.accountGuard?.collectionState || "ACTIVE_MATCH");
+  const mg = state.multiGroup || {};
   if (!state.configured) {
     dot.className = "dot warn";
     syncText.textContent = "等待粘贴绑定码";
@@ -1494,6 +1722,13 @@ function render(state) {
   } else if (state.lastError) {
     dot.className = "dot err";
     syncText.textContent = "同步暂未连通，记录已暂存本地";
+  } else if (mg.isViewingBystander) {
+    dot.className = "dot pine";
+    const t = state.lastSyncAt ? new Date(state.lastSyncAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
+    syncText.textContent = "只读旁观中" + (t ? " · " + t : "");
+  } else if (colState === "PENDING_JOIN") {
+    dot.className = "dot warn";
+    syncText.textContent = "待入组验身中（个人消耗不计入）";
   } else if (colState === "PAUSED_ACCOUNT_MISMATCH") {
     dot.className = "dot pine";
     syncText.textContent = "当前为其他账号 · 本机统计已自动暂停";
@@ -1506,12 +1741,16 @@ function render(state) {
   } else {
     dot.className = "dot ok";
     const t = state.lastSyncAt ? new Date(state.lastSyncAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "刚刚";
-    syncText.textContent = "已同步 · " + t;
+    syncText.textContent = "当前登录采集中 · " + t;
   }
 
+  renderMultiGroupUi(state);
   renderAccountGuardUi(state);
   renderSyncQueueUi(state);
-  $("cfg-status").textContent = state.configured ? "已连接 (" + state.config.tokenPreview + ")" : "未连接";
+  const profCount = Array.isArray(mg.profiles) ? mg.profiles.length : 0;
+  $("cfg-status").textContent = state.configured
+    ? (profCount > 1 ? profCount + " 个家庭组 · " : "已连接 (") + state.config.tokenPreview + (profCount > 1 ? "" : ")")
+    : "未连接";
 
   $("banner-err").classList.remove("show");
   $("banner-err-text").textContent = "";
@@ -1531,6 +1770,7 @@ function render(state) {
       title: "同步暂未连通（记录已暂存本地）",
       badge: "等待重连",
       body: state.lastError,
+      retryAction: true,
     });
   }
 
@@ -1768,6 +2008,12 @@ function render(state) {
   $("p3-5h-pct").textContent = pctText(p35?.remainingPct);
   $("p3-reset").textContent = fmtReset(p3W?.resetAt);
 
+  const qsLabel = formatQuotaSourceLabel(mv.quotaSource, Boolean(gemW || p3W));
+  $("quota-source-line").hidden = !qsLabel;
+  if (qsLabel) {
+    $("quota-source-text").textContent = qsLabel;
+  }
+
   $("gem-floor-mark").hidden = !(floorPct > 0);
   $("p3-floor-mark").hidden = !(floorPct > 0);
   $("gem-floor-hint").hidden = !(floorPct > 0);
@@ -1789,6 +2035,7 @@ function render(state) {
         const dotCls = p.online ? "dot ok" : "dot";
         const displayName = String(p.name || "").replace(/[（(]我自己[）)]$/, "").trim() || (p.role === "owner" ? "组长" : "成员");
         const tag = p.isSelf ? "我" : (p.role === "owner" && displayName !== "组长" ? "组长" : "");
+        const pendingBadge = p.joinStage === "pending_join" ? '<span class="peer-tag">待入组</span>' : "";
         const capBadge = p.capReached ? '<span class="peer-tag warn">达上限</span>' : "";
         const poolBadge = p.poolViolated ? '<span class="peer-tag danger">误用 3P</span>' : "";
         const h5Parts = [];
@@ -1798,7 +2045,7 @@ function render(state) {
         return (
           '<div class="peer-row">' +
           '<div class="peer-name"><span class="' + dotCls + '"></span><span>' + esc(displayName) + "</span>" +
-          (tag ? '<span class="peer-tag">' + tag + "</span>" : "") + poolBadge + capBadge +
+          (tag ? '<span class="peer-tag">' + tag + "</span>" : "") + pendingBadge + poolBadge + capBadge +
           "</div>" +
           '<div class="peer-right"><div class="peer-nums">Gemini ' + Number(p.geminiPct || 0).toFixed(1) + "% · 3P " + Number(p.thirdPartyPct || 0).toFixed(1) + "%</div>" + h5Line + "</div>" +
           "</div>"
@@ -1920,9 +2167,64 @@ async function handleConfirmRules() {
 }
 
 async function handleUnbind() {
-  const res = await fetch("/api/unbind", { method: "POST", headers: postHeaders(), body: "{}" });
+  const mg = latestStateCache?.multiGroup || {};
+  const isMulti = Array.isArray(mg.profiles) && mg.profiles.length > 1;
+  const endpoint = isMulti ? "/api/profile/remove" : "/api/unbind";
+  const body = isMulti ? JSON.stringify({ profileId: mg.viewedProfileId || "" }) : "{}";
+  const res = await fetch(endpoint, { method: "POST", headers: postHeaders(), body });
   const data = await res.json().catch(() => ({}));
   if (data.state) render(data.state);
+}
+
+async function handleSelectProfile(payload) {
+  if (profileSwitchBusy) return;
+  profileSwitchBusy = true;
+  if (latestStateCache) renderMultiGroupUi(latestStateCache);
+  try {
+    const res = await fetch("/api/profile/select", {
+      method: "POST",
+      headers: postHeaders(),
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      $("banner-err").classList.add("show");
+      $("banner-err-text").textContent = data.error || "切换家庭组失败";
+      return;
+    }
+    if (data.state) render(data.state);
+  } finally {
+    profileSwitchBusy = false;
+    if (latestStateCache) renderMultiGroupUi(latestStateCache);
+  }
+}
+
+async function handleAddProfile() {
+  const inp = $("inp-add-profile");
+  const btn = $("btn-add-profile");
+  const code = inp.value.trim();
+  if (!code) return;
+  btn.disabled = true;
+  btn.textContent = "正在添加并连接…";
+  try {
+    const res = await fetch("/api/profile/add", {
+      method: "POST",
+      headers: postHeaders(),
+      body: JSON.stringify({ inviteCode: code }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      $("banner-err").classList.add("show");
+      $("banner-err-text").textContent = data.error || "添加家庭组失败，请核对绑定码格式";
+      return;
+    }
+    inp.value = "";
+    $("cfg-details").open = false;
+    if (data.state) render(data.state);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "添加并切入该家庭组";
+  }
 }
 
 async function runUpdateCheck(force = false) {
@@ -2079,6 +2381,11 @@ async function triggerManualSync() {
 
 $("btn-sync").addEventListener("click", triggerManualSync);
 $("btn-drawer-sync").addEventListener("click", triggerManualSync);
+$("alert-stack").addEventListener("click", (e) => {
+  if (e.target.closest("[data-alert-retry]")) {
+    triggerManualSync();
+  }
+});
 $("btn-queue-detail").addEventListener("click", () => {
   syncDrawerOpen = !syncDrawerOpen;
   if (latestStateCache) renderSyncQueueUi(latestStateCache);
@@ -2098,6 +2405,23 @@ $("btn-save-invite").addEventListener("click", () => {
 $("btn-confirm-rules").addEventListener("click", handleConfirmRules);
 $("btn-unbind-reject").addEventListener("click", handleUnbind);
 $("btn-unbind-cfg").addEventListener("click", handleUnbind);
+$("btn-add-profile").addEventListener("click", handleAddProfile);
+$("btn-follow-active").addEventListener("click", () => {
+  handleSelectProfile({ followActiveAccount: true });
+});
+$("profile-rail").addEventListener("click", (e) => {
+  if (e.target.closest("#btn-rail-add-profile")) {
+    $("cfg-details").open = true;
+    $("inp-add-profile")?.focus();
+    $("cfg-details").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    return;
+  }
+  const tab = e.target.closest("[data-select-profile]");
+  if (tab) {
+    const pid = tab.getAttribute("data-select-profile") || "";
+    if (pid) handleSelectProfile({ profileId: pid });
+  }
+});
 
 async function setManualPause(paused) {
   const res = await fetch("/api/pause-toggle", {
@@ -2119,6 +2443,17 @@ $("btn-manual-pause").addEventListener("click", () => {
 });
 
 $("acct-card-actions").addEventListener("click", async (e) => {
+  const joinBtn = e.target.closest("#btn-check-join-now");
+  if (joinBtn) {
+    joinBtn.disabled = true;
+    joinBtn.textContent = "正在检测…";
+    try {
+      await triggerManualSync();
+    } finally {
+      joinBtn.disabled = false;
+    }
+    return;
+  }
   const resumeBtn = e.target.closest("#btn-resume-manual");
   if (resumeBtn) {
     resumeBtn.disabled = true;

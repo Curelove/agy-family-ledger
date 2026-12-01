@@ -106,7 +106,7 @@ function enrichOut(out) {
 }
 
 function startSyncLoop() {
-  // 1. 12 秒本地零流量账号守卫（切号即时停采 + 持续快进 EOF）
+  // 1. 12 秒本地零流量账号守卫（切号即时停采 + 待入组快检 + 持续快进 EOF）
   const initGuard = setTimeout(() => {
     collector.tickAccountGuard().catch(() => {});
   }, 800);
@@ -182,14 +182,52 @@ if (IS_HOSTED_SIDECAR) {
   );
 
   app.api(
+    "/api/profile/select",
+    async (data) => {
+      try {
+        const out = await collector.selectProfile(data || {});
+        return jsonResp(enrichOut(out));
+      } catch (err) {
+        return jsonResp({ ok: false, error: String(err?.message || err), state: buildFullState() });
+      }
+    },
+    "POST"
+  );
+
+  app.api(
+    "/api/profile/add",
+    async (data) => {
+      try {
+        const entry = collector.addOrUpdateProfile(data || {}, { selectNew: true });
+        const out = await collector.syncOnce();
+        return jsonResp(enrichOut({ ...out, profileId: entry.profileId }));
+      } catch (err) {
+        return jsonResp({ ok: false, error: String(err?.message || err), state: buildFullState() });
+      }
+    },
+    "POST"
+  );
+
+  app.api(
+    "/api/profile/remove",
+    (data) => {
+      try {
+        collector.removeProfile(String(data?.profileId || ""));
+        return jsonResp({ ok: true, state: buildFullState() });
+      } catch (err) {
+        return jsonResp({ ok: false, error: String(err?.message || err), state: buildFullState() });
+      }
+    },
+    "POST"
+  );
+
+  app.api(
     "/api/pause-toggle",
     async (data) => {
       try {
         const paused = Boolean(data?.paused);
         collector.setManualPaused(paused);
-        const out = collector.config.serverUrl && collector.config.memberToken
-          ? await collector.syncOnce()
-          : { ok: true };
+        const out = collector._isConfigured() ? await collector.syncOnce() : { ok: true };
         return jsonResp(enrichOut(out));
       } catch (err) {
         return jsonResp({ ok: false, error: String(err?.message || err), state: buildFullState() });
@@ -361,12 +399,35 @@ if (IS_HOSTED_SIDECAR) {
       const out = await collector.syncOnce();
       return sendJson(enrichOut(out));
     }
+    if (u.pathname === "/api/profile/select" && req.method === "POST") {
+      try {
+        const out = await collector.selectProfile(body || {});
+        return sendJson(enrichOut(out));
+      } catch (err) {
+        return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
+      }
+    }
+    if (u.pathname === "/api/profile/add" && req.method === "POST") {
+      try {
+        const entry = collector.addOrUpdateProfile(body || {}, { selectNew: true });
+        const out = await collector.syncOnce();
+        return sendJson(enrichOut({ ...out, profileId: entry.profileId }));
+      } catch (err) {
+        return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
+      }
+    }
+    if (u.pathname === "/api/profile/remove" && req.method === "POST") {
+      try {
+        collector.removeProfile(String(body?.profileId || ""));
+        return sendJson({ ok: true, state: buildFullState() });
+      } catch (err) {
+        return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
+      }
+    }
     if (u.pathname === "/api/pause-toggle" && req.method === "POST") {
       try {
         collector.setManualPaused(Boolean(body?.paused));
-        const out = collector.config.serverUrl && collector.config.memberToken
-          ? await collector.syncOnce()
-          : { ok: true };
+        const out = collector._isConfigured() ? await collector.syncOnce() : { ok: true };
         return sendJson(enrichOut(out));
       } catch (err) {
         return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);

@@ -1,11 +1,11 @@
 /**
- * Antigravity 家庭组共享额度看板 · 本地管理控制台后端 (v1.6.0)
+ * Antigravity 家庭组共享额度看板 · 本地管理控制台后端 (v1.7.0)
  *
  * 特性：
- * - 支持 Cloudflare Workers 云端同步与本机 SQLite 离线存储切换。
- * - 零私包分发：所有成员统一从 GitHub Releases 官方构建包或仓库源码安装插件，组长仅发送含初始约定的纯文本绑定码。
+ * - 支持 Cloudflare Workers 云端同步与本机 SQLite 离线存储切换，原生支持多家庭组切换、建组与归档。
+ * - 零私包分发：所有成员统一从 GitHub Releases 官方构建包或仓库源码安装插件，组长仅发送含初始约定与待入组标记的纯文本绑定码。
  * - 启用本地随机一次性 Session Token + Origin / Content-Type 校验，彻底防跨站请求伪造（CSRF）。
- * - 切换为云端同步模式后自动拦截本地死库心跳，并提示同步更新组长本机插件地址，杜绝本地/云端脑裂。
+ * - 「同步全部组长档案到本机」先将既有已装插件完整备份至 backups/auto 与 backups/latest-current，再无损合并全部活跃家庭组组长凭证到 profiles[]。
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { LedgerStore, wrapNodeSqliteAdapter } from "../shared/ledger-store.mjs";
 import { formatPricingRuleSummary } from "../shared/billing-engine.mjs";
-import { buildInviteCode } from "../member-plugin/sidecars/ledger/collector.mjs";
+import { buildInviteCode, deriveProfileId } from "../member-plugin/sidecars/ledger/collector.mjs";
 import { UpdateService } from "../member-plugin/sidecars/ledger/update-service.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -32,6 +32,7 @@ const CONFIG_FILE = path.join(DATA_DIR, "console_config.json");
 const LOCAL_DB_FILE = path.join(DATA_DIR, "local_ledger.sqlite");
 const GITHUB_REPO_URL = "https://github.com/Curelove/agy-family-ledger";
 const SESSION_TOKEN = crypto.randomBytes(24).toString("hex");
+const CONSOLE_VERSION = "1.7.0";
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -105,14 +106,23 @@ function inspectOwnerLocalPluginTarget(cfg, serverPort) {
   );
   try {
     if (!fs.existsSync(pluginCfgPath)) {
-      return { installed: false, currentServerUrl: "", needsSync: false };
+      return { installed: false, currentServerUrl: "", needsSync: false, profileCount: 0 };
     }
     const parsed = JSON.parse(fs.readFileSync(pluginCfgPath, "utf8").replace(/^\uFEFF/, ""));
-    const curUrl = String(parsed?.serverUrl || "").trim().replace(/\/+$/, "");
-    const needsSync = Boolean(curUrl && curUrl !== expectedUrl);
-    return { installed: true, currentServerUrl: curUrl, needsSync };
+    const profiles = Array.isArray(parsed?.profiles) ? parsed.profiles : [];
+    const curUrl = String(parsed?.serverUrl || profiles[0]?.serverUrl || "").trim().replace(/\/+$/, "");
+    const anyMatchesExpected =
+      curUrl === expectedUrl ||
+      profiles.some((p) => String(p?.serverUrl || "").trim().replace(/\/+$/, "") === expectedUrl);
+    const needsSync = Boolean((curUrl || profiles.length > 0) && !anyMatchesExpected);
+    return {
+      installed: true,
+      currentServerUrl: curUrl,
+      needsSync,
+      profileCount: profiles.length > 0 ? profiles.length : curUrl ? 1 : 0,
+    };
   } catch {
-    return { installed: false, currentServerUrl: "", needsSync: false };
+    return { installed: false, currentServerUrl: "", needsSync: false, profileCount: 0 };
   }
 }
 
@@ -120,15 +130,15 @@ const sqliteDb = new DatabaseSync(LOCAL_DB_FILE);
 const localStore = new LedgerStore(wrapNodeSqliteAdapter(sqliteDb));
 await localStore.ensureSchema(fs.readFileSync(SCHEMA_PATH, "utf8"));
 
-async function proxyToCloud(cfg, apiPath, method = "GET", body = null) {
+async function proxyToCloud(cfg, apiPathWithSearch, method = "GET", body = null) {
   if (!cfg.cloudWorkerUrl || !cfg.adminSecret) {
     throw new Error("云端模式需先填写 Cloudflare Worker 地址和管理员密钥");
   }
-  const url = `${cfg.cloudWorkerUrl}${apiPath}`;
+  const url = `${cfg.cloudWorkerUrl}${apiPathWithSearch}`;
   const resp = await fetch(url, {
     method,
     headers: {
-      "User-Agent": "AgyFamilyLedger/1.6.0",
+      "User-Agent": `AgyFamilyLedger/${CONSOLE_VERSION}`,
       "Content-Type": "application/json",
       "X-Admin-Secret": cfg.adminSecret,
     },
@@ -142,54 +152,108 @@ async function proxyToCloud(cfg, apiPath, method = "GET", body = null) {
   return data;
 }
 
-async function callBackend(apiPath, method = "GET", body = null) {
+async function callBackend(apiPathWithSearch, method = "GET", body = null) {
   const cfg = loadConsoleConfig();
   if (cfg.mode === "cloud") {
-    return await proxyToCloud(cfg, apiPath, method, body);
+    return await proxyToCloud(cfg, apiPathWithSearch, method, body);
+  }
+  const u = new URL(apiPathWithSearch, "http://127.0.0.1");
+  const apiPath = u.pathname;
+  const groupId = String(u.searchParams.get("groupId") || "default").trim() || "default";
+
+  if (apiPath === "/api/admin/groups" && method === "GET") {
+    return { ok: true, groups: await localStore.listGroups() };
+  }
+  if (apiPath === "/api/admin/groups" && method === "POST") {
+    return await localStore.createGroup(body || {});
+  }
+  const gMatch = apiPath.match(/^\/api\/admin\/groups\/([^/]+)$/);
+  if (gMatch && method === "PATCH") {
+    return { ok: true, group: await localStore.updateGroup(decodeURIComponent(gMatch[1]), body || {}) };
   }
   if (apiPath === "/api/admin/dashboard" && method === "GET") {
-    return await localStore.getAdminDashboard();
+    return await localStore.getAdminDashboard(undefined, groupId);
   }
   if (apiPath === "/api/admin/members" && method === "POST") {
-    return { ok: true, member: await localStore.createMember(body) };
+    return { ok: true, member: await localStore.createMember({ ...(body || {}), groupId: body?.groupId || groupId }) };
   }
   const mMatch = apiPath.match(/^\/api\/admin\/members\/([^/]+)$/);
   if (mMatch && method === "PATCH") {
-    return { ok: true, member: await localStore.updateMember(decodeURIComponent(mMatch[1]), body) };
+    return { ok: true, member: await localStore.updateMember(decodeURIComponent(mMatch[1]), body || {}, groupId) };
   }
   if (mMatch && method === "DELETE") {
-    return await localStore.deleteMember(decodeURIComponent(mMatch[1]));
+    return await localStore.deleteMember(decodeURIComponent(mMatch[1]), groupId);
   }
   const txMatch = apiPath.match(/^\/api\/admin\/members\/([^/]+)\/transactions$/);
   if (txMatch && method === "POST") {
-    return await localStore.recordTransaction(decodeURIComponent(txMatch[1]), body);
+    return await localStore.recordTransaction(decodeURIComponent(txMatch[1]), body || {}, groupId);
   }
   if (apiPath === "/api/admin/settings" && method === "PATCH") {
-    return { ok: true, settings: await localStore.updateSettings(body) };
+    return { ok: true, settings: await localStore.updateSettings(body || {}, groupId) };
   }
   const ackMatch = apiPath.match(/^\/api\/admin\/alerts\/([^/]+)\/ack$/);
   if (ackMatch && method === "POST") {
-    return await localStore.acknowledgeAlert(decodeURIComponent(ackMatch[1]));
+    return await localStore.acknowledgeAlert(decodeURIComponent(ackMatch[1]), groupId);
   }
   throw new Error(`未知接口: ${method} ${apiPath}`);
 }
 
-function copyDirSync(src, dst) {
+function copyDirSync(src, dst, { includeConfig = false } = {}) {
   fs.mkdirSync(dst, { recursive: true });
   for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
-    if (ent.name === "config.json" || ent.name === "backups" || ent.name.startsWith(".")) continue;
+    if (ent.name === "backups" || ent.name.startsWith(".")) continue;
+    if (!includeConfig && ent.name === "config.json") continue;
     const s = path.join(src, ent.name);
     const d = path.join(dst, ent.name);
-    if (ent.isDirectory()) copyDirSync(s, d);
+    if (ent.isDirectory()) copyDirSync(s, d, { includeConfig });
     else fs.copyFileSync(s, d);
   }
 }
 
+function formatBackupStamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
 /**
- * 生成指定成员的含初始规则约定与可选账号锁指纹的纯文本绑定信息（零私包，官方 GitHub Releases 渠道）
+ * 触碰本机已装插件前，完整归档至 backups/auto/<YYYYMMDD-HHmmss>/（滚动保留 15 份）并刷新 backups/latest-current/
  */
-async function buildMemberInviteInfo(memberId, serverPort) {
-  const dash = await callBackend("/api/admin/dashboard", "GET");
+function backupInstalledPluginDir(pluginDir) {
+  if (!fs.existsSync(pluginDir)) return "";
+  const autoRoot = path.join(pluginDir, "backups", "auto");
+  const latestDir = path.join(pluginDir, "backups", "latest-current");
+  const stamp = formatBackupStamp();
+  const snapDir = path.join(autoRoot, stamp);
+
+  fs.mkdirSync(autoRoot, { recursive: true });
+  copyDirSync(pluginDir, snapDir, { includeConfig: true });
+
+  // 滚动保留最近 15 份自动备份
+  try {
+    const entries = fs
+      .readdirSync(autoRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name)
+      .sort();
+    while (entries.length > 15) {
+      const oldest = entries.shift();
+      fs.rmSync(path.join(autoRoot, oldest), { recursive: true, force: true });
+    }
+  } catch {}
+
+  try {
+    fs.rmSync(latestDir, { recursive: true, force: true });
+    copyDirSync(pluginDir, latestDir, { includeConfig: true });
+  } catch {}
+
+  return snapDir;
+}
+
+/**
+ * 生成指定成员的含初始规则约定、可选账号锁指纹与待入组标记的纯文本绑定信息
+ */
+async function buildMemberInviteInfo(memberId, serverPort, groupId = "default") {
+  const dash = await callBackend(`/api/admin/dashboard?groupId=${encodeURIComponent(groupId)}`, "GET");
   const member = (dash.members || []).find((m) => m.id === memberId);
   if (!member) throw new Error("未找到指定成员");
   if (member.status === "archived") {
@@ -218,8 +282,9 @@ async function buildMemberInviteInfo(memberId, serverPort) {
     accountIsolationMode === "shared_owner_account" && s.shared_account_hash
       ? String(s.shared_account_hash)
       : member.boundAccountLockedByAdmin && member.boundAccountHash
-      ? String(member.boundAccountHash)
-      : "";
+        ? String(member.boundAccountHash)
+        : "";
+  const joinStage = member.joinStage === "pending_join" ? "pending_join" : "active";
 
   const inviteCode = buildInviteCode({
     serverUrl: targetUrl,
@@ -234,13 +299,17 @@ async function buildMemberInviteInfo(memberId, serverPort) {
     restrict3pForMembers,
     usageRuleNote,
     targetAccountHash,
+    joinStage,
   });
   const isLocalOnly = /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(targetUrl);
 
   return {
     ok: true,
+    groupId: dash.group?.id || groupId,
+    familyName: s.family_name || dash.group?.name || "家庭组共享额度看板",
     memberId: member.id,
     memberName: member.name,
+    joinStage,
     serverUrl: targetUrl,
     inviteCode,
     ruleVersion,
@@ -256,12 +325,17 @@ async function buildMemberInviteInfo(memberId, serverPort) {
 }
 
 /**
- * 将组长本人插件同步到本机 Antigravity 插件目录（浅合并保留既有 config.json 全部用户状态字段，不丢失账号锁与暂停设置）
+ * 将全部活跃家庭组的组长凭证无损合并同步到本机 Antigravity 插件目录：
+ * 1. 先完整备份已安装目录至 backups/auto 与 backups/latest-current；
+ * 2. 同步最新插件源码（不覆盖 config.json）；
+ * 3. 无损合并全部活跃组组长档案进 profiles[]，保留既有 boundAccountMasked、proxyUrl、外部第三方档案等全部用户字段。
  */
 async function installOwnerPluginLocally(serverPort) {
-  const dash = await callBackend("/api/admin/dashboard", "GET");
-  const owner = (dash.members || []).find((m) => m.role === "owner") || (dash.members || [])[0];
-  if (!owner) throw new Error("未找到组长记录");
+  const groupsRes = await callBackend("/api/admin/groups", "GET");
+  const activeGroups = (groupsRes.groups || []).filter((g) => g.status !== "archived" && g.ownerMemberToken);
+  if (activeGroups.length === 0) {
+    throw new Error("未找到任何活跃家庭组的组长记录");
+  }
 
   const cfg = loadConsoleConfig();
   const targetUrl =
@@ -270,7 +344,9 @@ async function installOwnerPluginLocally(serverPort) {
       : `http://127.0.0.1:${serverPort}`;
 
   const dst = path.join(os.homedir(), ".gemini", "config", "plugins", "agy-family-ledger");
-  copyDirSync(MEMBER_PLUGIN_SRC, dst);
+  const backupDir = backupInstalledPluginDir(dst);
+  copyDirSync(MEMBER_PLUGIN_SRC, dst, { includeConfig: false });
+
   const cfgFile = path.join(dst, "sidecars", "ledger", "config.json");
   let prevCfg = {};
   try {
@@ -282,54 +358,153 @@ async function installOwnerPluginLocally(serverPort) {
     }
   } catch {}
 
+  // 汇总已有档案（兼容单配置旧 config.json）
+  const existingProfiles = [];
+  if (Array.isArray(prevCfg.profiles) && prevCfg.profiles.length > 0) {
+    for (const p of prevCfg.profiles) {
+      if (p && p.serverUrl && p.memberToken) existingProfiles.push({ ...p });
+    }
+  } else if (prevCfg.serverUrl && prevCfg.memberToken) {
+    existingProfiles.push({
+      profileId: deriveProfileId(prevCfg.serverUrl, prevCfg.memberToken),
+      serverUrl: String(prevCfg.serverUrl).trim().replace(/\/+$/, ""),
+      memberToken: String(prevCfg.memberToken).trim(),
+      label: prevCfg.label || "",
+      memberName: prevCfg.memberName || "",
+      agreedRules: prevCfg.agreedRules || null,
+      boundAccountHash: prevCfg.boundAccountHash || "",
+      boundAccountMasked: prevCfg.boundAccountMasked || "",
+      targetAccountHash: prevCfg.targetAccountHash || "",
+      joinStageHint: prevCfg.joinStageHint || "",
+      manualPaused: Boolean(prevCfg.manualPaused),
+    });
+  }
+
+  const ownerTokensSet = new Set(activeGroups.map((g) => g.ownerMemberToken));
+  const mergedProfiles = [];
+  const handledTokens = new Set();
+
+  // 先按组序合并所有活跃组长档案（保留既有已锁账号指纹与本地脱敏邮箱显示）
+  for (const g of activeGroups) {
+    const prevMatch =
+      existingProfiles.find((p) => p.memberToken === g.ownerMemberToken) ||
+      (g.id === "default" && existingProfiles.length === 1 && !ownerTokensSet.has(existingProfiles[0].memberToken)
+        ? null
+        : null);
+    const pid = deriveProfileId(targetUrl, g.ownerMemberToken);
+    mergedProfiles.push({
+      profileId: pid,
+      serverUrl: targetUrl,
+      memberToken: g.ownerMemberToken,
+      label: g.name || "家庭组",
+      memberName: g.ownerName || prevMatch?.memberName || "组长",
+      agreedRules: prevMatch?.agreedRules || null,
+      boundAccountHash: prevMatch?.boundAccountHash || g.ownerBoundAccountHash || "",
+      boundAccountMasked: prevMatch?.boundAccountMasked || "",
+      targetAccountHash: prevMatch?.targetAccountHash || g.ownerBoundAccountHash || "",
+      joinStageHint: "active",
+      manualPaused: Boolean(prevMatch?.manualPaused),
+    });
+    handledTokens.add(g.ownerMemberToken);
+  }
+
+  // 保留用户此前手动添加的外部第三方家庭组档案（绝不丢失）
+  for (const ep of existingProfiles) {
+    if (!handledTokens.has(ep.memberToken)) {
+      mergedProfiles.push(ep);
+    }
+  }
+
+  const selectedId = mergedProfiles.some((p) => p.profileId === prevCfg.selectedViewProfileId)
+    ? prevCfg.selectedViewProfileId
+    : mergedProfiles[0].profileId;
+  const primaryProfile = mergedProfiles.find((p) => p.profileId === selectedId) || mergedProfiles[0];
+
   const mergedCfg = {
     proxyUrl: "",
     syncIntervalSec: 90,
-    boundAccountHash: "",
-    boundAccountMasked: "",
-    targetAccountHash: "",
-    manualPaused: false,
     autoCheckUpdates: true,
     ignoredUpdateVersion: "",
+    followActiveAccount: true,
     ...prevCfg,
-    serverUrl: targetUrl,
-    memberToken: owner.memberToken,
-    memberName: owner.name,
+    profiles: mergedProfiles,
+    selectedViewProfileId: selectedId,
+    followActiveAccount: prevCfg.followActiveAccount !== false,
+    // 顶层字段同步镜像当前主档案
+    serverUrl: primaryProfile.serverUrl,
+    memberToken: primaryProfile.memberToken,
+    memberName: primaryProfile.memberName,
+    boundAccountHash: primaryProfile.boundAccountHash || "",
+    boundAccountMasked: primaryProfile.boundAccountMasked || "",
+    targetAccountHash: primaryProfile.targetAccountHash || "",
+    manualPaused: Boolean(primaryProfile.manualPaused),
   };
 
   fs.writeFileSync(cfgFile, JSON.stringify(mergedCfg, null, 2), "utf8");
-  return { ok: true, installDir: dst, memberName: owner.name, targetUrl };
+  // 刷新 latest-current 以便回滚目录保持结构最新
+  try {
+    const latestDir = path.join(dst, "backups", "latest-current");
+    fs.rmSync(latestDir, { recursive: true, force: true });
+    copyDirSync(dst, latestDir, { includeConfig: true });
+  } catch {}
+
+  return {
+    ok: true,
+    installDir: dst,
+    backupDir,
+    memberName: primaryProfile.memberName,
+    syncedGroupsCount: activeGroups.length,
+    totalProfilesCount: mergedProfiles.length,
+    groupNames: activeGroups.map((g) => g.name),
+    targetUrl,
+  };
 }
 
 /**
- * 本地离线模式示例数据
+ * 本地离线模式示例数据（支持指定家庭组）
  */
-async function seedLocalDemoScenario() {
+async function seedLocalDemoScenario(groupId = "default") {
   const cfg = loadConsoleConfig();
   if (cfg.mode !== "local") {
     throw new Error("示例数据仅在「本机离线模式」下提供，避免写入正式云端数据");
   }
-  const dash0 = await localStore.getAdminDashboard();
+  const dash0 = await localStore.getAdminDashboard(undefined, groupId);
   const owner = dash0.members.find((m) => m.role === "owner");
   let alice = dash0.members.find((m) => m.name === "林屿（示例）" && m.status !== "archived");
   let bob = dash0.members.find((m) => m.name === "周然（示例）" && m.status !== "archived");
+  let charlie = dash0.members.find((m) => m.name === "陈思（待入组示例）" && m.status !== "archived");
 
   if (!alice) {
     alice = await localStore.createMember({
+      groupId,
       name: "林屿（示例）",
       role: "member",
       initialBalanceFen: 2000,
       lowBalanceFen: 300,
       note: "日常写前端与脚本",
+      joinStage: "active",
     });
   }
   if (!bob) {
     bob = await localStore.createMember({
+      groupId,
       name: "周然（示例）",
       role: "member",
       initialBalanceFen: 500,
       lowBalanceFen: 200,
       note: "文档整理与检索",
+      joinStage: "active",
+    });
+  }
+  if (!charlie) {
+    charlie = await localStore.createMember({
+      groupId,
+      name: "陈思（待入组示例）",
+      role: "member",
+      initialBalanceFen: 500,
+      lowBalanceFen: 200,
+      note: "已发预装绑定码，待拉入家庭组",
+      joinStage: "pending_join",
     });
   }
 
@@ -342,12 +517,13 @@ async function seedLocalDemoScenario() {
   const demoOwnerHash = "a1b2c3d4e5f601234567";
   const demoAliceHash = "b2c3d4e5f60123456789";
   const demoBobHash = "c3d4e5f60123456789ab";
+  const demoCharlieHash = "e5f60123456789abcdef";
 
   await localStore.ingestHeartbeat(
     owner.memberToken,
     {
       nowMs: t0,
-      clientVersion: "1.6.0",
+      clientVersion: CONSOLE_VERSION,
       deviceId: "dev_owner000001",
       accountHash: demoOwnerHash,
       accountTier: "ultra",
@@ -366,7 +542,7 @@ async function seedLocalDemoScenario() {
     alice.member_token || alice.memberToken,
     {
       nowMs: t1 - 2000,
-      clientVersion: "1.6.0",
+      clientVersion: CONSOLE_VERSION,
       deviceId: "dev_alice000001",
       accountHash: demoAliceHash,
       accountTier: "ultra",
@@ -381,7 +557,7 @@ async function seedLocalDemoScenario() {
     bob.member_token || bob.memberToken,
     {
       nowMs: t1 - 1000,
-      clientVersion: "1.6.0",
+      clientVersion: CONSOLE_VERSION,
       deviceId: "dev_bob00000001",
       accountHash: demoBobHash,
       accountTier: "ultra",
@@ -393,10 +569,29 @@ async function seedLocalDemoScenario() {
     { allowClientNowMs: true }
   );
   await localStore.ingestHeartbeat(
+    charlie.member_token || charlie.memberToken,
+    {
+      nowMs: t2 - 3000,
+      clientVersion: CONSOLE_VERSION,
+      deviceId: "dev_charlie01",
+      accountHash: demoCharlieHash,
+      accountTier: "free",
+      collectionStatus: "pending_join",
+      usageEvents: [],
+      quotaSnapshots: [],
+      joinProbe: {
+        geminiWeeklyResetAt: new Date(now + 2 * 24 * 3600 * 1000).toISOString(),
+        geminiWeeklyPct: 80.0,
+        accountTier: "free",
+      },
+    },
+    { allowClientNowMs: true }
+  );
+  await localStore.ingestHeartbeat(
     owner.memberToken,
     {
       nowMs: t1,
-      clientVersion: "1.6.0",
+      clientVersion: CONSOLE_VERSION,
       deviceId: "dev_owner000001",
       accountHash: demoOwnerHash,
       accountTier: "ultra",
@@ -416,7 +611,7 @@ async function seedLocalDemoScenario() {
     alice.member_token || alice.memberToken,
     {
       nowMs: t2 - 1000,
-      clientVersion: "1.6.0",
+      clientVersion: CONSOLE_VERSION,
       deviceId: "dev_alice000002",
       accountHash: demoAliceHash,
       accountTier: "ultra",
@@ -431,7 +626,7 @@ async function seedLocalDemoScenario() {
     bob.member_token || bob.memberToken,
     {
       nowMs: t2 - 500,
-      clientVersion: "1.6.0",
+      clientVersion: CONSOLE_VERSION,
       deviceId: "dev_bob00000001",
       accountHash: "d4e5f60123456789abcd",
       collectionStatus: "paused_account_mismatch",
@@ -444,7 +639,7 @@ async function seedLocalDemoScenario() {
     owner.memberToken,
     {
       nowMs: t2,
-      clientVersion: "1.6.0",
+      clientVersion: CONSOLE_VERSION,
       deviceId: "dev_owner000001",
       accountHash: demoOwnerHash,
       accountTier: "ultra",
@@ -531,7 +726,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, {
         ok: true,
         app: "agy-family-ledger-console",
-        version: "1.6.0",
+        version: CONSOLE_VERSION,
         mode: cfg.mode,
         port: PORT,
       });
@@ -582,7 +777,7 @@ const server = http.createServer(async (req, res) => {
           res,
           {
             ok: false,
-            error: "管理台已切换为云端同步模式，请重新点击「装到本机」或将插件绑定码更新为云端地址",
+            error: "管理台已切换为云端同步模式，请重新点击「同步全部组长档案到本机」或将插件绑定码更新为云端地址",
           },
           409
         );
@@ -628,6 +823,7 @@ const server = http.createServer(async (req, res) => {
           ownerPluginInstalled: ownerLocal.installed,
           ownerPluginServerUrl: ownerLocal.currentServerUrl,
           ownerPluginNeedsSync: ownerLocal.needsSync,
+          ownerPluginProfileCount: ownerLocal.profileCount,
         },
       });
     }
@@ -643,13 +839,15 @@ const server = http.createServer(async (req, res) => {
           ownerPluginInstalled: ownerLocal.installed,
           ownerPluginServerUrl: ownerLocal.currentServerUrl,
           ownerPluginNeedsSync: ownerLocal.needsSync,
+          ownerPluginProfileCount: ownerLocal.profileCount,
         },
       });
     }
 
     const invMatch = pathname.match(/^\/api\/invite-info\/([^/]+)$/);
     if (invMatch && method === "GET") {
-      return sendJson(res, await buildMemberInviteInfo(decodeURIComponent(invMatch[1]), PORT));
+      const groupId = String(url.searchParams.get("groupId") || "default").trim() || "default";
+      return sendJson(res, await buildMemberInviteInfo(decodeURIComponent(invMatch[1]), PORT, groupId));
     }
 
     if (pathname === "/api/install-owner-local" && method === "POST") {
@@ -657,11 +855,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/demo/seed" && method === "POST") {
-      return sendJson(res, await seedLocalDemoScenario());
+      const groupId = String(body?.groupId || url.searchParams.get("groupId") || "default").trim() || "default";
+      return sendJson(res, await seedLocalDemoScenario(groupId));
     }
 
     if (pathname.startsWith("/api/admin/")) {
-      return sendJson(res, await callBackend(pathname, method, body));
+      return sendJson(res, await callBackend(`${pathname}${url.search}`, method, body));
     }
 
     const relPath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
@@ -701,7 +900,7 @@ server.listen(PORT, "127.0.0.1", () => {
     JSON.stringify({
       ok: true,
       app: "agy-family-ledger-console",
-      version: "1.6.0",
+      version: CONSOLE_VERSION,
       url: `http://127.0.0.1:${PORT}`,
       mode: loadConsoleConfig().mode,
     })

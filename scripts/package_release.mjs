@@ -1,5 +1,5 @@
 /**
- * 官方纯净成员插件自动打包脚本 (v1.3.0 · 供 GitHub Actions 与本地检验共用)
+ * 官方纯净成员插件自动打包脚本 (v1.7.0 · 供 GitHub Actions 与本地检验共用)
  *
  * 产出：
  * - dist/agy-family-ledger-plugin-v<version>.zip（不含任何私人网址或成员凭证）
@@ -33,7 +33,9 @@ if (expectedTag !== `v${pkg.version}`) {
   throw new Error(`标签 (${expectedTag}) 与代码版本 (v${pkg.version}) 不一致`);
 }
 
-const distDir = path.join(ROOT, "dist");
+const distDir = process.env.PACKAGE_OUT_DIR
+  ? path.resolve(process.env.PACKAGE_OUT_DIR)
+  : path.join(ROOT, "dist");
 fs.rmSync(distDir, { recursive: true, force: true });
 fs.mkdirSync(distDir, { recursive: true });
 
@@ -188,8 +190,8 @@ try {
     "1. Windows：完整解压本压缩包后，双击运行 install_windows.cmd（升级覆盖会自动保留已有绑定、代理与账号锁设置）。",
     "   macOS / Linux：解压后在终端运行 bash install_macos_linux.sh（自动保留已有 config.json 并写入本机 node 绝对路径）。",
     "2. 重启 Antigravity App，在扩展管理页面确认「家庭组额度看板（agy-family-ledger）」已启用。",
-    "3. 在右侧边栏打开「家庭组额度看板」，粘贴组长提供的单行绑定码并点击「连接看板」。",
-    "4. 切换至个人其他账号时，侧边栏会自动暂停计入家庭组并在切回后从此刻起算（仍可实时查看全组余量）；如需临时停采也可一键「暂停统计」。",
+    "3. 在右侧边栏打开「家庭组额度看板」，粘贴组长提供的单行绑定码并点击「连接看板」（如收到「待入组验身」绑定码，先绑定待命即可，拉入家庭组前的个人消耗不会计入本组）。",
+    "4. 支持在同一台电脑添加多个家庭组档案并自动跟随当前登录账号统计，切看其他组为纯只读旁观；切至未绑定的个人账号会自动暂停统计并在切回后从此刻起算。",
     "5. 若使用免费 workers.dev 地址且直连超时，可在「连接配置」中填写本地 HTTP 代理地址（如 http://127.0.0.1:7897）。",
     "",
     "彻底卸载：",
