@@ -94,7 +94,12 @@ function buildFullState() {
     ...base,
     pluginMeta: meta,
     update: updateService.getCachedResult(),
+    appliedUpdate: updateService.getAppliedUpdate(),
   };
+}
+
+function isOwnerInspectActive() {
+  return Boolean(collector.getPublicState()?.ownerInspect?.active);
 }
 
 function enrichOut(out) {
@@ -364,6 +369,26 @@ if (IS_HOSTED_SIDECAR) {
   );
 
   app.api(
+    "/api/owner/ack-alert",
+    async (data) => {
+      try {
+        if (isOwnerInspectActive()) {
+          return jsonResp({
+            ok: false,
+            error: "组长预览组员视角期间不可标记告警已读，请先切回组长本人视角",
+            state: buildFullState(),
+          });
+        }
+        const out = await collector.ackOwnerAlert(String(data?.alertId || ""));
+        return jsonResp(enrichOut(out));
+      } catch (err) {
+        return jsonResp({ ok: false, error: String(err?.message || err), state: buildFullState() });
+      }
+    },
+    "POST"
+  );
+
+  app.api(
     "/api/unbind",
     () => {
       collector.unbind();
@@ -380,6 +405,7 @@ if (IS_HOSTED_SIDECAR) {
         ok: true,
         meta: updateService.getPluginMeta(),
         update: updateService.getCachedResult(),
+        appliedUpdate: updateService.getAppliedUpdate(),
         autoCheckUpdates: collector.config.autoCheckUpdates !== false,
         ignoredUpdateVersion: collector.config.ignoredUpdateVersion || "",
       });
@@ -403,6 +429,36 @@ if (IS_HOSTED_SIDECAR) {
       collector.maybeReloadConfig();
       const res = await updateService.checkForUpdates({ force: parseStrictBool(data?.force) });
       return jsonResp(res);
+    },
+    "POST"
+  );
+
+  app.api(
+    "/api/update/apply",
+    async (data) => {
+      try {
+        if (isOwnerInspectActive()) {
+          return jsonResp({
+            ok: false,
+            error: "组长预览组员视角期间不可执行一键更新，请先切回组长本人视角",
+            state: buildFullState(),
+          });
+        }
+        collector.maybeReloadConfig();
+        const res = await updateService.applyUpdate({
+          targetVersion: String(data?.targetVersion || "").trim(),
+        });
+        return jsonResp(enrichOut(res));
+      } catch (err) {
+        return jsonResp({
+          ok: false,
+          error: String(err?.message || err),
+          rolledBack: Boolean(err?.rolledBack),
+          update: updateService.getCachedResult(),
+          appliedUpdate: updateService.getAppliedUpdate(),
+          state: buildFullState(),
+        });
+      }
     },
     "POST"
   );
@@ -516,6 +572,24 @@ if (IS_HOSTED_SIDECAR) {
           return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
         }
       }
+      if (u.pathname === "/api/owner/ack-alert" && req.method === "POST") {
+        if (isOwnerInspectActive()) {
+          return sendJson(
+            {
+              ok: false,
+              error: "组长预览组员视角期间不可标记告警已读，请先切回组长本人视角",
+              state: buildFullState(),
+            },
+            403
+          );
+        }
+        try {
+          const out = await collector.ackOwnerAlert(String(body?.alertId || ""));
+          return sendJson(enrichOut(out));
+        } catch (err) {
+          return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
+        }
+      }
       if (u.pathname === "/api/pause-toggle" && req.method === "POST") {
         try {
           collector.setManualPaused(Boolean(body?.paused));
@@ -569,6 +643,7 @@ if (IS_HOSTED_SIDECAR) {
           ok: true,
           meta: updateService.getPluginMeta(),
           update: updateService.getCachedResult(),
+          appliedUpdate: updateService.getAppliedUpdate(),
           autoCheckUpdates: collector.config.autoCheckUpdates !== false,
           ignoredUpdateVersion: collector.config.ignoredUpdateVersion || "",
         });
@@ -584,6 +659,37 @@ if (IS_HOSTED_SIDECAR) {
       if (u.pathname === "/api/update/check" && req.method === "POST") {
         collector.maybeReloadConfig();
         return sendJson(await updateService.checkForUpdates({ force: parseStrictBool(body?.force) }));
+      }
+      if (u.pathname === "/api/update/apply" && req.method === "POST") {
+        if (isOwnerInspectActive()) {
+          return sendJson(
+            {
+              ok: false,
+              error: "组长预览组员视角期间不可执行一键更新，请先切回组长本人视角",
+              state: buildFullState(),
+            },
+            403
+          );
+        }
+        collector.maybeReloadConfig();
+        try {
+          const res = await updateService.applyUpdate({
+            targetVersion: String(body?.targetVersion || "").trim(),
+          });
+          return sendJson(enrichOut(res));
+        } catch (err) {
+          return sendJson(
+            {
+              ok: false,
+              error: String(err?.message || err),
+              rolledBack: Boolean(err?.rolledBack),
+              update: updateService.getCachedResult(),
+              appliedUpdate: updateService.getAppliedUpdate(),
+              state: buildFullState(),
+            },
+            400
+          );
+        }
       }
       if (u.pathname === "/api/update/ignore" && req.method === "POST") {
         const version = String(body?.version || "").trim().replace(/^v/i, "");
