@@ -1,5 +1,5 @@
 /**
- * Cloudflare Workers 云端记账中转 (v1.8.0 · 原生多家庭组 · 组长视角预览 · 免费层 0 元运行)
+ * Cloudflare Workers 云端记账中转 (v1.9.0 · 多家庭组 · 规则模板库 · 联动分段计费 · 末期余量回收 · 免费层 0 元运行)
  *
  * 环境变量：
  * - env.DB           : Cloudflare D1 数据库绑定
@@ -7,12 +7,13 @@
  */
 import { HttpError, LedgerStore, wrapD1Adapter } from "../shared/ledger-store.mjs";
 
-const WORKER_VERSION = "1.8.0";
+const WORKER_VERSION = "1.9.0";
 const MAX_BODY_BYTES = 512 * 1024;
 
 // 与 shared/schema.sql 保持 1:1 对齐，消除外键与列定义漂移
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rule_templates (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', rules_json TEXT NOT NULL, is_builtin INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS group_settings (group_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (group_id, key));
 CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member', member_token TEXT NOT NULL UNIQUE, balance_fen INTEGER NOT NULL DEFAULT 0, low_balance_fen INTEGER NOT NULL DEFAULT 200, status TEXT NOT NULL DEFAULT 'active', join_stage TEXT NOT NULL DEFAULT 'active', joined_at_ms INTEGER NOT NULL DEFAULT 0, join_probe_json TEXT NOT NULL DEFAULT '{}', accepted_rule_version INTEGER NOT NULL DEFAULT 1, bound_account_hash TEXT NOT NULL DEFAULT '', bound_account_locked_by_admin INTEGER NOT NULL DEFAULT 0, account_tier TEXT NOT NULL DEFAULT '', collection_status TEXT NOT NULL DEFAULT 'active', devices_json TEXT NOT NULL DEFAULT '{}', note TEXT NOT NULL DEFAULT '', last_seen_at TEXT, last_client_version TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -27,25 +28,27 @@ CREATE TABLE IF NOT EXISTS member_week_totals (group_id TEXT NOT NULL DEFAULT 'd
 CREATE TABLE IF NOT EXISTS pool_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL DEFAULT 'default', pool_key TEXT NOT NULL, window_key TEXT NOT NULL, remaining_pct REAL NOT NULL, reset_at TEXT, reporter_member_id TEXT NOT NULL, captured_at_ms INTEGER NOT NULL, account_hash TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_pool_snapshots_lookup ON pool_snapshots (pool_key, window_key, captured_at_ms);
 CREATE INDEX IF NOT EXISTS idx_pool_snapshots_group_lookup ON pool_snapshots (group_id, pool_key, window_key, captured_at_ms);
-CREATE TABLE IF NOT EXISTS slice_allocations (id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', pool_key TEXT NOT NULL, slice_start_ms INTEGER NOT NULL, week_bucket TEXT NOT NULL, member_id TEXT NOT NULL, pool_drop_pct REAL NOT NULL, member_share_ratio REAL NOT NULL, attributed_pct REAL NOT NULL, weighted_units REAL NOT NULL, unit_price_fen_per_pct INTEGER NOT NULL, charge_fen INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY (member_id) REFERENCES members(id));
+CREATE TABLE IF NOT EXISTS slice_allocations (id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', pool_key TEXT NOT NULL, slice_start_ms INTEGER NOT NULL, week_bucket TEXT NOT NULL, member_id TEXT NOT NULL, pool_drop_pct REAL NOT NULL, member_share_ratio REAL NOT NULL, attributed_pct REAL NOT NULL, weighted_units REAL NOT NULL, unit_price_fen_per_pct INTEGER NOT NULL, charge_fen INTEGER NOT NULL DEFAULT 0, pricing_note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, FOREIGN KEY (member_id) REFERENCES members(id));
 CREATE INDEX IF NOT EXISTS idx_slice_alloc_member_week ON slice_allocations (member_id, week_bucket);
 CREATE INDEX IF NOT EXISTS idx_slice_alloc_pool_week ON slice_allocations (pool_key, week_bucket, member_id);
 CREATE INDEX IF NOT EXISTS idx_slice_alloc_member_created ON slice_allocations (member_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_slice_alloc_time ON slice_allocations (slice_start_ms);
 CREATE INDEX IF NOT EXISTS idx_slice_alloc_group_pool_week ON slice_allocations (group_id, pool_key, week_bucket, member_id);
 CREATE INDEX IF NOT EXISTS idx_slice_alloc_group_time ON slice_allocations (group_id, slice_start_ms);
+CREATE INDEX IF NOT EXISTS idx_slice_alloc_group_member_pool_slice ON slice_allocations (group_id, member_id, pool_key, slice_start_ms);
 CREATE TABLE IF NOT EXISTS transactions (id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', member_id TEXT NOT NULL, kind TEXT NOT NULL, amount_fen INTEGER NOT NULL, balance_after_fen INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, FOREIGN KEY (member_id) REFERENCES members(id));
 CREATE INDEX IF NOT EXISTS idx_transactions_member ON transactions (member_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_transactions_group_created ON transactions (group_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS rule_changes (id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', rule_version INTEGER NOT NULL, changed_fields_json TEXT NOT NULL, prev_summary TEXT NOT NULL, next_summary TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_rule_changes_version ON rule_changes (rule_version DESC);
 CREATE INDEX IF NOT EXISTS idx_rule_changes_group_ver ON rule_changes (group_id, rule_version DESC);
-CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', kind TEXT NOT NULL, severity TEXT NOT NULL, pool_key TEXT NOT NULL DEFAULT '', member_id TEXT NOT NULL DEFAULT '', missing_pct REAL NOT NULL DEFAULT 0, title TEXT NOT NULL, detail TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0, qq_notified INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', kind TEXT NOT NULL, severity TEXT NOT NULL, pool_key TEXT NOT NULL DEFAULT '', member_id TEXT NOT NULL DEFAULT '', missing_pct REAL NOT NULL DEFAULT 0, title TEXT NOT NULL, detail TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0, qq_notified INTEGER NOT NULL DEFAULT 0, cycle_key TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_alerts_ack ON alerts (acknowledged, created_at);
 CREATE INDEX IF NOT EXISTS idx_alerts_dedup ON alerts (kind, pool_key, member_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_alerts_qq ON alerts (qq_notified, created_at);
 CREATE INDEX IF NOT EXISTS idx_alerts_group_ack ON alerts (group_id, acknowledged, created_at);
 CREATE INDEX IF NOT EXISTS idx_alerts_group_dedup ON alerts (group_id, kind, pool_key, member_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_alerts_group_cycle ON alerts (group_id, kind, pool_key, member_id, cycle_key);
 `;
 
 let schemaBootstrapped = false;
@@ -142,6 +145,13 @@ function matchRoute(pathname, method) {
   if (pathname === "/api/member/confirm-rules" && method === "POST") return { kind: "member_confirm_rules" };
   if (pathname === "/api/member/me" && method === "GET") return { kind: "member_me" };
   if (pathname === "/api/member/owner-inspect" && method === "GET") return { kind: "member_owner_inspect" };
+  if (pathname === "/api/member/ack-alert" && method === "POST") return { kind: "member_ack_alert" };
+
+  if (pathname === "/api/admin/templates" && method === "GET") return { kind: "admin_templates_list" };
+  if (pathname === "/api/admin/templates" && method === "POST") return { kind: "admin_templates_create" };
+  const tplMatch = pathname.match(/^\/api\/admin\/templates\/([^/]+)$/);
+  if (tplMatch && method === "PATCH") return { kind: "admin_template_update", param: decodeURIComponent(tplMatch[1]) };
+  if (tplMatch && method === "DELETE") return { kind: "admin_template_delete", param: decodeURIComponent(tplMatch[1]) };
 
   if (pathname === "/api/admin/groups" && method === "GET") return { kind: "admin_groups_list" };
   if (pathname === "/api/admin/groups" && method === "POST") return { kind: "admin_groups_create" };
@@ -256,8 +266,31 @@ export default {
         return jsonResp(out);
       }
 
-      // ========== 管理员多组 API（已通过 ADMIN_SECRET 鉴权） ==========
+      if (route.kind === "member_ack_alert") {
+        const body = await readJsonBodyBounded(request);
+        const out = await store.acknowledgeAlertByOwnerToken(memberToken, body?.alertId || "");
+        return jsonResp(out);
+      }
+
+      // ========== 管理员多组与模板 API（已通过 ADMIN_SECRET 鉴权） ==========
       const groupId = extractGroupId(request, url);
+
+      if (route.kind === "admin_templates_list") {
+        return jsonResp({ ok: true, templates: await store.listTemplates() });
+      }
+      if (route.kind === "admin_templates_create") {
+        const body = await readJsonBodyBounded(request);
+        const template = await store.createTemplate(body);
+        return jsonResp({ ok: true, template });
+      }
+      if (route.kind === "admin_template_update") {
+        const body = await readJsonBodyBounded(request);
+        const template = await store.updateTemplate(route.param, body);
+        return jsonResp({ ok: true, template });
+      }
+      if (route.kind === "admin_template_delete") {
+        return jsonResp(await store.deleteTemplate(route.param));
+      }
 
       if (route.kind === "admin_groups_list") {
         return jsonResp({ ok: true, groups: await store.listGroups() });

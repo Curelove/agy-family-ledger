@@ -1,15 +1,15 @@
 /**
- * Antigravity 家庭组共享额度看板 · 统一数据存储层 (v1.8.0)
+ * Antigravity 家庭组共享额度看板 · 统一数据存储层 (v1.9.0)
  *
  * 兼容两类 SQLite 后端（纯标准 JS，零 Node 专有依赖，可直接部署 Cloudflare Workers）：
  * 1. Cloudflare D1（通过 wrapD1Adapter(env.DB)）
  * 2. Node 22+ 内置 node:sqlite DatabaseSync（通过 wrapNodeSqliteAdapter(db)）
  *
- * v1.8.0 核心能力：
- * - 单库单 Worker 原生多家庭组（groups + group_settings + 全表 group_id 物理隔离 + v163/v170->v180 幂等迁移）
- * - 组长专属真实组员视角预览（getOwnerInspectedMemberView，严格单向只读 + 401/403/404 门禁）
- * - MODEL_PLACEHOLDER_M* 权威分池纠偏、历史误报洗冤与禁用 3P 精确生效时间界
- * - 服务端权威时钟跨缓存抗抖（firstServerMs/lastServerMs）、结算逐事件时间上界与接管 Gemini 同池对齐校验
+ * v1.9.0 核心能力：
+ * - 规则模板库 CRUD + 预置 5 人联动模板与纯看板模板 + 按模板新建家庭组
+ * - Claude 3P × Gemini 按人周期联动分段计费与双向动态退差（含防未确认新规则追溯扣费）
+ * - 距周重置前 24h 组长余量回收提醒（双池同轮合并 + 异日保底）与组员周期超上限去重告警
+ * - 组长侧边栏专属告警流（ownerAlerts）与同组一键已读（acknowledgeAlertByOwnerToken）
  */
 import {
   DEFAULT_SETTINGS,
@@ -33,6 +33,11 @@ import {
   normalizeJoinStage,
   normalizeCollectionStatus,
   resolveEffectiveMemberStatus,
+  normalizeThirdPartyPricingMode,
+  normalizeOwnerReclaimHours,
+  normalizeOwnerReclaimThresholdPct,
+  computeLinked3pTargetCharge,
+  sanitizeTemplateRules,
 } from "./billing-engine.mjs";
 
 const DEFAULT_GROUP_ID = "default";
@@ -42,7 +47,72 @@ const CYCLE_WATERMARK_KEY = "_internal_cycle_watermarks";
 const QUOTA_LEASE_KEY = "_internal_quota_lease";
 const SCHEMA_VER_KEY = "_internal_schema_ver";
 const LEGACY_DROP_EXCLUDED_KEY = "__blackhole_recent_drops_json";
-const CURRENT_SCHEMA_VER = 180;
+const CURRENT_SCHEMA_VER = 190;
+
+const BUILTIN_RULE_TEMPLATES = [
+  {
+    id: "tpl_preset_5p_linked_reclaim",
+    name: "5人组 · 联动补贴按量模板（含末期余量回收）",
+    description:
+      "适用 5 人组（1 组长 + 4 组员），不设单人上限、不禁 Claude 3P；Gemini ¥0.90/1%，Claude 3P 按本人当期 Gemini 用量联动分段（≤本人 Gemini 部分 ¥0.60/1%，超出部分 ¥1.20/1%）；重置前 24h 池剩余 >20% 提醒组长切号回收并向全体成员透明公示。",
+    is_builtin: 1,
+    sort_order: 10,
+    rules: {
+      recommended_member_count: 5,
+      ledger_mode: "prepaid",
+      pricing_mode: "weekly_pct",
+      gemini_fen_per_weekly_pct: 90,
+      third_party_pricing_mode: "linked_gemini",
+      third_party_fen_per_weekly_pct: 120,
+      third_party_linked_sub_fen_per_pct: 60,
+      third_party_linked_over_fen_per_pct: 120,
+      default_low_balance_fen: 200,
+      pool_reserve_floor_pct: 0,
+      member_weekly_cap_pct: 0,
+      apply_cap_to_owner: true,
+      restrict_3p_for_members: false,
+      owner_reclaim_enabled: true,
+      owner_reclaim_hours: 24,
+      owner_reclaim_threshold_pct: 20,
+      usage_rule_note: "",
+      quota_snapshot_authority: "owner_with_failover",
+      show_peer_shares_to_members: true,
+      broadcast_blackhole_to_members: true,
+      blackhole_warn_missing_pct: 5,
+      blackhole_critical_missing_pct: 15,
+    },
+  },
+  {
+    id: "tpl_preset_board_default",
+    name: "纯看板协作模板（仅统计占比不计费）",
+    description: "只展示全组剩余额度、近 5 小时活跃度与本周期成员占比，不启用预存余额与扣费。",
+    is_builtin: 1,
+    sort_order: 20,
+    rules: {
+      ledger_mode: "board_only",
+      pricing_mode: "weekly_pct",
+      gemini_fen_per_weekly_pct: 100,
+      third_party_pricing_mode: "flat",
+      third_party_fen_per_weekly_pct: 180,
+      third_party_linked_sub_fen_per_pct: 60,
+      third_party_linked_over_fen_per_pct: 120,
+      default_low_balance_fen: 200,
+      pool_reserve_floor_pct: 0,
+      member_weekly_cap_pct: 0,
+      apply_cap_to_owner: true,
+      restrict_3p_for_members: false,
+      owner_reclaim_enabled: false,
+      owner_reclaim_hours: 24,
+      owner_reclaim_threshold_pct: 20,
+      usage_rule_note: "",
+      quota_snapshot_authority: "owner_with_failover",
+      show_peer_shares_to_members: true,
+      broadcast_blackhole_to_members: true,
+      blackhole_warn_missing_pct: 5,
+      blackhole_critical_missing_pct: 15,
+    },
+  },
+];
 
 export class HttpError extends Error {
   constructor(status, message) {
@@ -63,15 +133,27 @@ const RULE_PRICING_KEYS = [
   "ledger_mode",
   "pricing_mode",
   "gemini_fen_per_weekly_pct",
+  "third_party_pricing_mode",
   "third_party_fen_per_weekly_pct",
+  "third_party_linked_sub_fen_per_pct",
+  "third_party_linked_over_fen_per_pct",
   "gemini_fen_per_million_units",
   "third_party_fen_per_million_units",
   "pool_reserve_floor_pct",
   "member_weekly_cap_pct",
   "apply_cap_to_owner",
   "restrict_3p_for_members",
+  "owner_reclaim_enabled",
+  "owner_reclaim_hours",
+  "owner_reclaim_threshold_pct",
   "usage_rule_note",
 ];
+
+function nonNegIntOrDefault(val, defVal) {
+  if (val === "" || val === null || val === undefined) return defVal;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? Math.min(10_000_000, Math.round(n)) : defVal;
+}
 
 function normalizeGroupId(raw = DEFAULT_GROUP_ID) {
   const s = String(raw || "").trim();
@@ -280,6 +362,16 @@ export class LedgerStore {
         value TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS rule_templates (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        rules_json TEXT NOT NULL,
+        is_builtin INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS groups (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -329,6 +421,9 @@ export class LedgerStore {
       "ALTER TABLE transactions ADD COLUMN group_id TEXT NOT NULL DEFAULT 'default'",
       "ALTER TABLE rule_changes ADD COLUMN group_id TEXT NOT NULL DEFAULT 'default'",
       "ALTER TABLE alerts ADD COLUMN group_id TEXT NOT NULL DEFAULT 'default'",
+      // v1.9.0 联动计费备注与周期去重告警扩展列
+      "ALTER TABLE slice_allocations ADD COLUMN pricing_note TEXT NOT NULL DEFAULT ''",
+      "ALTER TABLE alerts ADD COLUMN cycle_key TEXT NOT NULL DEFAULT ''",
     ];
     for (const sql of migrations) {
       try {
@@ -447,6 +542,7 @@ export class LedgerStore {
       CREATE INDEX IF NOT EXISTS idx_slice_alloc_time ON slice_allocations (slice_start_ms);
       CREATE INDEX IF NOT EXISTS idx_slice_alloc_group_pool_week ON slice_allocations (group_id, pool_key, week_bucket, member_id);
       CREATE INDEX IF NOT EXISTS idx_slice_alloc_group_time ON slice_allocations (group_id, slice_start_ms);
+      CREATE INDEX IF NOT EXISTS idx_slice_alloc_group_member_pool_slice ON slice_allocations (group_id, member_id, pool_key, slice_start_ms);
       CREATE INDEX IF NOT EXISTS idx_transactions_member ON transactions (member_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_transactions_group_created ON transactions (group_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_rule_changes_version ON rule_changes (rule_version DESC);
@@ -456,6 +552,7 @@ export class LedgerStore {
       CREATE INDEX IF NOT EXISTS idx_alerts_qq ON alerts (qq_notified, created_at);
       CREATE INDEX IF NOT EXISTS idx_alerts_group_ack ON alerts (group_id, acknowledged, created_at);
       CREATE INDEX IF NOT EXISTS idx_alerts_group_dedup ON alerts (group_id, kind, pool_key, member_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_alerts_group_cycle ON alerts (group_id, kind, pool_key, member_id, cycle_key);
     `);
     const seenIndexNames = new Set();
     const uniqueIndexStmts = [];
@@ -821,6 +918,27 @@ export class LedgerStore {
       }
     }
 
+    // 步骤 F（v190 预置规则模板幂等入库，严禁改动存量 'default' 家庭组配置与 rule_version）
+    if (prevSchemaVer < 190) {
+      for (const tpl of BUILTIN_RULE_TEMPLATES) {
+        await this.db.run(
+          `INSERT OR IGNORE INTO rule_templates
+             (id, name, description, rules_json, is_builtin, sort_order, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            tpl.id,
+            tpl.name,
+            tpl.description,
+            JSON.stringify(tpl.rules),
+            tpl.is_builtin,
+            tpl.sort_order,
+            nowIso,
+            nowIso,
+          ]
+        );
+      }
+    }
+
     await this.db.run(
       "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
       [SCHEMA_VER_KEY, JSON.stringify(CURRENT_SCHEMA_VER), nowIso]
@@ -870,10 +988,22 @@ export class LedgerStore {
       out.ledger_mode = out.calibration_dry_run === false ? "prepaid" : "board_only";
     }
     out.rule_version = Math.max(1, Number(out.rule_version) || 1);
+    out.third_party_pricing_mode = normalizeThirdPartyPricingMode(out.third_party_pricing_mode);
+    out.third_party_linked_sub_fen_per_pct = nonNegIntOrDefault(
+      out.third_party_linked_sub_fen_per_pct,
+      DEFAULT_SETTINGS.third_party_linked_sub_fen_per_pct
+    );
+    out.third_party_linked_over_fen_per_pct = nonNegIntOrDefault(
+      out.third_party_linked_over_fen_per_pct,
+      DEFAULT_SETTINGS.third_party_linked_over_fen_per_pct
+    );
     out.pool_reserve_floor_pct = normalizePctLimit(out.pool_reserve_floor_pct, 95);
     out.member_weekly_cap_pct = normalizePctLimit(out.member_weekly_cap_pct, 100);
     out.apply_cap_to_owner = out.apply_cap_to_owner !== false;
     out.restrict_3p_for_members = Boolean(out.restrict_3p_for_members);
+    out.owner_reclaim_enabled = Boolean(out.owner_reclaim_enabled);
+    out.owner_reclaim_hours = normalizeOwnerReclaimHours(out.owner_reclaim_hours);
+    out.owner_reclaim_threshold_pct = normalizeOwnerReclaimThresholdPct(out.owner_reclaim_threshold_pct);
     out.broadcast_blackhole_to_members = out.broadcast_blackhole_to_members !== false;
     out.usage_rule_note = sanitizeUsageRuleNote(out.usage_rule_note);
     out.account_isolation_mode =
@@ -998,7 +1128,109 @@ export class LedgerStore {
     return out;
   }
 
-  async createGroup({ name = "", copyFromGroupId = "", ownerAccountHash = "", ownerName = "组长" } = {}) {
+  formatTemplateRow(row) {
+    if (!row) return null;
+    const rules = sanitizeTemplateRules(parseJsonObjectSafe(row.rules_json || "{}"));
+    return {
+      id: row.id,
+      name: row.name,
+      description: String(row.description || ""),
+      isBuiltin: Number(row.is_builtin || 0) === 1,
+      sortOrder: Number(row.sort_order || 0),
+      rules,
+      summaryText: formatPricingRuleSummary({ ...DEFAULT_SETTINGS, ...rules }),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  async listTemplates() {
+    const rows = await this.db.all(
+      `SELECT * FROM rule_templates
+        ORDER BY sort_order ASC, is_builtin DESC, created_at ASC`
+    );
+    return rows.map((r) => this.formatTemplateRow(r));
+  }
+
+  async createTemplate({ name = "", description = "", rules = {}, sortOrder } = {}) {
+    const cleanName = String(name || "").trim().slice(0, 80);
+    if (!cleanName) throw new Error("模板名称不能为空");
+    const cleanDesc = String(description || "").trim().slice(0, 300);
+    const cleanRules = sanitizeTemplateRules(rules);
+
+    let templateId = `tpl_${randomHex(6)}`;
+    for (let i = 0; i < 6; i++) {
+      const dup = await this.db.first("SELECT id FROM rule_templates WHERE id = ?", [templateId]);
+      if (!dup) break;
+      templateId = `tpl_${randomHex(6)}`;
+    }
+
+    let nextSort = 0;
+    if (sortOrder !== undefined && sortOrder !== null && Number.isFinite(Number(sortOrder))) {
+      nextSort = Math.round(Number(sortOrder));
+    } else {
+      const sortRow = await this.db.first("SELECT COALESCE(MAX(sort_order), 0) AS max_ord FROM rule_templates");
+      nextSort = Number(sortRow?.max_ord || 0) + 10;
+    }
+
+    const nowIso = new Date(this.nowFn()).toISOString();
+    await this.db.run(
+      `INSERT INTO rule_templates (id, name, description, rules_json, is_builtin, sort_order, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
+      [templateId, cleanName, cleanDesc, JSON.stringify(cleanRules), nextSort, nowIso, nowIso]
+    );
+    const row = await this.db.first("SELECT * FROM rule_templates WHERE id = ?", [templateId]);
+    return this.formatTemplateRow(row);
+  }
+
+  async updateTemplate(templateId, patch = {}) {
+    const cleanId = String(templateId || "").trim();
+    const cur = await this.db.first("SELECT * FROM rule_templates WHERE id = ?", [cleanId]);
+    if (!cur) throw new HttpError(404, "未找到对应的规则模板");
+
+    let nextName = cur.name;
+    if (patch.name !== undefined) {
+      const trimmed = String(patch.name || "").trim().slice(0, 80);
+      if (!trimmed) throw new Error("模板名称不能为空");
+      nextName = trimmed;
+    }
+    const nextDesc =
+      patch.description !== undefined ? String(patch.description || "").trim().slice(0, 300) : cur.description;
+    const nextRules =
+      patch.rules !== undefined
+        ? sanitizeTemplateRules(patch.rules)
+        : sanitizeTemplateRules(parseJsonObjectSafe(cur.rules_json || "{}"));
+    const nextSort =
+      patch.sortOrder !== undefined && patch.sortOrder !== null && Number.isFinite(Number(patch.sortOrder))
+        ? Math.round(Number(patch.sortOrder))
+        : Number(cur.sort_order || 0);
+
+    const nowIso = new Date(this.nowFn()).toISOString();
+    await this.db.run(
+      `UPDATE rule_templates
+          SET name = ?, description = ?, rules_json = ?, sort_order = ?, updated_at = ?
+        WHERE id = ?`,
+      [nextName, nextDesc, JSON.stringify(nextRules), nextSort, nowIso, cleanId]
+    );
+    const updated = await this.db.first("SELECT * FROM rule_templates WHERE id = ?", [cleanId]);
+    return this.formatTemplateRow(updated);
+  }
+
+  async deleteTemplate(templateId) {
+    const cleanId = String(templateId || "").trim();
+    const cur = await this.db.first("SELECT id FROM rule_templates WHERE id = ?", [cleanId]);
+    if (!cur) throw new HttpError(404, "未找到对应的规则模板");
+    await this.db.run("DELETE FROM rule_templates WHERE id = ?", [cleanId]);
+    return { ok: true, deletedId: cleanId };
+  }
+
+  async createGroup({
+    name = "",
+    copyFromGroupId = "",
+    templateId = "",
+    ownerAccountHash = "",
+    ownerName = "组长",
+  } = {}) {
     const cleanName = String(name || "").trim().slice(0, 60);
     if (!cleanName) throw new Error("家庭组名称不能为空");
 
@@ -1010,6 +1242,48 @@ export class LedgerStore {
         throw new Error("组长预锁账号指纹格式不正确（需为 20 位十六进制短指纹，严禁提交明文邮箱）");
       }
     }
+
+    const seedSettings = { ...DEFAULT_SETTINGS };
+    const cleanTemplateId = String(templateId || "").trim();
+    if (cleanTemplateId) {
+      const tplRow = await this.db.first("SELECT * FROM rule_templates WHERE id = ?", [cleanTemplateId]);
+      if (!tplRow) {
+        throw new HttpError(404, `未找到指定的规则模板：${cleanTemplateId}`);
+      }
+      const tplRules = sanitizeTemplateRules(parseJsonObjectSafe(tplRow.rules_json || "{}"));
+      for (const key of Object.keys(DEFAULT_SETTINGS)) {
+        if (key in tplRules) {
+          seedSettings[key] = tplRules[key];
+        }
+      }
+      seedSettings.calibration_dry_run = seedSettings.ledger_mode !== "prepaid";
+      if (normalizeThirdPartyPricingMode(seedSettings.third_party_pricing_mode) === "linked_gemini") {
+        seedSettings.third_party_fen_per_weekly_pct = seedSettings.third_party_linked_over_fen_per_pct;
+      }
+      seedSettings.rule_version = 1;
+      seedSettings.shared_account_hash = "";
+      seedSettings.has_separate_argon_pool = false;
+    } else if (copyFromGroupId && String(copyFromGroupId).trim()) {
+      const srcGid = normalizeGroupId(copyFromGroupId);
+      const srcExists = await this.db.first("SELECT id FROM groups WHERE id = ?", [srcGid]);
+      if (srcExists) {
+        const srcSettings = await this.getSettings(srcGid);
+        for (const key of Object.keys(DEFAULT_SETTINGS)) {
+          if (key in srcSettings) {
+            seedSettings[key] = srcSettings[key];
+          }
+        }
+        seedSettings.calibration_dry_run = seedSettings.ledger_mode !== "prepaid";
+        if (normalizeThirdPartyPricingMode(seedSettings.third_party_pricing_mode) === "linked_gemini") {
+          seedSettings.third_party_fen_per_weekly_pct = seedSettings.third_party_linked_over_fen_per_pct;
+        }
+        // 新建组独立起点：重置版本号、共享指纹与 Argon 探测标记
+        seedSettings.rule_version = 1;
+        seedSettings.shared_account_hash = "";
+        seedSettings.has_separate_argon_pool = false;
+      }
+    }
+    seedSettings.family_name = cleanName;
 
     let groupId = `grp_${randomHex(4)}`;
     for (let i = 0; i < 6; i++) {
@@ -1027,25 +1301,6 @@ export class LedgerStore {
        VALUES (?, ?, ?, 'active', ?, ?)`,
       [groupId, cleanName, nextSortOrder, nowIso, nowIso]
     );
-
-    const seedSettings = { ...DEFAULT_SETTINGS };
-    if (copyFromGroupId && String(copyFromGroupId).trim()) {
-      const srcGid = normalizeGroupId(copyFromGroupId);
-      const srcExists = await this.db.first("SELECT id FROM groups WHERE id = ?", [srcGid]);
-      if (srcExists) {
-        const srcSettings = await this.getSettings(srcGid);
-        for (const key of Object.keys(DEFAULT_SETTINGS)) {
-          if (key in srcSettings) {
-            seedSettings[key] = srcSettings[key];
-          }
-        }
-        // 新建组独立起点：重置版本号、共享指纹与 Argon 探测标记
-        seedSettings.rule_version = 1;
-        seedSettings.shared_account_hash = "";
-        seedSettings.has_separate_argon_pool = false;
-      }
-    }
-    seedSettings.family_name = cleanName;
 
     for (const [k, v] of Object.entries(seedSettings)) {
       await this.db.run(
@@ -1152,6 +1407,8 @@ export class LedgerStore {
     for (const priceKey of [
       "gemini_fen_per_weekly_pct",
       "third_party_fen_per_weekly_pct",
+      "third_party_linked_sub_fen_per_pct",
+      "third_party_linked_over_fen_per_pct",
       "gemini_fen_per_million_units",
       "third_party_fen_per_million_units",
     ]) {
@@ -1163,6 +1420,9 @@ export class LedgerStore {
         normalized[priceKey] = Math.min(10_000_000, Math.round(rawN));
       }
     }
+    if ("third_party_pricing_mode" in normalized) {
+      normalized.third_party_pricing_mode = normalizeThirdPartyPricingMode(normalized.third_party_pricing_mode);
+    }
     if ("member_weekly_cap_pct" in normalized) {
       normalized.member_weekly_cap_pct = normalizePctLimit(normalized.member_weekly_cap_pct, 100);
     }
@@ -1171,6 +1431,15 @@ export class LedgerStore {
     }
     if ("restrict_3p_for_members" in normalized) {
       normalized.restrict_3p_for_members = Boolean(normalized.restrict_3p_for_members);
+    }
+    if ("owner_reclaim_enabled" in normalized) {
+      normalized.owner_reclaim_enabled = Boolean(normalized.owner_reclaim_enabled);
+    }
+    if ("owner_reclaim_hours" in normalized) {
+      normalized.owner_reclaim_hours = normalizeOwnerReclaimHours(normalized.owner_reclaim_hours);
+    }
+    if ("owner_reclaim_threshold_pct" in normalized) {
+      normalized.owner_reclaim_threshold_pct = normalizeOwnerReclaimThresholdPct(normalized.owner_reclaim_threshold_pct);
     }
     if ("broadcast_blackhole_to_members" in normalized) {
       normalized.broadcast_blackhole_to_members = Boolean(normalized.broadcast_blackhole_to_members);
@@ -1216,12 +1485,49 @@ export class LedgerStore {
       normalized.has_separate_argon_pool = Boolean(normalized.has_separate_argon_pool);
     }
 
+    const before3pMode = normalizeThirdPartyPricingMode(before.third_party_pricing_mode);
+    const after3pMode =
+      "third_party_pricing_mode" in normalized ? normalized.third_party_pricing_mode : before3pMode;
+    const afterLinkedOver =
+      "third_party_linked_over_fen_per_pct" in normalized
+        ? normalized.third_party_linked_over_fen_per_pct
+        : before.third_party_linked_over_fen_per_pct;
+    // 当处于或切入 linked_gemini 模式时，镜像 third_party_fen_per_weekly_pct = over 价格，兼容旧版 <=v1.8.0 客户端保底展示
+    if (after3pMode === "linked_gemini") {
+      normalized.third_party_fen_per_weekly_pct = afterLinkedOver;
+    }
+
+    const beforeReclaimEnabled = Boolean(before.owner_reclaim_enabled);
+    const afterReclaimEnabled =
+      "owner_reclaim_enabled" in normalized ? normalized.owner_reclaim_enabled : beforeReclaimEnabled;
+
     const nowMs = this.nowFn();
     const nowIso = new Date(nowMs).toISOString();
 
     const changedPricingFields = {};
     for (const k of RULE_PRICING_KEYS) {
-      if (k in normalized && normalized[k] !== undefined && normalized[k] !== before[k]) {
+      if (!(k in normalized) || normalized[k] === undefined) continue;
+      // 防误升 rule_version：flat->flat 时忽略联动补贴/超出单价的无关回传
+      if (
+        (k === "third_party_linked_sub_fen_per_pct" || k === "third_party_linked_over_fen_per_pct") &&
+        before3pMode === "flat" &&
+        after3pMode === "flat"
+      ) {
+        continue;
+      }
+      // 防重复报两项：处于或切入 linked_gemini 时，不因镜像 third_party_fen_per_weekly_pct 额外计入变更
+      if (k === "third_party_fen_per_weekly_pct" && after3pMode === "linked_gemini") {
+        continue;
+      }
+      // 防误升 rule_version：owner_reclaim_enabled 修改前后均为 false 时，忽略 hours/threshold 无关回传
+      if (
+        (k === "owner_reclaim_hours" || k === "owner_reclaim_threshold_pct") &&
+        !beforeReclaimEnabled &&
+        !afterReclaimEnabled
+      ) {
+        continue;
+      }
+      if (normalized[k] !== before[k]) {
         changedPricingFields[k] = { before: before[k], after: normalized[k] };
       }
     }
@@ -1804,6 +2110,95 @@ export class LedgerStore {
     return normalizeAccountTier(ownerRow?.account_tier || "");
   }
 
+  isLinked3pBillingActive(settings) {
+    if (!settings) return false;
+    const isPrepaid =
+      settings.ledger_mode === "prepaid" ||
+      (settings.ledger_mode === undefined && !settings.calibration_dry_run);
+    return (
+      isPrepaid &&
+      !settings.calibration_dry_run &&
+      settings.pricing_mode !== "weighted_units" &&
+      normalizeThirdPartyPricingMode(settings.third_party_pricing_mode) === "linked_gemini"
+    );
+  }
+
+  async resolve3pCycleWindow(groupId, settings, pools, nowMs = this.nowFn()) {
+    const gid = normalizeGroupId(groupId);
+    const p3Snap = pools?.["3p"]?.weekly || null;
+    const p3ResetAt = p3Snap?.resetAt || "";
+    const p3ResetMs = p3ResetAt ? Date.parse(p3ResetAt) : NaN;
+    const active3pWeekBucket = deriveWeekBucket(p3ResetAt, nowMs);
+
+    const wm3p = settings?._cycleWatermarks?.["3p"] || null;
+    const wmCycleStartMs = Number(wm3p?.cycleStartedAtMs || 0);
+    const wmResetMs = Number(wm3p?.resetAtMs || (wm3p?.resetAt ? Date.parse(wm3p.resetAt) : NaN));
+    const wmMatches = Boolean(
+      wm3p &&
+        wmCycleStartMs > 0 &&
+        (!p3Snap ||
+          wm3p.weekBucket === active3pWeekBucket ||
+          (Number.isFinite(p3ResetMs) &&
+            Number.isFinite(wmResetMs) &&
+            Math.abs(p3ResetMs - wmResetMs) <= 3600 * 1000))
+    );
+
+    let p3CycleStartMs;
+    if (wmMatches) {
+      p3CycleStartMs = wmCycleStartMs;
+    } else if (Number.isFinite(p3ResetMs)) {
+      p3CycleStartMs = p3ResetMs - 7 * 86400_000;
+    } else {
+      const wmGem = settings?._cycleWatermarks?.gemini || null;
+      const gemResetAt = pools?.gemini?.weekly?.resetAt || "";
+      const gemResetMs = gemResetAt ? Date.parse(gemResetAt) : NaN;
+      if (Number(wmGem?.cycleStartedAtMs || 0) > 0) {
+        p3CycleStartMs = Number(wmGem.cycleStartedAtMs);
+      } else if (Number.isFinite(gemResetMs)) {
+        p3CycleStartMs = gemResetMs - 7 * 86400_000;
+      } else {
+        p3CycleStartMs = nowMs - 7 * 86400_000;
+      }
+    }
+
+    let lastPriceRuleAtMs = 0;
+    const rcRows = await this.db.all(
+      `SELECT changed_fields_json, created_at
+         FROM rule_changes
+        WHERE group_id = ?
+        ORDER BY rule_version DESC
+        LIMIT 20`,
+      [gid]
+    );
+    const priceChangeKeys = [
+      "ledger_mode",
+      "pricing_mode",
+      "third_party_pricing_mode",
+      "third_party_linked_sub_fen_per_pct",
+      "third_party_linked_over_fen_per_pct",
+    ];
+    for (const r of rcRows) {
+      const fields = parseJsonObjectSafe(r.changed_fields_json || "{}");
+      if (priceChangeKeys.some((k) => k in fields)) {
+        const ts = r.created_at ? Date.parse(r.created_at) : NaN;
+        if (Number.isFinite(ts) && ts > 0) {
+          lastPriceRuleAtMs = ts;
+          break;
+        }
+      }
+    }
+
+    const billable3pFloorMs = Math.max(p3CycleStartMs, lastPriceRuleAtMs);
+    return {
+      p3CycleStartMs,
+      p3SliceStartMs: alignSliceStartMs(p3CycleStartMs),
+      lastPriceRuleAtMs,
+      billable3pFloorMs,
+      billable3pSliceStartMs: alignSliceStartMs(billable3pFloorMs),
+      active3pWeekBucket,
+    };
+  }
+
   async settleWeeklyDrop({
     groupId = DEFAULT_GROUP_ID,
     poolKey,
@@ -1884,14 +2279,102 @@ export class LedgerStore {
 
     const weekBucket = deriveWeekBucket(resetAt || "", capturedAtMs);
     const allocSliceMs = alignSliceStartMs(capturedAtMs);
+    const currentRuleVersion = Math.max(1, Number(settings?.rule_version) || 1);
+    const isPrepaidBilling =
+      settings?.ledger_mode === "prepaid" || (settings?.ledger_mode === undefined && !settings?.calibration_dry_run);
+    const isLinked3pMode = this.isLinked3pBillingActive(settings);
+    const linkedSubFen = nonNegIntOrDefault(
+      settings?.third_party_linked_sub_fen_per_pct,
+      DEFAULT_SETTINGS.third_party_linked_sub_fen_per_pct
+    );
+    const linkedOverFen = nonNegIntOrDefault(
+      settings?.third_party_linked_over_fen_per_pct,
+      DEFAULT_SETTINGS.third_party_linked_over_fen_per_pct
+    );
+    const linkedWindow =
+      isLinked3pMode && allocResult.allocations.length > 0
+        ? await this.resolve3pCycleWindow(gid, settings, await this.getLatestPoolSnapshots(gid), nowMs)
+        : null;
+    const capPct = normalizePctLimit(settings?.member_weekly_cap_pct, 100);
+    const applyCapToOwner = settings?.apply_cap_to_owner !== false;
 
     for (const a of allocResult.allocations) {
-      if (a.attributedPct <= 0 && a.chargeFen <= 0) continue;
+      let finalChargeFen = a.chargeFen;
+      let finalUnitPrice = a.unitPriceFenPerPct;
+      let pricingNote = "";
+
+      if (a.ruleUnconfirmed && a.role !== "owner") {
+        finalChargeFen = 0;
+        pricingNote = "待确认新规则（免扣费）";
+      } else if (
+        poolKey === "3p" &&
+        isLinked3pMode &&
+        linkedWindow &&
+        a.role !== "owner" &&
+        a.attributedPct > 0
+      ) {
+        const gemRow = await this.db.first(
+          `SELECT COALESCE(SUM(attributed_pct), 0) AS total_pct
+             FROM slice_allocations
+            WHERE group_id = ?
+              AND member_id = ?
+              AND pool_key = 'gemini'
+              AND slice_start_ms >= ?`,
+          [gid, a.memberId, linkedWindow.p3SliceStartMs]
+        );
+        const linkedGeminiPct = Math.max(0, Number(gemRow?.total_pct || 0));
+
+        const prev3pRow = await this.db.first(
+          `SELECT COALESCE(SUM(attributed_pct), 0) AS total_pct,
+                  COALESCE(SUM(charge_fen), 0) AS total_charge_fen
+             FROM slice_allocations
+            WHERE group_id = ?
+              AND member_id = ?
+              AND pool_key = '3p'
+              AND week_bucket = ?
+              AND slice_start_ms >= ?
+              AND pricing_note LIKE ?`,
+          [gid, a.memberId, weekBucket, linkedWindow.p3SliceStartMs, `[联动v${currentRuleVersion}]%`]
+        );
+        const prevBillable3pPct = Math.max(0, Number(prev3pRow?.total_pct || 0));
+        const prevLinkedChargeFen = Math.round(Number(prev3pRow?.total_charge_fen || 0));
+
+        const prevTarget = computeLinked3pTargetCharge({
+          cum3pPct: prevBillable3pPct,
+          linkedGeminiPct,
+          subFenPerPct: linkedSubFen,
+          overFenPerPct: linkedOverFen,
+        });
+        const nextTarget = computeLinked3pTargetCharge({
+          cum3pPct: prevBillable3pPct + a.attributedPct,
+          linkedGeminiPct,
+          subFenPerPct: linkedSubFen,
+          overFenPerPct: linkedOverFen,
+        });
+        finalChargeFen = Math.max(0, nextTarget.targetChargeFen - prevLinkedChargeFen);
+        finalUnitPrice = a.attributedPct > 0 ? Math.round(finalChargeFen / a.attributedPct) : linkedOverFen;
+
+        const deltaSubPct = Math.round(Math.max(0, nextTarget.subPct - prevTarget.subPct) * 1000) / 1000;
+        const deltaOverPct = Math.round(Math.max(0, nextTarget.overPct - prevTarget.overPct) * 1000) / 1000;
+        const subYuan = formatYuan(linkedSubFen);
+        const overYuan = formatYuan(linkedOverFen);
+        if (deltaSubPct > 0 && deltaOverPct > 0) {
+          pricingNote = `[联动v${currentRuleVersion}] 补贴 ${deltaSubPct.toFixed(2)}%×¥${subYuan} + 超出 ${deltaOverPct.toFixed(2)}%×¥${overYuan}`;
+        } else if (deltaSubPct > 0) {
+          pricingNote = `[联动v${currentRuleVersion}] 补贴 ${deltaSubPct.toFixed(2)}%×¥${subYuan}`;
+        } else {
+          pricingNote = `[联动v${currentRuleVersion}] 超出 ${deltaOverPct.toFixed(2)}%×¥${overYuan}`;
+        }
+      } else if (!isPrepaidBilling) {
+        finalChargeFen = 0;
+      }
+
+      if (a.attributedPct <= 0 && finalChargeFen <= 0) continue;
       const allocId = `${poolKey}:${snapshotId}:${a.memberId}`;
       const ins = await this.db.run(
         `INSERT OR IGNORE INTO slice_allocations
-          (id, group_id, pool_key, slice_start_ms, week_bucket, member_id, pool_drop_pct, member_share_ratio, attributed_pct, weighted_units, unit_price_fen_per_pct, charge_fen, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (id, group_id, pool_key, slice_start_ms, week_bucket, member_id, pool_drop_pct, member_share_ratio, attributed_pct, weighted_units, unit_price_fen_per_pct, charge_fen, pricing_note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           allocId,
           gid,
@@ -1903,8 +2386,9 @@ export class LedgerStore {
           a.shareRatio,
           a.attributedPct,
           a.weightedUnits,
-          a.unitPriceFenPerPct,
-          a.chargeFen,
+          finalUnitPrice,
+          finalChargeFen,
+          pricingNote,
           nowIso,
         ]
       );
@@ -1919,24 +2403,146 @@ export class LedgerStore {
              charge_fen = charge_fen + excluded.charge_fen,
              weighted_units = weighted_units + excluded.weighted_units,
              updated_at = excluded.updated_at`,
-          [gid, poolKey, weekBucket, a.memberId, a.attributedPct, a.chargeFen, a.weightedUnits, nowIso]
+          [gid, poolKey, weekBucket, a.memberId, a.attributedPct, finalChargeFen, a.weightedUnits, nowIso]
         );
-      }
-      if (inserted && a.chargeFen > 0) {
-        const targetBefore = await this.db.first(
-          "SELECT id, name, balance_fen, low_balance_fen, role FROM members WHERE id = ?",
-          [a.memberId]
-        );
-        if (targetBefore && targetBefore.role !== "owner") {
-          const prevBal = Number(targetBefore.balance_fen || 0);
-          await this.db.run("UPDATE members SET balance_fen = balance_fen - ?, updated_at = ? WHERE id = ?", [
-            a.chargeFen,
-            nowIso,
-            targetBefore.id,
-          ]);
+
+        // 组员周期用量超上限告警（每成员每池每周期严格去重 1 次）
+        if (capPct > 0 && (a.role !== "owner" || applyCapToOwner)) {
+          const totRow = await this.db.first(
+            `SELECT attributed_pct FROM member_week_totals
+              WHERE group_id = ? AND pool_key = ? AND week_bucket = ? AND member_id = ?`,
+            [gid, poolKey, weekBucket, a.memberId]
+          );
+          const cumPct = Number(totRow?.attributed_pct || 0);
+          if (cumPct >= capPct) {
+            const memRow = await this.db.first("SELECT name FROM members WHERE id = ?", [a.memberId]);
+            const memName = memRow?.name || a.memberId;
+            const poolLabel = poolKey === "3p" ? "Claude 3P 池" : "Gemini 池";
+            const capAlert = await this.insertAlertDedup({
+              groupId: gid,
+              kind: "member_cap_reached",
+              severity: "warning",
+              poolKey,
+              memberId: a.memberId,
+              missingPct: 0,
+              title: `成员「${memName}」本周期 ${poolLabel}用量已达约定上限（${cumPct.toFixed(1)}% / ${capPct}%）`,
+              detail: `该成员本周期（${weekBucket}）在${poolLabel}的累计分摊已达 ${cumPct.toFixed(1)}%，达到全组约定的单人周期上限 ${capPct}%，建议放缓重任务或由组长统筹协调。`,
+              nowMs,
+              cycleKey: `${poolKey}:${weekBucket}`,
+            });
+            if (capAlert) newAlerts.push(capAlert);
+          }
+        }
+
+        let targetBefore = null;
+        let prevBal = 0;
+        let balanceDeducted = false;
+        if (finalChargeFen > 0) {
+          targetBefore = await this.db.first(
+            "SELECT id, name, balance_fen, low_balance_fen, role FROM members WHERE id = ?",
+            [a.memberId]
+          );
+          if (targetBefore && targetBefore.role !== "owner") {
+            prevBal = Number(targetBefore.balance_fen || 0);
+            await this.db.run("UPDATE members SET balance_fen = balance_fen - ?, updated_at = ? WHERE id = ?", [
+              finalChargeFen,
+              nowIso,
+              targetBefore.id,
+            ]);
+            balanceDeducted = true;
+          }
+        }
+
+        // 双向动态退差：先用 Claude 3P 后用 Gemini 时，实时触发前期 3P 补贴退差并返还余额
+        if (
+          poolKey === "gemini" &&
+          isLinked3pMode &&
+          linkedWindow &&
+          a.role !== "owner" &&
+          !a.ruleUnconfirmed &&
+          a.attributedPct > 0
+        ) {
+          const prev3pRow = await this.db.first(
+            `SELECT COALESCE(SUM(attributed_pct), 0) AS total_pct,
+                    COALESCE(SUM(charge_fen), 0) AS total_charge_fen
+               FROM slice_allocations
+              WHERE group_id = ?
+                AND member_id = ?
+                AND pool_key = '3p'
+                AND week_bucket = ?
+                AND slice_start_ms >= ?
+                AND pricing_note LIKE ?`,
+            [
+              gid,
+              a.memberId,
+              linkedWindow.active3pWeekBucket,
+              linkedWindow.p3SliceStartMs,
+              `[联动v${currentRuleVersion}]%`,
+            ]
+          );
+          const prevBillable3pPct = Math.max(0, Number(prev3pRow?.total_pct || 0));
+          const prevLinkedChargeFen = Math.round(Number(prev3pRow?.total_charge_fen || 0));
+          if (prevBillable3pPct > 0) {
+            const gemRow = await this.db.first(
+              `SELECT COALESCE(SUM(attributed_pct), 0) AS total_pct
+                 FROM slice_allocations
+                WHERE group_id = ?
+                  AND member_id = ?
+                  AND pool_key = 'gemini'
+                  AND slice_start_ms >= ?`,
+              [gid, a.memberId, linkedWindow.p3SliceStartMs]
+            );
+            const linkedGeminiPct = Math.max(0, Number(gemRow?.total_pct || 0));
+            const recalc = computeLinked3pTargetCharge({
+              cum3pPct: prevBillable3pPct,
+              linkedGeminiPct,
+              subFenPerPct: linkedSubFen,
+              overFenPerPct: linkedOverFen,
+            });
+            const rebateFen = recalc.targetChargeFen - prevLinkedChargeFen;
+            if (rebateFen < 0) {
+              const rebateId = `3p_rebate:${snapshotId}:${a.memberId}`;
+              const rebateNote = `[联动v${currentRuleVersion}] 补用 Gemini 触发前期 3P 补贴退差`;
+              const rebIns = await this.db.run(
+                `INSERT OR IGNORE INTO slice_allocations
+                  (id, group_id, pool_key, slice_start_ms, week_bucket, member_id, pool_drop_pct, member_share_ratio, attributed_pct, weighted_units, unit_price_fen_per_pct, charge_fen, pricing_note, created_at)
+                 VALUES (?, ?, '3p', ?, ?, ?, 0, 0, 0, 0, ?, ?, ?, ?)`,
+                [
+                  rebateId,
+                  gid,
+                  allocSliceMs,
+                  linkedWindow.active3pWeekBucket,
+                  a.memberId,
+                  linkedSubFen,
+                  rebateFen,
+                  rebateNote,
+                  nowIso,
+                ]
+              );
+              const rebInserted = (rebIns?.changes ?? rebIns?.meta?.changes ?? 1) > 0;
+              if (rebInserted) {
+                await this.db.run(
+                  `UPDATE member_week_totals
+                      SET charge_fen = MAX(0, charge_fen + ?), updated_at = ?
+                    WHERE group_id = ? AND pool_key = '3p' AND week_bucket = ? AND member_id = ?`,
+                  [rebateFen, nowIso, gid, linkedWindow.active3pWeekBucket, a.memberId]
+                );
+                await this.db.run(
+                  "UPDATE members SET balance_fen = balance_fen - ?, updated_at = ? WHERE id = ?",
+                  [rebateFen, nowIso, a.memberId]
+                );
+              }
+            }
+          }
+        }
+
+        if (balanceDeducted && targetBefore) {
           const targetAfter = await this.db.first("SELECT balance_fen FROM members WHERE id = ?", [targetBefore.id]);
-          const nextBal = Number(targetAfter?.balance_fen ?? prevBal - a.chargeFen);
-          if (prevBal > Number(targetBefore.low_balance_fen || 0) && nextBal <= Number(targetBefore.low_balance_fen || 0)) {
+          const nextBal = Number(targetAfter?.balance_fen ?? prevBal - finalChargeFen);
+          if (
+            prevBal > Number(targetBefore.low_balance_fen || 0) &&
+            nextBal <= Number(targetBefore.low_balance_fen || 0)
+          ) {
             const lowAlert = await this.insertAlertDedup({
               groupId: gid,
               kind: "low_balance",
@@ -2743,7 +3349,7 @@ export class LedgerStore {
         const updateCycleWatermark = async (
           effectiveResetStr,
           minPctVal,
-          { confirmCycle = false, pendingReset = null } = {}
+          { confirmCycle = false, pendingReset = null, cycleStartedAtMs = null } = {}
         ) => {
           const rMs = effectiveResetStr ? Date.parse(effectiveResetStr) : NaN;
           const prevFloor = Number(existingWm?.confirmedResetFloorMs || 0);
@@ -2760,10 +3366,32 @@ export class LedgerStore {
                 ? rMs
                 : 0
               : Math.max(prevFloor, Number.isFinite(rMs) ? rMs : 0);
+          const nextWeekBucket = deriveWeekBucket(effectiveResetStr || "", capturedAtMs);
+          const prevCycleStart = Number(existingWm?.cycleStartedAtMs || 0);
+          let resolvedCycleStartMs;
+          if (Number.isFinite(Number(cycleStartedAtMs)) && Number(cycleStartedAtMs) > 0) {
+            resolvedCycleStartMs = Math.round(Number(cycleStartedAtMs));
+          } else if (!confirmCycle && prevCycleStart > 0) {
+            const sameCycle =
+              existingWm?.weekBucket === nextWeekBucket ||
+              (Number.isFinite(rMs) &&
+                Number.isFinite(Number(existingWm?.resetAtMs)) &&
+                Math.abs(rMs - Number(existingWm.resetAtMs)) <= 3600 * 1000);
+            resolvedCycleStartMs = sameCycle
+              ? prevCycleStart
+              : Number.isFinite(rMs)
+                ? rMs - 7 * 86400_000
+                : capturedAtMs - 7 * 86400_000;
+          } else {
+            resolvedCycleStartMs = Number.isFinite(rMs)
+              ? rMs - 7 * 86400_000
+              : capturedAtMs - 7 * 86400_000;
+          }
           watermarks[poolKey] = {
-            weekBucket: deriveWeekBucket(effectiveResetStr || "", capturedAtMs),
+            weekBucket: nextWeekBucket,
             resetAt: effectiveResetStr || null,
             resetAtMs: Number.isFinite(rMs) ? rMs : null,
+            cycleStartedAtMs: resolvedCycleStartMs,
             confirmedResetFloorMs: nextFloor,
             confirmedOwnerHash: confirmCycle
               ? currentOwnerHash || prevConfirmedOwner
@@ -2783,7 +3411,14 @@ export class LedgerStore {
           const snapshotId = await insertPoolSnapshotRow(poolKey, windowKey, roundedPct, resetAt, capturedAtMs);
           acceptedSnapshotCount++;
           if (snapshotId > 0) {
-            await updateCycleWatermark(resetAt || "", roundedPct, { confirmCycle: true, pendingReset: null });
+            const initCycleStartMs = Number.isFinite(nextResetMs)
+              ? nextResetMs - 7 * 86400_000
+              : capturedAtMs - 7 * 86400_000;
+            await updateCycleWatermark(resetAt || "", roundedPct, {
+              confirmCycle: true,
+              pendingReset: null,
+              cycleStartedAtMs: initCycleStartMs,
+            });
             const preBaselineCutoffMs = capturedAtMs - 10 * 60 * 1000;
             await this.db.run(
               `UPDATE usage_reports
@@ -2905,6 +3540,9 @@ export class LedgerStore {
                 weekBucket: deriveWeekBucket(prev.reset_at || "", Number(prev.captured_at_ms)),
                 resetAt: prev.reset_at || null,
                 resetAtMs: Number.isFinite(prevResetMs) ? prevResetMs : null,
+                cycleStartedAtMs: Number.isFinite(prevResetMs)
+                  ? prevResetMs - 7 * 86400_000
+                  : (Number(prev.captured_at_ms) || nowMs) - 7 * 86400_000,
                 confirmedResetFloorMs: Number.isFinite(prevResetMs) ? prevResetMs : 0,
                 confirmedOwnerHash: currentOwnerHash,
                 confirmedAtMs: Number(prev.captured_at_ms) || nowMs,
@@ -2922,7 +3560,6 @@ export class LedgerStore {
           // ===== 候选重置正式确认提交新周期 =====
           const snapshotId = await insertPoolSnapshotRow(poolKey, windowKey, roundedPct, resetAt, capturedAtMs);
           acceptedSnapshotCount++;
-          await updateCycleWatermark(resetAt || "", roundedPct, { confirmCycle: true, pendingReset: null });
 
           // 计算精确重置分界秒：优先由 nextResetMs - 7 天反推，精准保护提前重置后的新周期首段对话
           const inferredStartMs = Number.isFinite(nextResetMs)
@@ -2940,6 +3577,12 @@ export class LedgerStore {
           } else {
             resetBoundaryMs = Number(prev.captured_at_ms);
           }
+
+          await updateCycleWatermark(resetAt || "", roundedPct, {
+            confirmCycle: true,
+            pendingReset: null,
+            cycleStartedAtMs: resetBoundaryMs,
+          });
 
           if (snapshotId > 0 && Number.isFinite(resetBoundaryMs) && resetBoundaryMs > 0) {
             await this.db.run(
@@ -3079,7 +3722,10 @@ export class LedgerStore {
 
     await this.maybePruneOldData(nowMs, settings);
 
-    const selfView = await this.getMemberSelfView(member.id, nowMs, { settings });
+    const timeAlerts = await this.evaluateTimeBasedGroupAlerts(nowMs, gid, { settings });
+    if (timeAlerts.length > 0) newAlerts.push(...timeAlerts);
+
+    const selfView = await this.getMemberSelfView(member.id, nowMs, { settings, skipTimeAlerts: true });
     return {
       ok: true,
       acceptedEvents,
@@ -3104,24 +3750,193 @@ export class LedgerStore {
     title,
     detail,
     nowMs,
+    cycleKey = "",
   }) {
     const gid = normalizeGroupId(groupId);
-    const cutoffIso = new Date(nowMs - 30 * 60 * 1000).toISOString();
-    const dup = await this.db.first(
-      `SELECT id FROM alerts
-        WHERE group_id = ? AND kind = ? AND pool_key = ? AND member_id = ? AND created_at >= ?
-        ORDER BY created_at DESC LIMIT 1`,
-      [gid, kind, poolKey || "", memberId || "", cutoffIso]
-    );
+    const cleanPoolKey = poolKey || "";
+    const cleanMemberId = memberId || "";
+    const cleanCycleKey = String(cycleKey || "").trim().slice(0, 160);
+    let dup = null;
+    if (cleanCycleKey) {
+      dup = await this.db.first(
+        `SELECT id FROM alerts
+          WHERE group_id = ? AND kind = ? AND pool_key = ? AND member_id = ? AND cycle_key = ?
+          LIMIT 1`,
+        [gid, kind, cleanPoolKey, cleanMemberId, cleanCycleKey]
+      );
+    } else {
+      const cutoffIso = new Date(nowMs - 30 * 60 * 1000).toISOString();
+      dup = await this.db.first(
+        `SELECT id FROM alerts
+          WHERE group_id = ? AND kind = ? AND pool_key = ? AND member_id = ? AND created_at >= ?
+          ORDER BY created_at DESC LIMIT 1`,
+        [gid, kind, cleanPoolKey, cleanMemberId, cutoffIso]
+      );
+    }
     if (dup) return null;
     const id = `alt_${randomHex(8)}`;
     const createdAt = new Date(nowMs).toISOString();
     await this.db.run(
-      `INSERT INTO alerts (id, group_id, kind, severity, pool_key, member_id, missing_pct, title, detail, acknowledged, qq_notified, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
-      [id, gid, kind, severity, poolKey || "", memberId || "", Number(missingPct) || 0, title, detail, createdAt]
+      `INSERT INTO alerts (id, group_id, kind, severity, pool_key, member_id, missing_pct, title, detail, acknowledged, qq_notified, cycle_key, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`,
+      [id, gid, kind, severity, cleanPoolKey, cleanMemberId, Number(missingPct) || 0, title, detail, cleanCycleKey, createdAt]
     );
-    return { id, groupId: gid, kind, severity, poolKey, memberId, missingPct, title, detail, createdAt };
+    return {
+      id,
+      groupId: gid,
+      kind,
+      severity,
+      poolKey: cleanPoolKey,
+      memberId: cleanMemberId,
+      missingPct,
+      title,
+      detail,
+      cycleKey: cleanCycleKey,
+      createdAt,
+    };
+  }
+
+  /**
+   * 定时/按需评估时间类全组告警（v1.9.0：重置前 24h 组长余量回收提醒 · 双池同轮合并 + 异日保底）
+   */
+  async evaluateTimeBasedGroupAlerts(nowMs = this.nowFn(), targetGroupId = null, preloaded = null) {
+    let groups = [];
+    if (targetGroupId !== null && targetGroupId !== undefined && String(targetGroupId).trim()) {
+      const gid = normalizeGroupId(targetGroupId);
+      const row = await this.db.first("SELECT id, name, status FROM groups WHERE id = ?", [gid]);
+      if (!row || row.status !== "active") return [];
+      groups = [row];
+    } else {
+      groups = await this.db.all(
+        "SELECT id, name, status FROM groups WHERE status = 'active' ORDER BY sort_order ASC, created_at ASC"
+      );
+    }
+
+    const createdAlerts = [];
+    const cutoff10dIso = new Date(nowMs - 10 * 86400_000).toISOString();
+
+    for (const g of groups) {
+      const settings =
+        preloaded?.settings && preloaded.settings._groupId === g.id
+          ? preloaded.settings
+          : await this.getSettings(g.id);
+      if (!settings.owner_reclaim_enabled) continue;
+
+      const hours = normalizeOwnerReclaimHours(settings.owner_reclaim_hours);
+      const thresholdPct = normalizeOwnerReclaimThresholdPct(settings.owner_reclaim_threshold_pct);
+      const windowMs = hours * 3600_000;
+      const pools =
+        preloaded?.pools && preloaded?.settings?._groupId === g.id
+          ? preloaded.pools
+          : await this.getLatestPoolSnapshots(g.id);
+      const watermarks = settings._cycleWatermarks || {};
+
+      const qualifying = [];
+      for (const pk of ["gemini", "3p"]) {
+        const snap = pools?.[pk]?.weekly;
+        if (!snap || !snap.resetAt) continue;
+
+        const wm = watermarks[pk];
+        const pendingReset = wm?.pendingReset;
+        if (pendingReset) {
+          const lastPendingMs = Number(pendingReset.lastServerMs ?? pendingReset.lastSeenMs ?? nowMs);
+          if (nowMs - lastPendingMs <= EARLY_RESET_CONFIRM_SPAN_MS) {
+            continue;
+          }
+        }
+
+        const resetAt = String(snap.resetAt);
+        const resetAtMs = Date.parse(resetAt);
+        if (!Number.isFinite(resetAtMs)) continue;
+        const remainMs = resetAtMs - nowMs;
+        if (!(remainMs > 0 && remainMs <= windowMs)) continue;
+
+        const remPct = Number(snap.remainingPct);
+        if (!Number.isFinite(remPct) || !(remPct > thresholdPct)) continue;
+
+        qualifying.push({
+          poolKey: pk,
+          resetAt,
+          resetAtMs,
+          remainingPct: remPct,
+          hoursLeft: Math.round((remainMs / 3600_000) * 10) / 10,
+          token: `${pk}:${resetAt}`,
+        });
+      }
+
+      if (qualifying.length === 0) continue;
+
+      const recentRows = await this.db.all(
+        `SELECT cycle_key FROM alerts
+          WHERE group_id = ?
+            AND kind = 'owner_quota_reclaim'
+            AND created_at >= ?`,
+        [g.id, cutoff10dIso]
+      );
+      const notifiedTokens = new Set();
+      for (const r of recentRows) {
+        const ck = String(r.cycle_key || "").trim();
+        if (!ck) continue;
+        for (const part of ck.split("|")) {
+          const trimmed = part.trim();
+          if (trimmed) notifiedTokens.add(trimmed);
+        }
+      }
+
+      const isAlreadyNotified = (q) => {
+        if (notifiedTokens.has(q.token)) return true;
+        for (const tok of notifiedTokens) {
+          const sep = tok.indexOf(":");
+          if (sep <= 0) continue;
+          if (tok.slice(0, sep) !== q.poolKey) continue;
+          const tokMs = Date.parse(tok.slice(sep + 1));
+          if (Number.isFinite(tokMs) && Math.abs(tokMs - q.resetAtMs) <= 180_000) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const unnotified = qualifying.filter((q) => !isAlreadyNotified(q));
+      if (unnotified.length === 0) continue;
+
+      if (unnotified.length === 2) {
+        const gem = unnotified.find((x) => x.poolKey === "gemini");
+        const p3 = unnotified.find((x) => x.poolKey === "3p");
+        const cycleKey = `gemini:${gem.resetAt}|3p:${p3.resetAt}`;
+        const alert = await this.insertAlertDedup({
+          groupId: g.id,
+          kind: "owner_quota_reclaim",
+          severity: "warning",
+          poolKey: "both",
+          memberId: "",
+          missingPct: 0,
+          title: `双池距周重置不足 ${hours}h 且余量超 ${thresholdPct}%，可切号回收`,
+          detail: `Gemini 池当前剩余 ${gem.remainingPct.toFixed(1)}%（约 ${gem.hoursLeft}h 后重置），Claude 3P 池当前剩余 ${p3.remainingPct.toFixed(1)}%（约 ${p3.hoursLeft}h 后重置），均高于回收线 ${thresholdPct}%。按全组公开约定，组长可在重置前切入账号消耗剩余额度避免作废。`,
+          nowMs,
+          cycleKey,
+        });
+        if (alert) createdAlerts.push(alert);
+      } else {
+        const q = unnotified[0];
+        const poolLabel = q.poolKey === "3p" ? "Claude 3P 池" : "Gemini 池";
+        const alert = await this.insertAlertDedup({
+          groupId: g.id,
+          kind: "owner_quota_reclaim",
+          severity: "warning",
+          poolKey: q.poolKey,
+          memberId: "",
+          missingPct: 0,
+          title: `${poolLabel}距周重置不足 ${hours}h（余量 ${q.remainingPct.toFixed(1)}%），可切号回收`,
+          detail: `${poolLabel}当前剩余 ${q.remainingPct.toFixed(1)}%（高于回收线 ${thresholdPct}%），距本次周重置约剩 ${q.hoursLeft} 小时。按全组公开约定，组长可在重置前切入账号消耗剩余额度避免作废。`,
+          nowMs,
+          cycleKey: q.token,
+        });
+        if (alert) createdAlerts.push(alert);
+      }
+    }
+
+    return createdAlerts;
   }
 
   getActiveWeekBuckets(pools, nowMs) {
@@ -3314,6 +4129,10 @@ export class LedgerStore {
     const offlineGraceMs = Math.max(3, Number(settings.offline_grace_minutes) || 12) * 60 * 1000;
     const pools = await this.getLatestPoolSnapshots(gid);
     const weekBuckets = this.getActiveWeekBuckets(pools, nowMs);
+    const isOwnerSelfView = member.role === "owner" && options?.allowPausedForInspect !== true;
+    if (isOwnerSelfView && !options?.skipTimeAlerts) {
+      await this.evaluateTimeBasedGroupAlerts(nowMs, gid, { settings, pools });
+    }
 
     const weekTotalRows = await this.db.all(
       `SELECT member_id, pool_key, attributed_pct, charge_fen, weighted_units
@@ -3329,6 +4148,7 @@ export class LedgerStore {
       geminiChargeFen: 0,
       thirdPartyPct: 0,
       thirdPartyChargeFen: 0,
+      linked3p: null,
     };
     const pMap = new Map();
     for (const r of weekTotalRows) {
@@ -3351,6 +4171,39 @@ export class LedgerStore {
       pMap.set(r.member_id, cur);
     }
 
+    if (this.isLinked3pBillingActive(settings)) {
+      const win3p = await this.resolve3pCycleWindow(gid, settings, pools, nowMs);
+      const gemRow = await this.db.first(
+        `SELECT COALESCE(SUM(attributed_pct), 0) AS total_pct
+           FROM slice_allocations
+          WHERE group_id = ? AND member_id = ? AND pool_key = 'gemini' AND slice_start_ms >= ?`,
+        [gid, memberId, win3p.p3SliceStartMs]
+      );
+      const linkedGeminiPct = Math.max(0, Number(gemRow?.total_pct || 0));
+      const subFenPerPct = nonNegIntOrDefault(
+        settings.third_party_linked_sub_fen_per_pct,
+        DEFAULT_SETTINGS.third_party_linked_sub_fen_per_pct
+      );
+      const overFenPerPct = nonNegIntOrDefault(
+        settings.third_party_linked_over_fen_per_pct,
+        DEFAULT_SETTINGS.third_party_linked_over_fen_per_pct
+      );
+      const breakdown = computeLinked3pTargetCharge({
+        cum3pPct: weekSummary.thirdPartyPct,
+        linkedGeminiPct,
+        subFenPerPct,
+        overFenPerPct,
+      });
+      weekSummary.linked3p = {
+        enabled: true,
+        linkedGeminiPct: Math.round(linkedGeminiPct * 100) / 100,
+        subsidizedPct: Math.round(breakdown.subPct * 100) / 100,
+        overPct: Math.round(breakdown.overPct * 100) / 100,
+        subFenPerPct,
+        overFenPerPct,
+      };
+    }
+
     const recentTx = await this.db.all(
       `SELECT id, kind, amount_fen, balance_after_fen, note, created_at
          FROM transactions
@@ -3360,7 +4213,7 @@ export class LedgerStore {
     );
 
     const recentAllocations = await this.db.all(
-      `SELECT id, pool_key, slice_start_ms, week_bucket, pool_drop_pct, member_share_ratio, attributed_pct, unit_price_fen_per_pct, charge_fen, created_at
+      `SELECT id, pool_key, slice_start_ms, week_bucket, pool_drop_pct, member_share_ratio, attributed_pct, unit_price_fen_per_pct, charge_fen, COALESCE(pricing_note, '') AS pricing_note, created_at
          FROM slice_allocations
         WHERE member_id = ?
         ORDER BY created_at DESC
@@ -3400,6 +4253,7 @@ export class LedgerStore {
         : weekSummary,
       role: member.role,
       recent3pRequests: selfP3Reqs,
+      nowMs,
     });
 
     const broadcastBlackhole = settings.broadcast_blackhole_to_members !== false;
@@ -3427,6 +4281,34 @@ export class LedgerStore {
           createdAt: a.created_at,
         }))
       : [];
+
+    // 仅当调用者为组长本人且非预览态（!allowPausedForInspect）时返回本组近 7 天未读告警（最多 6 条）
+    let ownerAlerts = null;
+    if (isOwnerSelfView) {
+      const ownerAlertRows = await this.db.all(
+        `SELECT id, kind, severity, pool_key, member_id, missing_pct, title, detail, COALESCE(cycle_key, '') AS cycle_key, created_at
+           FROM alerts
+          WHERE group_id = ?
+            AND acknowledged = 0
+            AND severity IN ('warning', 'critical')
+            AND created_at >= ?
+          ORDER BY CASE WHEN severity = 'critical' THEN 0 ELSE 1 END, created_at DESC
+          LIMIT 6`,
+        [gid, new Date(nowMs - 7 * 86400_000).toISOString()]
+      );
+      ownerAlerts = ownerAlertRows.map((a) => ({
+        id: a.id,
+        kind: a.kind,
+        severity: a.severity,
+        poolKey: a.pool_key || "",
+        memberId: a.member_id || "",
+        missingPct: Number(a.missing_pct || 0),
+        title: a.title,
+        detail: a.detail,
+        cycleKey: a.cycle_key || "",
+        createdAt: a.created_at,
+      }));
+    }
 
     const peerMembers = await this.db.all(
       `SELECT id, name, role, last_seen_at,
@@ -3587,6 +4469,7 @@ export class LedgerStore {
       recentAllocations,
       recentRuleChanges,
       groupAlerts,
+      ...(isOwnerSelfView ? { ownerAlerts: ownerAlerts || [] } : {}),
       peers,
       ...(member.role === "owner" ? { inspectableMembers: inspectableMembers || [] } : {}),
       pools: publicPools,
@@ -3598,11 +4481,17 @@ export class LedgerStore {
         showPeerShares,
         pricingMode: settings.pricing_mode,
         geminiFenPerWeeklyPct: settings.gemini_fen_per_weekly_pct,
+        thirdPartyPricingMode: normalizeThirdPartyPricingMode(settings.third_party_pricing_mode),
         thirdPartyFenPerWeeklyPct: settings.third_party_fen_per_weekly_pct,
+        thirdPartyLinkedSubFenPerPct: settings.third_party_linked_sub_fen_per_pct,
+        thirdPartyLinkedOverFenPerPct: settings.third_party_linked_over_fen_per_pct,
         poolReserveFloorPct: usageRules.poolReserveFloorPct,
         memberWeeklyCapPct: usageRules.memberWeeklyCapPct,
         applyCapToOwner: usageRules.applyCapToOwner,
         restrict3pForMembers: usageRules.restrict3pForMembers,
+        ownerReclaimEnabled: usageRules.ownerReclaim.enabled,
+        ownerReclaimHours: usageRules.ownerReclaim.hours,
+        ownerReclaimThresholdPct: usageRules.ownerReclaim.thresholdPct,
         broadcastBlackholeToMembers: broadcastBlackhole,
         usageRuleNote: usageRules.usageRuleNote,
         usageRuleNoteHash: usageRules.usageRuleNoteHash,
@@ -3689,6 +4578,7 @@ export class LedgerStore {
     const groupRow = await this.assertGroupExists(gid);
     const settings = await this.getSettings(gid);
     const pools = await this.getLatestPoolSnapshots(gid);
+    await this.evaluateTimeBasedGroupAlerts(nowMs, gid, { settings, pools });
     const weekBuckets = this.getActiveWeekBuckets(pools, nowMs);
     const offlineGraceMs = Math.max(3, Number(settings.offline_grace_minutes) || 12) * 60 * 1000;
     const currentRuleVersion = Math.max(1, Number(settings.rule_version) || 1);
@@ -3756,16 +4646,60 @@ export class LedgerStore {
       pools,
       weekSummary: { geminiPct: 0, thirdPartyPct: 0 },
       role: "owner",
+      nowMs,
     });
     const capPct = usageRules.memberWeeklyCapPct;
     const applyCapOwner = usageRules.applyCapToOwner;
     const restrict3pAdmin = Boolean(usageRules.restrict3pForMembers);
     const quotaSource = this.computeQuotaSource(settings, pools, nowMs, rawMembers);
 
+    const isLinked3pAdmin = this.isLinked3pBillingActive(settings);
+    const linkedGemAdminMap = new Map();
+    const linkedSubFenAdmin = nonNegIntOrDefault(
+      settings.third_party_linked_sub_fen_per_pct,
+      DEFAULT_SETTINGS.third_party_linked_sub_fen_per_pct
+    );
+    const linkedOverFenAdmin = nonNegIntOrDefault(
+      settings.third_party_linked_over_fen_per_pct,
+      DEFAULT_SETTINGS.third_party_linked_over_fen_per_pct
+    );
+    if (isLinked3pAdmin) {
+      const win3pAdmin = await this.resolve3pCycleWindow(gid, settings, pools, nowMs);
+      const linkedGemRows = await this.db.all(
+        `SELECT member_id, COALESCE(SUM(attributed_pct), 0) AS total_pct
+           FROM slice_allocations
+          WHERE group_id = ? AND pool_key = 'gemini' AND slice_start_ms >= ?
+          GROUP BY member_id`,
+        [gid, win3pAdmin.p3SliceStartMs]
+      );
+      for (const r of linkedGemRows) {
+        linkedGemAdminMap.set(r.member_id, Math.max(0, Number(r.total_pct || 0)));
+      }
+    }
+
     const members = rawMembers.map((m) => {
       const lastSeenMs = m.last_seen_at ? Date.parse(m.last_seen_at) : 0;
       const online = m.status === "active" && Boolean(lastSeenMs && nowMs - lastSeenMs <= offlineGraceMs);
-      const week = allocMap.get(m.id) || { geminiPct: 0, geminiChargeFen: 0, thirdPartyPct: 0, thirdPartyChargeFen: 0 };
+      const rawWeek = allocMap.get(m.id) || { geminiPct: 0, geminiChargeFen: 0, thirdPartyPct: 0, thirdPartyChargeFen: 0 };
+      let linked3p = null;
+      if (isLinked3pAdmin) {
+        const linkedGeminiPct = linkedGemAdminMap.get(m.id) || 0;
+        const breakdown = computeLinked3pTargetCharge({
+          cum3pPct: rawWeek.thirdPartyPct,
+          linkedGeminiPct,
+          subFenPerPct: linkedSubFenAdmin,
+          overFenPerPct: linkedOverFenAdmin,
+        });
+        linked3p = {
+          enabled: true,
+          linkedGeminiPct: Math.round(linkedGeminiPct * 100) / 100,
+          subsidizedPct: Math.round(breakdown.subPct * 100) / 100,
+          overPct: Math.round(breakdown.overPct * 100) / 100,
+          subFenPerPct: linkedSubFenAdmin,
+          overFenPerPct: linkedOverFenAdmin,
+        };
+      }
+      const week = { ...rawWeek, linked3p };
       const r7 = reqMap.get(m.id) || { requests7d: 0, tokens7d: 0 };
       const h5 = recent5h.shareMap.get(m.id) || { geminiSharePct: 0, thirdPartySharePct: 0, requests5h: 0 };
       const acceptedVer = Math.max(1, Number(m.accepted_rule_version) || 1);
@@ -3936,7 +4870,46 @@ export class LedgerStore {
     return { ok: true, id: alertId };
   }
 
-  async getUnnotifiedAlerts() {
+  /**
+   * 组长凭证一键标记本组告警为已读（v1.9.0）：
+   * 严格校验 caller.role === 'owner' && caller.status === 'active'，严禁跨组操作。
+   */
+  async acknowledgeAlertByOwnerToken(ownerToken, alertId) {
+    const token = String(ownerToken || "").trim();
+    if (!token) {
+      throw new HttpError(401, "无效或已停用的成员凭证");
+    }
+    const caller = await this.db.first(
+      "SELECT id, COALESCE(group_id, 'default') AS group_id, role, status FROM members WHERE member_token = ?",
+      [token]
+    );
+    if (!caller || caller.status !== "active") {
+      throw new HttpError(401, "无效或已停用的成员凭证");
+    }
+    if (caller.role !== "owner") {
+      throw new HttpError(403, "仅家庭组组长可标记告警为已读");
+    }
+    const cleanAlertId = String(alertId || "").trim();
+    if (!cleanAlertId) {
+      throw new HttpError(400, "缺少告警 ID");
+    }
+    const gid = caller.group_id || DEFAULT_GROUP_ID;
+    const existing = await this.db.first(
+      "SELECT id FROM alerts WHERE id = ? AND group_id = ?",
+      [cleanAlertId, gid]
+    );
+    if (!existing) {
+      throw new HttpError(404, "未找到该本组告警记录");
+    }
+    await this.db.run(
+      "UPDATE alerts SET acknowledged = 1 WHERE id = ? AND group_id = ?",
+      [cleanAlertId, gid]
+    );
+    return { ok: true, id: cleanAlertId, groupId: gid };
+  }
+
+  async getUnnotifiedAlerts(nowMs = this.nowFn()) {
+    await this.evaluateTimeBasedGroupAlerts(nowMs, null);
     return await this.db.all(
       `SELECT a.*, COALESCE(g.name, '家庭组共享额度看板') AS family_name
          FROM alerts a

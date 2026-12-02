@@ -1,9 +1,21 @@
--- Antigravity 家庭组共享额度看板 · 统一表结构 (v1.8.0 · 原生多家庭组，兼容 Cloudflare D1 与本地 Node SQLite)
+-- Antigravity 家庭组共享额度看板 · 统一表结构 (v1.9.0 · 原生多家庭组、规则模板库、联动分段计费与余量回收，兼容 Cloudflare D1 与本地 Node SQLite)
 
 -- 全局元信息表（专门存放 _internal_schema_ver 与 _internal_last_prune_ms，并兼容旧版迁移读取）
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- 规则模板库（含预置模板与自定义模板，支持重复编辑与跨组复用）
+CREATE TABLE IF NOT EXISTS rule_templates (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  rules_json TEXT NOT NULL,
+  is_builtin INTEGER NOT NULL DEFAULT 0,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
@@ -131,7 +143,8 @@ CREATE TABLE IF NOT EXISTS slice_allocations (
   attributed_pct REAL NOT NULL,                   -- 分摊到该成员身上的百分比
   weighted_units REAL NOT NULL,
   unit_price_fen_per_pct INTEGER NOT NULL,        -- 当时执行的单价（分 / 1%）
-  charge_fen INTEGER NOT NULL DEFAULT 0,          -- 实扣金额（分；owner 或未确认新规则成员为 0）
+  charge_fen INTEGER NOT NULL DEFAULT 0,          -- 实扣金额（分；owner 或未确认新规则成员为 0；联动补贴退差为负数）
+  pricing_note TEXT NOT NULL DEFAULT '',          -- 计费说明（如联动分段拆解、退差备注或未确认免扣标记）
   created_at TEXT NOT NULL,
   FOREIGN KEY (member_id) REFERENCES members(id)
 );
@@ -141,6 +154,7 @@ CREATE INDEX IF NOT EXISTS idx_slice_alloc_member_created ON slice_allocations (
 CREATE INDEX IF NOT EXISTS idx_slice_alloc_time ON slice_allocations (slice_start_ms);
 CREATE INDEX IF NOT EXISTS idx_slice_alloc_group_pool_week ON slice_allocations (group_id, pool_key, week_bucket, member_id);
 CREATE INDEX IF NOT EXISTS idx_slice_alloc_group_time ON slice_allocations (group_id, slice_start_ms);
+CREATE INDEX IF NOT EXISTS idx_slice_alloc_group_member_pool_slice ON slice_allocations (group_id, member_id, pool_key, slice_start_ms);
 
 -- 成员资金流水（充值、手动调账、退款）
 CREATE TABLE IF NOT EXISTS transactions (
@@ -175,7 +189,7 @@ CREATE INDEX IF NOT EXISTS idx_rule_changes_group_ver ON rule_changes (group_id,
 CREATE TABLE IF NOT EXISTS alerts (
   id TEXT PRIMARY KEY,
   group_id TEXT NOT NULL DEFAULT 'default',
-  kind TEXT NOT NULL,                             -- 'blackhole_warn' | 'blackhole_critical' | 'low_balance' | 'quota_reset' | 'rule_change' | 'member_joined' | 'pool_violation'
+  kind TEXT NOT NULL,                             -- 'blackhole_warn' | 'blackhole_critical' | 'low_balance' | 'quota_reset' | 'rule_change' | 'member_joined' | 'pool_violation' | 'member_cap_reached' | 'owner_quota_reclaim'
   severity TEXT NOT NULL,                         -- 'info' | 'warning' | 'critical'
   pool_key TEXT NOT NULL DEFAULT '',
   member_id TEXT NOT NULL DEFAULT '',
@@ -184,6 +198,7 @@ CREATE TABLE IF NOT EXISTS alerts (
   detail TEXT NOT NULL,
   acknowledged INTEGER NOT NULL DEFAULT 0,
   qq_notified INTEGER NOT NULL DEFAULT 0,
+  cycle_key TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_ack ON alerts (acknowledged, created_at);
@@ -191,3 +206,4 @@ CREATE INDEX IF NOT EXISTS idx_alerts_dedup ON alerts (kind, pool_key, member_id
 CREATE INDEX IF NOT EXISTS idx_alerts_qq ON alerts (qq_notified, created_at);
 CREATE INDEX IF NOT EXISTS idx_alerts_group_ack ON alerts (group_id, acknowledged, created_at);
 CREATE INDEX IF NOT EXISTS idx_alerts_group_dedup ON alerts (group_id, kind, pool_key, member_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_alerts_group_cycle ON alerts (group_id, kind, pool_key, member_id, cycle_key);

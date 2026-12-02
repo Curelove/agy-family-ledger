@@ -1,5 +1,5 @@
 /**
- * Antigravity 家庭组共享额度看板 · 核心纯函数计算引擎 (v1.8.0)
+ * Antigravity 家庭组共享额度看板 · 核心纯函数计算引擎 (v1.9.0)
  *
  * 设计原则：
  * 1. 所有金额使用整数「分」（100 分 = 1.00 元），避免浮点精度误差。
@@ -29,7 +29,10 @@ export const DEFAULT_SETTINGS = {
   rule_version: 1, // 规则版本号：每次修改记账方式、单价或全组使用约定自动 +1，成员端据此核对
   pricing_mode: "weekly_pct", // 'weekly_pct'（按周池百分比折算）| 'weighted_units'（按等效百万单位折算）
   gemini_fen_per_weekly_pct: 100, // Gemini 周池每消耗 1% = 1.00 元（仅 prepaid 模式生效）
-  third_party_fen_per_weekly_pct: 180, // Claude 3P 周池每消耗 1% = 1.80 元
+  third_party_pricing_mode: "flat", // 'flat'（固定单价）| 'linked_gemini'（按个人 Gemini 周期用量联动分段）
+  third_party_fen_per_weekly_pct: 180, // Claude 3P 周池每消耗 1% = 1.80 元（linked_gemini 模式下镜像超出段单价以兼容旧端）
+  third_party_linked_sub_fen_per_pct: 60, // 联动补贴段单价（≤ 本人联动 Gemini 部分，默认 60 分 = ¥0.60/1%）
+  third_party_linked_over_fen_per_pct: 120, // 单刷稀缺段单价（> 本人联动 Gemini 部分，默认 120 分 = ¥1.20/1%）
   gemini_fen_per_million_units: 80,
   third_party_fen_per_million_units: 200,
   default_low_balance_fen: 200,
@@ -45,6 +48,9 @@ export const DEFAULT_SETTINGS = {
   member_weekly_cap_pct: 0, // 单人本周期参考上限（%，例如双人组 50、三人组 30）
   apply_cap_to_owner: true, // 单人上限是否对组长本人同样生效（默认开启，成员侧边栏如实公示适用范围）
   restrict_3p_for_members: false, // 是否禁止普通成员使用 Claude 3P 池（开启后产生 3P 消耗即触发红框强警示与组长异常记录）
+  owner_reclaim_enabled: false, // 是否启用组长末期余量回收约定与提醒
+  owner_reclaim_hours: 24, // 距周重置前多少小时内触发余量回收提醒（1~72，默认 24）
+  owner_reclaim_threshold_pct: 20, // 任意周池剩余超过多少百分比时触发回收提醒（1~95，默认 20）
   usage_rule_note: "", // 可选补充文字约定（最多 180 字）
   // 未统计掉量滚动滤波阈值（0.5% 以上进入累计窗口，累计达到提醒线才告警）
   blackhole_min_single_drop_pct: 0.5,
@@ -368,6 +374,191 @@ function fmtPctLabel(n) {
   return Number.isInteger(v) ? `${v}%` : `${v.toFixed(1)}%`;
 }
 
+export function normalizeThirdPartyPricingMode(raw = "flat") {
+  return String(raw || "").trim().toLowerCase() === "linked_gemini" ? "linked_gemini" : "flat";
+}
+
+export function normalizeOwnerReclaimHours(val = 24) {
+  if (val === "" || val === null || val === undefined) return 24;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return 24;
+  return Math.min(72, Math.max(1, Math.round(n)));
+}
+
+export function normalizeOwnerReclaimThresholdPct(val = 20) {
+  if (val === "" || val === null || val === undefined) return 20;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return 20;
+  return Math.round(Math.min(95, Math.max(1, n)) * 10) / 10;
+}
+
+/**
+ * Claude 3P 按本人周期 Gemini 用量联动分段计费纯函数（口径 A1）：
+ * - ≤ linkedGeminiPct 的部分按补贴段单价 subFenPerPct 计费；
+ * - 超出部分按单刷稀缺段单价 overFenPerPct 计费。
+ */
+export function computeLinked3pTargetCharge({
+  cum3pPct = 0,
+  linkedGeminiPct = 0,
+  subFenPerPct = 60,
+  overFenPerPct = 120,
+} = {}) {
+  const c = Math.max(0, Number(cum3pPct) || 0);
+  const g = Math.max(0, Number(linkedGeminiPct) || 0);
+  const subRate = nonNegNumOrDefault(subFenPerPct, 60);
+  const overRate = nonNegNumOrDefault(overFenPerPct, 120);
+  const subPct = Math.round(Math.min(c, g) * 1000) / 1000;
+  const overPct = Math.round(Math.max(0, c - subPct) * 1000) / 1000;
+  const targetChargeFen = Math.round(subPct * subRate + overPct * overRate);
+  return { subPct, overPct, targetChargeFen };
+}
+
+function parseTemplatePriceFen(val, defVal) {
+  if (val === undefined || val === null || val === "") return defVal;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error("单价必须为不小于 0 的有效数值");
+  }
+  return Math.min(10_000_000, Math.round(n));
+}
+
+/**
+ * 清洗并校验规则模板 JSON 字段：
+ * 剔除 family_name、rule_version、shared_account_hash、has_separate_argon_pool 等组专属状态字段，
+ * 保留所有计费、使用约定、水位权限与黑洞阈值字段及可选 recommended_member_count。
+ */
+export function sanitizeTemplateRules(rawRules = {}) {
+  let raw = rawRules;
+  if (typeof raw === "string") {
+    try {
+      raw = JSON.parse(raw || "{}");
+    } catch {
+      throw new Error("规则模板 JSON 格式不正确");
+    }
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    raw = {};
+  }
+
+  let ledgerMode = DEFAULT_SETTINGS.ledger_mode;
+  if (raw.ledger_mode === "prepaid" || raw.ledger_mode === "board_only") {
+    ledgerMode = raw.ledger_mode;
+  } else if (raw.calibration_dry_run !== undefined) {
+    ledgerMode = raw.calibration_dry_run ? "board_only" : "prepaid";
+  }
+
+  const pricingMode = raw.pricing_mode === "weighted_units" ? "weighted_units" : "weekly_pct";
+  const geminiFenPerWeeklyPct = parseTemplatePriceFen(
+    raw.gemini_fen_per_weekly_pct,
+    DEFAULT_SETTINGS.gemini_fen_per_weekly_pct
+  );
+  const thirdPartyPricingMode = normalizeThirdPartyPricingMode(raw.third_party_pricing_mode);
+  const thirdPartyLinkedSubFenPerPct = parseTemplatePriceFen(
+    raw.third_party_linked_sub_fen_per_pct,
+    DEFAULT_SETTINGS.third_party_linked_sub_fen_per_pct
+  );
+  const thirdPartyLinkedOverFenPerPct = parseTemplatePriceFen(
+    raw.third_party_linked_over_fen_per_pct,
+    DEFAULT_SETTINGS.third_party_linked_over_fen_per_pct
+  );
+  const thirdPartyFenPerWeeklyPct =
+    thirdPartyPricingMode === "linked_gemini"
+      ? thirdPartyLinkedOverFenPerPct
+      : parseTemplatePriceFen(
+          raw.third_party_fen_per_weekly_pct,
+          DEFAULT_SETTINGS.third_party_fen_per_weekly_pct
+        );
+
+  const warnMissingRaw = Number(raw.blackhole_warn_missing_pct);
+  const blackholeWarnMissingPct =
+    Number.isFinite(warnMissingRaw) && warnMissingRaw >= 2
+      ? Math.round(Math.min(95, warnMissingRaw) * 10) / 10
+      : DEFAULT_SETTINGS.blackhole_warn_missing_pct;
+  const critMissingRaw = Number(raw.blackhole_critical_missing_pct);
+  const blackholeCriticalMissingPct =
+    Number.isFinite(critMissingRaw) && critMissingRaw >= blackholeWarnMissingPct + 1
+      ? Math.round(Math.min(100, critMissingRaw) * 10) / 10
+      : Math.max(blackholeWarnMissingPct + 3, DEFAULT_SETTINGS.blackhole_critical_missing_pct);
+
+  const out = {};
+  if (
+    raw.recommended_member_count !== undefined &&
+    raw.recommended_member_count !== null &&
+    raw.recommended_member_count !== ""
+  ) {
+    const rmc = Math.round(Number(raw.recommended_member_count));
+    if (Number.isFinite(rmc) && rmc >= 1) {
+      out.recommended_member_count = Math.min(99, rmc);
+    }
+  }
+
+  out.ledger_mode = ledgerMode;
+  out.pricing_mode = pricingMode;
+  out.gemini_fen_per_weekly_pct = geminiFenPerWeeklyPct;
+  out.third_party_pricing_mode = thirdPartyPricingMode;
+  out.third_party_fen_per_weekly_pct = thirdPartyFenPerWeeklyPct;
+  out.third_party_linked_sub_fen_per_pct = thirdPartyLinkedSubFenPerPct;
+  out.third_party_linked_over_fen_per_pct = thirdPartyLinkedOverFenPerPct;
+
+  if (pricingMode === "weighted_units" || "gemini_fen_per_million_units" in raw) {
+    out.gemini_fen_per_million_units = parseTemplatePriceFen(
+      raw.gemini_fen_per_million_units,
+      DEFAULT_SETTINGS.gemini_fen_per_million_units
+    );
+  }
+  if (pricingMode === "weighted_units" || "third_party_fen_per_million_units" in raw) {
+    out.third_party_fen_per_million_units = parseTemplatePriceFen(
+      raw.third_party_fen_per_million_units,
+      DEFAULT_SETTINGS.third_party_fen_per_million_units
+    );
+  }
+
+  out.default_low_balance_fen = parseTemplatePriceFen(
+    raw.default_low_balance_fen,
+    DEFAULT_SETTINGS.default_low_balance_fen
+  );
+  out.pool_reserve_floor_pct = normalizePctLimit(
+    raw.pool_reserve_floor_pct ?? DEFAULT_SETTINGS.pool_reserve_floor_pct,
+    95
+  );
+  out.member_weekly_cap_pct = normalizePctLimit(
+    raw.member_weekly_cap_pct ?? DEFAULT_SETTINGS.member_weekly_cap_pct,
+    100
+  );
+  out.apply_cap_to_owner =
+    raw.apply_cap_to_owner !== undefined ? Boolean(raw.apply_cap_to_owner) : DEFAULT_SETTINGS.apply_cap_to_owner;
+  out.restrict_3p_for_members =
+    raw.restrict_3p_for_members !== undefined
+      ? Boolean(raw.restrict_3p_for_members)
+      : DEFAULT_SETTINGS.restrict_3p_for_members;
+  out.owner_reclaim_enabled =
+    raw.owner_reclaim_enabled !== undefined
+      ? Boolean(raw.owner_reclaim_enabled)
+      : DEFAULT_SETTINGS.owner_reclaim_enabled;
+  out.owner_reclaim_hours = normalizeOwnerReclaimHours(
+    raw.owner_reclaim_hours ?? DEFAULT_SETTINGS.owner_reclaim_hours
+  );
+  out.owner_reclaim_threshold_pct = normalizeOwnerReclaimThresholdPct(
+    raw.owner_reclaim_threshold_pct ?? DEFAULT_SETTINGS.owner_reclaim_threshold_pct
+  );
+  out.usage_rule_note = sanitizeUsageRuleNote(raw.usage_rule_note ?? "");
+  out.quota_snapshot_authority = normalizeQuotaAuthority(
+    raw.quota_snapshot_authority ?? DEFAULT_SETTINGS.quota_snapshot_authority
+  );
+  out.show_peer_shares_to_members =
+    raw.show_peer_shares_to_members !== undefined
+      ? Boolean(raw.show_peer_shares_to_members)
+      : DEFAULT_SETTINGS.show_peer_shares_to_members;
+  out.broadcast_blackhole_to_members =
+    raw.broadcast_blackhole_to_members !== undefined
+      ? Boolean(raw.broadcast_blackhole_to_members)
+      : DEFAULT_SETTINGS.broadcast_blackhole_to_members;
+  out.blackhole_warn_missing_pct = blackholeWarnMissingPct;
+  out.blackhole_critical_missing_pct = blackholeCriticalMissingPct;
+
+  return out;
+}
+
 /**
  * 格式化全组使用约定摘要（空表示未配置任何使用约定）
  */
@@ -377,6 +568,9 @@ export function formatUsageConventionSummary(settings = DEFAULT_SETTINGS) {
   const cap = normalizePctLimit(s.member_weekly_cap_pct, 100);
   const applyOwner = s.apply_cap_to_owner !== false;
   const restrict3p = Boolean(s.restrict_3p_for_members);
+  const reclaimEnabled = Boolean(s.owner_reclaim_enabled);
+  const reclaimHours = normalizeOwnerReclaimHours(s.owner_reclaim_hours);
+  const reclaimThreshold = normalizeOwnerReclaimThresholdPct(s.owner_reclaim_threshold_pct);
   const note = sanitizeUsageRuleNote(s.usage_rule_note);
 
   const parts = [];
@@ -388,6 +582,9 @@ export function formatUsageConventionSummary(settings = DEFAULT_SETTINGS) {
   }
   if (restrict3p) {
     parts.push("普通成员仅限 Gemini 池（禁用 Claude 3P）");
+  }
+  if (reclaimEnabled) {
+    parts.push(`重置前 ${reclaimHours}h 余量超 ${fmtPctLabel(reclaimThreshold)} 由组长切号回收`);
   }
   if (note) {
     parts.push(`补充说明：${note.length > 40 ? note.slice(0, 40) + "…" : note}`);
@@ -404,16 +601,24 @@ export function evaluateUsageRulesStatus({
   weekSummary = {},
   role = "member",
   recent3pRequests = 0,
+  nowMs = Date.now(),
 } = {}) {
   const s = { ...DEFAULT_SETTINGS, ...(settings || {}) };
   const poolReserveFloorPct = normalizePctLimit(s.pool_reserve_floor_pct, 95);
   const memberWeeklyCapPct = normalizePctLimit(s.member_weekly_cap_pct, 100);
   const applyCapToOwner = s.apply_cap_to_owner !== false;
   const restrict3pForMembers = Boolean(s.restrict_3p_for_members);
+  const ownerReclaimEnabled = Boolean(s.owner_reclaim_enabled);
+  const ownerReclaimHours = normalizeOwnerReclaimHours(s.owner_reclaim_hours);
+  const ownerReclaimThresholdPct = normalizeOwnerReclaimThresholdPct(s.owner_reclaim_threshold_pct);
   const usageRuleNote = sanitizeUsageRuleNote(s.usage_rule_note);
   const usageRuleNoteHash = computeRuleNoteHash(usageRuleNote);
   const hasUsageRules =
-    poolReserveFloorPct > 0 || memberWeeklyCapPct > 0 || restrict3pForMembers || Boolean(usageRuleNote);
+    poolReserveFloorPct > 0 ||
+    memberWeeklyCapPct > 0 ||
+    restrict3pForMembers ||
+    ownerReclaimEnabled ||
+    Boolean(usageRuleNote);
 
   const gemRemRaw = pools?.gemini?.weekly?.remainingPct;
   const p3RemRaw = pools?.["3p"]?.weekly?.remainingPct;
@@ -439,11 +644,45 @@ export function evaluateUsageRulesStatus({
   const restrictionApplies = restrict3pForMembers && role !== "owner";
   const thirdPartyViolated = restrictionApplies && (pUsed > 0 || p3ReqCount > 0);
 
+  const safeNowMs = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Number(nowMs) : Date.now();
+  const reclaimWindowMs = ownerReclaimHours * 3600_000;
+  const gemResetMs = pools?.gemini?.weekly?.resetAt ? Date.parse(pools.gemini.weekly.resetAt) : NaN;
+  const p3ResetMs = pools?.["3p"]?.weekly?.resetAt ? Date.parse(pools["3p"].weekly.resetAt) : NaN;
+  const gemDiffMs = Number.isFinite(gemResetMs) ? gemResetMs - safeNowMs : NaN;
+  const p3DiffMs = Number.isFinite(p3ResetMs) ? p3ResetMs - safeNowMs : NaN;
+  const geminiHoursLeft = Number.isFinite(gemDiffMs)
+    ? gemDiffMs > 0
+      ? Math.round((gemDiffMs / 3600_000) * 10) / 10
+      : 0
+    : null;
+  const thirdPartyHoursLeft = Number.isFinite(p3DiffMs)
+    ? p3DiffMs > 0
+      ? Math.round((p3DiffMs / 3600_000) * 10) / 10
+      : 0
+    : null;
+  const geminiQualifies =
+    ownerReclaimEnabled &&
+    Number.isFinite(gemDiffMs) &&
+    gemDiffMs > 0 &&
+    gemDiffMs <= reclaimWindowMs &&
+    geminiRemainingPct !== null &&
+    geminiRemainingPct > ownerReclaimThresholdPct;
+  const thirdPartyQualifies =
+    ownerReclaimEnabled &&
+    Number.isFinite(p3DiffMs) &&
+    p3DiffMs > 0 &&
+    p3DiffMs <= reclaimWindowMs &&
+    thirdPartyRemainingPct !== null &&
+    thirdPartyRemainingPct > ownerReclaimThresholdPct;
+
   return {
     poolReserveFloorPct,
     memberWeeklyCapPct,
     applyCapToOwner,
     restrict3pForMembers,
+    ownerReclaimEnabled,
+    ownerReclaimHours,
+    ownerReclaimThresholdPct,
     usageRuleNote,
     usageRuleNoteHash,
     hasUsageRules,
@@ -474,6 +713,16 @@ export function evaluateUsageRulesStatus({
       thirdPartyPct: pUsed,
       recent3pRequests: p3ReqCount,
     },
+    ownerReclaim: {
+      enabled: ownerReclaimEnabled,
+      hours: ownerReclaimHours,
+      thresholdPct: ownerReclaimThresholdPct,
+      geminiQualifies,
+      thirdPartyQualifies,
+      anyQualifies: geminiQualifies || thirdPartyQualifies,
+      geminiHoursLeft,
+      thirdPartyHoursLeft,
+    },
   };
 }
 
@@ -490,6 +739,11 @@ export function formatPricingRuleSummary(settings = DEFAULT_SETTINGS) {
     const gm = (nonNegNumOrDefault(s.gemini_fen_per_million_units, 80) / 100).toFixed(2);
     const pm = (nonNegNumOrDefault(s.third_party_fen_per_million_units, 200) / 100).toFixed(2);
     base = `按量记账模式（按等效单位：Gemini ¥${gm}/百万，3P ¥${pm}/百万）`;
+  } else if (normalizeThirdPartyPricingMode(s.third_party_pricing_mode) === "linked_gemini") {
+    const gYuan = (nonNegNumOrDefault(s.gemini_fen_per_weekly_pct, 100) / 100).toFixed(2);
+    const subYuan = (nonNegNumOrDefault(s.third_party_linked_sub_fen_per_pct, 60) / 100).toFixed(2);
+    const overYuan = (nonNegNumOrDefault(s.third_party_linked_over_fen_per_pct, 120) / 100).toFixed(2);
+    base = `按量记账模式（Gemini ¥${gYuan}/1%，Claude 3P 联动分段：≤本人Gemini ¥${subYuan}/1%、超出 ¥${overYuan}/1%）`;
   } else {
     const gYuan = (nonNegNumOrDefault(s.gemini_fen_per_weekly_pct, 100) / 100).toFixed(2);
     const pYuan = (nonNegNumOrDefault(s.third_party_fen_per_weekly_pct, 180) / 100).toFixed(2);
