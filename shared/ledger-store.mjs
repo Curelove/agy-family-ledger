@@ -2162,12 +2162,13 @@ export class LedgerStore {
     }
 
     let lastPriceRuleAtMs = 0;
+    let effectivePriceRuleVersion = 1;
     const rcRows = await this.db.all(
-      `SELECT changed_fields_json, created_at
+      `SELECT rule_version, changed_fields_json, created_at
          FROM rule_changes
         WHERE group_id = ?
         ORDER BY rule_version DESC
-        LIMIT 20`,
+        LIMIT 200`,
       [gid]
     );
     const priceChangeKeys = [
@@ -2180,11 +2181,12 @@ export class LedgerStore {
     for (const r of rcRows) {
       const fields = parseJsonObjectSafe(r.changed_fields_json || "{}");
       if (priceChangeKeys.some((k) => k in fields)) {
+        effectivePriceRuleVersion = Math.max(1, Number(r.rule_version) || 1);
         const ts = r.created_at ? Date.parse(r.created_at) : NaN;
         if (Number.isFinite(ts) && ts > 0) {
           lastPriceRuleAtMs = ts;
-          break;
         }
+        break;
       }
     }
 
@@ -2193,9 +2195,47 @@ export class LedgerStore {
       p3CycleStartMs,
       p3SliceStartMs: alignSliceStartMs(p3CycleStartMs),
       lastPriceRuleAtMs,
+      effectivePriceRuleVersion,
       billable3pFloorMs,
       billable3pSliceStartMs: alignSliceStartMs(billable3pFloorMs),
       active3pWeekBucket,
+    };
+  }
+
+  /**
+   * 汇总当前 3P 周期内属于同一计价世代（pricing_note 带 [联动v<N>] 且 N >= effectivePriceRuleVersion）
+   * 的已计费 3P 百分比与净扣费（含补贴退差负数行）：
+   * - 仅改动 usage_rule_note / pool_reserve_floor_pct 等非计价约定时，effectivePriceRuleVersion 不变，
+   *   保留同周期前期联动计费累计与 Gemini 动态退差资格；
+   * - 真正变更联动单价/计费模式时，effectivePriceRuleVersion 推进，严格隔离旧单价流水不追溯重算；
+   * - 未确认新规则的免扣行（pricing_note = '待确认新规则（免扣费）'）与 flat 旧行始终排除。
+   */
+  async getLinked3pCycleTotals(groupId, memberId, weekBucket, p3SliceStartMs, minPriceRuleVersion = 1) {
+    const rows = await this.db.all(
+      `SELECT attributed_pct, charge_fen, pricing_note
+         FROM slice_allocations
+        WHERE group_id = ?
+          AND member_id = ?
+          AND pool_key = '3p'
+          AND week_bucket = ?
+          AND slice_start_ms >= ?
+          AND pricing_note LIKE '[联动v%'`,
+      [groupId, memberId, weekBucket, p3SliceStartMs]
+    );
+    let totalPct = 0;
+    let totalChargeFen = 0;
+    const minVer = Math.max(1, Number(minPriceRuleVersion) || 1);
+    for (const r of rows) {
+      const m = String(r.pricing_note || "").match(/^\[联动v(\d+)\]/);
+      if (!m) continue;
+      const rowVer = Number(m[1]);
+      if (!Number.isFinite(rowVer) || rowVer < minVer) continue;
+      totalPct += Number(r.attributed_pct || 0);
+      totalChargeFen += Math.round(Number(r.charge_fen || 0));
+    }
+    return {
+      prevBillable3pPct: Math.max(0, Math.round(totalPct * 1000) / 1000),
+      prevLinkedChargeFen: Math.round(totalChargeFen),
     };
   }
 
@@ -2324,20 +2364,13 @@ export class LedgerStore {
         );
         const linkedGeminiPct = Math.max(0, Number(gemRow?.total_pct || 0));
 
-        const prev3pRow = await this.db.first(
-          `SELECT COALESCE(SUM(attributed_pct), 0) AS total_pct,
-                  COALESCE(SUM(charge_fen), 0) AS total_charge_fen
-             FROM slice_allocations
-            WHERE group_id = ?
-              AND member_id = ?
-              AND pool_key = '3p'
-              AND week_bucket = ?
-              AND slice_start_ms >= ?
-              AND pricing_note LIKE ?`,
-          [gid, a.memberId, weekBucket, linkedWindow.p3SliceStartMs, `[联动v${currentRuleVersion}]%`]
+        const { prevBillable3pPct, prevLinkedChargeFen } = await this.getLinked3pCycleTotals(
+          gid,
+          a.memberId,
+          weekBucket,
+          linkedWindow.p3SliceStartMs,
+          linkedWindow.effectivePriceRuleVersion
         );
-        const prevBillable3pPct = Math.max(0, Number(prev3pRow?.total_pct || 0));
-        const prevLinkedChargeFen = Math.round(Number(prev3pRow?.total_charge_fen || 0));
 
         const prevTarget = computeLinked3pTargetCharge({
           cum3pPct: prevBillable3pPct,
@@ -2462,26 +2495,13 @@ export class LedgerStore {
           !a.ruleUnconfirmed &&
           a.attributedPct > 0
         ) {
-          const prev3pRow = await this.db.first(
-            `SELECT COALESCE(SUM(attributed_pct), 0) AS total_pct,
-                    COALESCE(SUM(charge_fen), 0) AS total_charge_fen
-               FROM slice_allocations
-              WHERE group_id = ?
-                AND member_id = ?
-                AND pool_key = '3p'
-                AND week_bucket = ?
-                AND slice_start_ms >= ?
-                AND pricing_note LIKE ?`,
-            [
-              gid,
-              a.memberId,
-              linkedWindow.active3pWeekBucket,
-              linkedWindow.p3SliceStartMs,
-              `[联动v${currentRuleVersion}]%`,
-            ]
+          const { prevBillable3pPct, prevLinkedChargeFen } = await this.getLinked3pCycleTotals(
+            gid,
+            a.memberId,
+            linkedWindow.active3pWeekBucket,
+            linkedWindow.p3SliceStartMs,
+            linkedWindow.effectivePriceRuleVersion
           );
-          const prevBillable3pPct = Math.max(0, Number(prev3pRow?.total_pct || 0));
-          const prevLinkedChargeFen = Math.round(Number(prev3pRow?.total_charge_fen || 0));
           if (prevBillable3pPct > 0) {
             const gemRow = await this.db.first(
               `SELECT COALESCE(SUM(attributed_pct), 0) AS total_pct
