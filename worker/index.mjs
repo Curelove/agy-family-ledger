@@ -140,6 +140,14 @@ async function readJsonBodyBounded(request, maxBytes = MAX_BODY_BYTES) {
   }
 }
 
+function safeDecodeUriSegment(raw) {
+  try {
+    return { ok: true, value: decodeURIComponent(raw) };
+  } catch {
+    return { ok: false, value: "" };
+  }
+}
+
 function matchRoute(pathname, method) {
   if (pathname === "/api/member/heartbeat" && method === "POST") return { kind: "member_heartbeat" };
   if (pathname === "/api/member/confirm-rules" && method === "POST") return { kind: "member_confirm_rules" };
@@ -150,23 +158,41 @@ function matchRoute(pathname, method) {
   if (pathname === "/api/admin/templates" && method === "GET") return { kind: "admin_templates_list" };
   if (pathname === "/api/admin/templates" && method === "POST") return { kind: "admin_templates_create" };
   const tplMatch = pathname.match(/^\/api\/admin\/templates\/([^/]+)$/);
-  if (tplMatch && method === "PATCH") return { kind: "admin_template_update", param: decodeURIComponent(tplMatch[1]) };
-  if (tplMatch && method === "DELETE") return { kind: "admin_template_delete", param: decodeURIComponent(tplMatch[1]) };
+  if (tplMatch && (method === "PATCH" || method === "DELETE")) {
+    const dec = safeDecodeUriSegment(tplMatch[1]);
+    if (!dec.ok) return { kind: "bad_uri" };
+    return { kind: method === "PATCH" ? "admin_template_update" : "admin_template_delete", param: dec.value };
+  }
 
   if (pathname === "/api/admin/groups" && method === "GET") return { kind: "admin_groups_list" };
   if (pathname === "/api/admin/groups" && method === "POST") return { kind: "admin_groups_create" };
   const groupMatch = pathname.match(/^\/api\/admin\/groups\/([^/]+)$/);
-  if (groupMatch && method === "PATCH") return { kind: "admin_group_update", param: decodeURIComponent(groupMatch[1]) };
+  if (groupMatch && method === "PATCH") {
+    const dec = safeDecodeUriSegment(groupMatch[1]);
+    if (!dec.ok) return { kind: "bad_uri" };
+    return { kind: "admin_group_update", param: dec.value };
+  }
   if (pathname === "/api/admin/dashboard" && method === "GET") return { kind: "admin_dashboard" };
   if (pathname === "/api/admin/members" && method === "POST") return { kind: "admin_members_create" };
   const memberMatch = pathname.match(/^\/api\/admin\/members\/([^/]+)$/);
-  if (memberMatch && method === "PATCH") return { kind: "admin_member_update", param: decodeURIComponent(memberMatch[1]) };
-  if (memberMatch && method === "DELETE") return { kind: "admin_member_delete", param: decodeURIComponent(memberMatch[1]) };
+  if (memberMatch && (method === "PATCH" || method === "DELETE")) {
+    const dec = safeDecodeUriSegment(memberMatch[1]);
+    if (!dec.ok) return { kind: "bad_uri" };
+    return { kind: method === "PATCH" ? "admin_member_update" : "admin_member_delete", param: dec.value };
+  }
   const txMatch = pathname.match(/^\/api\/admin\/members\/([^/]+)\/transactions$/);
-  if (txMatch && method === "POST") return { kind: "admin_member_tx", param: decodeURIComponent(txMatch[1]) };
+  if (txMatch && method === "POST") {
+    const dec = safeDecodeUriSegment(txMatch[1]);
+    if (!dec.ok) return { kind: "bad_uri" };
+    return { kind: "admin_member_tx", param: dec.value };
+  }
   if (pathname === "/api/admin/settings" && method === "PATCH") return { kind: "admin_settings_update" };
   const ackMatch = pathname.match(/^\/api\/admin\/alerts\/([^/]+)\/ack$/);
-  if (ackMatch && method === "POST") return { kind: "admin_alert_ack", param: decodeURIComponent(ackMatch[1]) };
+  if (ackMatch && method === "POST") {
+    const dec = safeDecodeUriSegment(ackMatch[1]);
+    if (!dec.ok) return { kind: "bad_uri" };
+    return { kind: "admin_alert_ack", param: dec.value };
+  }
   if (pathname === "/api/admin/alerts/unnotified" && method === "GET") return { kind: "admin_alerts_unnotified" };
   if (pathname === "/api/admin/alerts/mark-notified" && method === "POST") return { kind: "admin_alerts_mark" };
   return null;
@@ -198,10 +224,13 @@ export default {
       });
     }
 
-    // 1. 先匹配已知路由：未命中直接 404，绝不触发冷启动 ensureSchema 或读体
+    // 1. 先匹配已知路由：未命中直接 404，非法 URL 编码直接 400，绝不触发冷启动 ensureSchema 或读体
     const route = matchRoute(pathname, request.method);
     if (!route) {
       return jsonResp({ ok: false, error: "未找到对应接口" }, 404);
+    }
+    if (route.kind === "bad_uri") {
+      return jsonResp({ ok: false, error: "请求路径包含非法 URL 编码" }, 400);
     }
 
     if (!env?.DB) {

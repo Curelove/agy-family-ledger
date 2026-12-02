@@ -422,6 +422,18 @@ function parseTemplatePriceFen(val, defVal) {
   return Math.min(10_000_000, Math.round(n));
 }
 
+function parseStrictBoolOrDefault(val, defVal) {
+  if (val === undefined || val === null || val === "") return defVal;
+  if (typeof val === "boolean") return val;
+  if (typeof val === "number") return val !== 0;
+  if (typeof val === "string") {
+    const s = val.trim().toLowerCase();
+    if (s === "true" || s === "1") return true;
+    if (s === "false" || s === "0") return false;
+  }
+  return Boolean(val);
+}
+
 /**
  * 清洗并校验规则模板 JSON 字段：
  * 剔除 family_name、rule_version、shared_account_hash、has_separate_argon_pool 等组专属状态字段，
@@ -444,7 +456,7 @@ export function sanitizeTemplateRules(rawRules = {}) {
   if (raw.ledger_mode === "prepaid" || raw.ledger_mode === "board_only") {
     ledgerMode = raw.ledger_mode;
   } else if (raw.calibration_dry_run !== undefined) {
-    ledgerMode = raw.calibration_dry_run ? "board_only" : "prepaid";
+    ledgerMode = parseStrictBoolOrDefault(raw.calibration_dry_run, true) ? "board_only" : "prepaid";
   }
 
   const pricingMode = raw.pricing_mode === "weighted_units" ? "weighted_units" : "weekly_pct";
@@ -461,6 +473,12 @@ export function sanitizeTemplateRules(rawRules = {}) {
     raw.third_party_linked_over_fen_per_pct,
     DEFAULT_SETTINGS.third_party_linked_over_fen_per_pct
   );
+  if (
+    thirdPartyPricingMode === "linked_gemini" &&
+    thirdPartyLinkedSubFenPerPct > thirdPartyLinkedOverFenPerPct
+  ) {
+    throw new Error("联动补贴段单价不得高于超出稀缺段单价");
+  }
   const thirdPartyFenPerWeeklyPct =
     thirdPartyPricingMode === "linked_gemini"
       ? thirdPartyLinkedOverFenPerPct
@@ -525,16 +543,18 @@ export function sanitizeTemplateRules(rawRules = {}) {
     raw.member_weekly_cap_pct ?? DEFAULT_SETTINGS.member_weekly_cap_pct,
     100
   );
-  out.apply_cap_to_owner =
-    raw.apply_cap_to_owner !== undefined ? Boolean(raw.apply_cap_to_owner) : DEFAULT_SETTINGS.apply_cap_to_owner;
-  out.restrict_3p_for_members =
-    raw.restrict_3p_for_members !== undefined
-      ? Boolean(raw.restrict_3p_for_members)
-      : DEFAULT_SETTINGS.restrict_3p_for_members;
-  out.owner_reclaim_enabled =
-    raw.owner_reclaim_enabled !== undefined
-      ? Boolean(raw.owner_reclaim_enabled)
-      : DEFAULT_SETTINGS.owner_reclaim_enabled;
+  out.apply_cap_to_owner = parseStrictBoolOrDefault(
+    raw.apply_cap_to_owner,
+    DEFAULT_SETTINGS.apply_cap_to_owner
+  );
+  out.restrict_3p_for_members = parseStrictBoolOrDefault(
+    raw.restrict_3p_for_members,
+    DEFAULT_SETTINGS.restrict_3p_for_members
+  );
+  out.owner_reclaim_enabled = parseStrictBoolOrDefault(
+    raw.owner_reclaim_enabled,
+    DEFAULT_SETTINGS.owner_reclaim_enabled
+  );
   out.owner_reclaim_hours = normalizeOwnerReclaimHours(
     raw.owner_reclaim_hours ?? DEFAULT_SETTINGS.owner_reclaim_hours
   );
@@ -545,14 +565,14 @@ export function sanitizeTemplateRules(rawRules = {}) {
   out.quota_snapshot_authority = normalizeQuotaAuthority(
     raw.quota_snapshot_authority ?? DEFAULT_SETTINGS.quota_snapshot_authority
   );
-  out.show_peer_shares_to_members =
-    raw.show_peer_shares_to_members !== undefined
-      ? Boolean(raw.show_peer_shares_to_members)
-      : DEFAULT_SETTINGS.show_peer_shares_to_members;
-  out.broadcast_blackhole_to_members =
-    raw.broadcast_blackhole_to_members !== undefined
-      ? Boolean(raw.broadcast_blackhole_to_members)
-      : DEFAULT_SETTINGS.broadcast_blackhole_to_members;
+  out.show_peer_shares_to_members = parseStrictBoolOrDefault(
+    raw.show_peer_shares_to_members,
+    DEFAULT_SETTINGS.show_peer_shares_to_members
+  );
+  out.broadcast_blackhole_to_members = parseStrictBoolOrDefault(
+    raw.broadcast_blackhole_to_members,
+    DEFAULT_SETTINGS.broadcast_blackhole_to_members
+  );
   out.blackhole_warn_missing_pct = blackholeWarnMissingPct;
   out.blackhole_critical_missing_pct = blackholeCriticalMissingPct;
 

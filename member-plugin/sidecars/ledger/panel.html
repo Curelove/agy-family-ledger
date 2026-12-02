@@ -2785,7 +2785,9 @@ function render(state) {
   const selfCleanName = String(mv.name || "").replace(/[（(]我自己[）)]$/, "").trim() || (mv.role === "owner" ? "组长" : "成员");
   $("member-name-badge").textContent =
     mv.role === "owner"
-      ? (selfCleanName === "组长" ? "组长" : selfCleanName + "（组长）")
+      ? selfCleanName === "组长" || /[（(]组长[）)]$/.test(selfCleanName)
+        ? selfCleanName
+        : selfCleanName + "（组长）"
       : selfCleanName;
 
   $("my-gem-pct").textContent = (mv.weekSummary?.geminiPct || 0).toFixed(2) + "%";
@@ -3436,7 +3438,7 @@ async function loadState() {
 }
 
 async function triggerApplyUpdate(targetVersion = "") {
-  if (latestStateCache?.ownerInspect?.active) return;
+  if (latestStateCache?.ownerInspect?.active || ownerInspectBusy) return;
   if (updateApplyState.phase === "applying") return;
   const ver = String(targetVersion || latestUpdateInfo?.latestVersion || "").trim().replace(/^v/i, "");
   if (!ver) return;
@@ -3448,23 +3450,27 @@ async function triggerApplyUpdate(targetVersion = "") {
       headers: postHeaders(),
       body: JSON.stringify({ targetVersion: ver }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) {
+    const data = await res.json().catch(() => null);
+    const confirmedVer = String(data?.version || data?.appliedUpdate?.version || "").trim();
+    if (!res.ok || !data || data.ok !== true || !confirmedVer) {
       updateApplyState = {
         phase: "error",
         targetVersion: ver,
-        error: String(data.error || "更新未能完成，请重试或前往 GitHub Releases 手动下载"),
+        error: String(
+          data?.error ||
+            (!data ? "本地更新服务返回格式异常，请点击「同步」确认当前状态后再重试" : "更新未能完成，请重试或前往 GitHub Releases 手动下载")
+        ),
         message: "",
       };
-      if (data.update) latestUpdateInfo = data.update;
-      if (data.state) {
+      if (data?.update) latestUpdateInfo = data.update;
+      if (data?.state) {
         commitState(data.state);
       } else {
         renderUpdateUi(latestStateCache || {});
       }
       return;
     }
-    const appliedVer = String(data.version || data.appliedUpdate?.version || ver);
+    const appliedVer = confirmedVer;
     updateApplyState = {
       phase: "applied",
       targetVersion: appliedVer,
@@ -3483,7 +3489,7 @@ async function triggerApplyUpdate(targetVersion = "") {
     updateApplyState = {
       phase: "error",
       targetVersion: ver,
-      error: "请求本地更新服务失败：" + String(err?.message || err),
+      error: "请求本地更新服务连接中断，请先刷新确认插件当前版本后再重试：" + String(err?.message || err),
       message: "",
     };
     renderUpdateUi(latestStateCache || {});
@@ -3491,11 +3497,12 @@ async function triggerApplyUpdate(targetVersion = "") {
 }
 
 async function handleAckOwnerAlert(alertId) {
-  if (latestStateCache?.ownerInspect?.active) return;
+  if (latestStateCache?.ownerInspect?.active || ownerInspectBusy) return;
   const aid = String(alertId || "").trim();
   if (!aid || ackingAlertIds.has(aid)) return;
   ackingAlertIds.add(aid);
   if (latestStateCache) render(latestStateCache);
+  let ackErrText = "";
   try {
     const res = await fetch("/api/owner/ack-alert", {
       method: "POST",
@@ -3504,17 +3511,19 @@ async function handleAckOwnerAlert(alertId) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) {
-      $("banner-err").classList.add("show");
-      $("banner-err-text").textContent = data.error || "标记告警已读失败，请稍后重试";
+      ackErrText = data.error || "标记告警已读失败，请稍后重试";
       return;
     }
     if (data.state) commitState(data.state);
   } catch (err) {
-    $("banner-err").classList.add("show");
-    $("banner-err-text").textContent = "标记告警已读失败：" + String(err?.message || err);
+    ackErrText = "标记告警已读失败：" + String(err?.message || err);
   } finally {
     ackingAlertIds.delete(aid);
     if (latestStateCache) render(latestStateCache);
+    if (ackErrText) {
+      $("banner-err").classList.add("show");
+      $("banner-err-text").textContent = ackErrText;
+    }
   }
 }
 

@@ -956,17 +956,33 @@ function assertNoSymlinksInDestination(pluginRoot) {
 
   const checkWalk = (dirPath) => {
     for (const ent of fs.readdirSync(dirPath, { withFileTypes: true })) {
-      if (dirPath === absRoot && ent.name === "backups") {
-        const bStat = fs.lstatSync(path.join(absRoot, "backups"));
-        if (bStat.isSymbolicLink()) {
-          throw new Error("安全拦截：插件 backups 目录为符号链接");
-        }
-        continue;
-      }
       const full = path.join(dirPath, ent.name);
       const st = fs.lstatSync(full);
       if (st.isSymbolicLink()) {
         throw new Error(`安全拦截：目标目录包含符号链接 (${path.relative(absRoot, full)})`);
+      }
+      const realFull = fs.realpathSync(full);
+      const relRealFull = path.relative(realRoot, realFull);
+      if (relRealFull.startsWith("..") || path.isAbsolute(relRealFull)) {
+        throw new Error(`安全拦截：目标真实路径越出插件目录 (${path.relative(absRoot, full)})`);
+      }
+      if (dirPath === absRoot && ent.name === "backups") {
+        // 核验 backups 子目录（auto / latest-current）本身绝非符号链接或 Junction
+        for (const sub of ["auto", "latest-current"]) {
+          const subPath = path.join(full, sub);
+          if (fs.existsSync(subPath)) {
+            const subSt = fs.lstatSync(subPath);
+            if (subSt.isSymbolicLink()) {
+              throw new Error(`安全拦截：备份子目录为符号链接 (backups/${sub})`);
+            }
+            const subReal = fs.realpathSync(subPath);
+            const subRel = path.relative(realRoot, subReal);
+            if (subRel.startsWith("..") || path.isAbsolute(subRel)) {
+              throw new Error(`安全拦截：备份子目录越出插件目录 (backups/${sub})`);
+            }
+          }
+        }
+        continue;
       }
       if (st.isDirectory()) {
         checkWalk(full);
@@ -1347,7 +1363,10 @@ export class UpdateService {
       expectedVersion: cleanVer,
     });
 
-    // 4. 非 Windows 平台保留现有 sidecars/ledger/sidecar.json 中自定义的非 "node" 绝对路径
+    // 4. 在读取任何本地插件文件前，先严格校验目标插件目录树零符号链接 / Junction
+    assertNoSymlinksInDestination(this.pluginRoot);
+
+    // 5. 非 Windows 平台保留现有 sidecars/ledger/sidecar.json 中自定义的非 "node" 绝对路径
     if (this.platform !== "win32") {
       const existingSidecarPath = path.join(this.pluginRoot, "sidecars", "ledger", "sidecar.json");
       try {
@@ -1367,9 +1386,6 @@ export class UpdateService {
         }
       } catch {}
     }
-
-    // 5. 校验目标插件目录树零符号链接 / Junction
-    assertNoSymlinksInDestination(this.pluginRoot);
 
     // 6. 替换前自动备份（backups/auto/<YYYYMMDD-HHmmss>/ 滚动保留 15 份 + backups/latest-current/，含 config.json）
     const backupsDir = path.join(this.pluginRoot, "backups");
@@ -1426,7 +1442,8 @@ export class UpdateService {
         swappedFiles.push(rel);
       }
     } catch (swapErr) {
-      // 9. 任意文件写入或重命名失败 -> 立即用备份快照还原所有已触及文件
+      // 9. 任意文件写入或重命名失败 -> 立即用备份快照还原所有已触及文件并逐文件校验字节完整性
+      const rollbackErrors = [];
       for (let i = swappedFiles.length - 1; i >= 0; i--) {
         const rel = swappedFiles[i];
         const dstPath = path.join(this.pluginRoot, ...rel.split("/"));
@@ -1441,15 +1458,26 @@ export class UpdateService {
               try { fs.unlinkSync(rbTmp); } catch {}
               fs.copyFileSync(bakSrc, dstPath);
             }
+            const bakHash = crypto.createHash("sha256").update(fs.readFileSync(bakSrc)).digest("hex");
+            const curHash = crypto.createHash("sha256").update(fs.readFileSync(dstPath)).digest("hex");
+            if (bakHash !== curHash) {
+              rollbackErrors.push(`${rel}:sha_mismatch`);
+            }
           } else if (fs.existsSync(dstPath)) {
             fs.unlinkSync(dstPath);
           }
-        } catch {}
+        } catch (rbErr) {
+          rollbackErrors.push(`${rel}:${rbErr?.message || rbErr}`);
+        }
       }
+      const fullyRolledBack = rollbackErrors.length === 0;
       const err = new Error(
-        `写入更新文件失败，已自动回滚至原版本 v${meta.version}（绑定配置完好）：${swapErr?.message || swapErr}`
+        fullyRolledBack
+          ? `写入更新文件失败，已自动回滚至原版本 v${meta.version}（经校验原文件与绑定配置完好）：${swapErr?.message || swapErr}`
+          : `写入更新文件失败且部分文件自动回滚受阻（备份位于 ${backupDir}，绑定配置完好），建议前往 GitHub Releases 手动覆盖升级：${swapErr?.message || swapErr}`
       );
-      err.rolledBack = true;
+      err.rolledBack = fullyRolledBack;
+      err.backupDir = backupDir;
       err.cause = swapErr;
       throw err;
     } finally {

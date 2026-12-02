@@ -583,6 +583,7 @@ function renderActivityFeed(dash) {
     const isRebate = chargeFen < 0 || String(a.id || "").startsWith("3p_rebate:");
     const pricingNote = String(a.pricing_note || "").trim();
     if (isRebate) {
+      if (!prepaid) continue;
       items.push({
         ts: Date.parse(a.created_at) || a.slice_start_ms || 0,
         title: `${a.member_name || a.member_id} · Claude 3P 联动补贴退差返还`,
@@ -1529,7 +1530,9 @@ async function openApplyTemplateModal(tplId) {
   const targetGroupId = currentDash?.group?.id || activeGroupId;
   const targetGroupName = currentDash?.group?.name || currentDash?.settings?.family_name || targetGroupId;
 
+  const reqSeq = (window.__applyTplSeq = (window.__applyTplSeq || 0) + 1);
   activeApplyState = {
+    seq: reqSeq,
     groupId: targetGroupId,
     groupName: targetGroupName,
     template: tpl,
@@ -1547,7 +1550,13 @@ async function openApplyTemplateModal(tplId) {
 
   try {
     const freshDash = await api(withGroupQuery("/api/admin/dashboard", targetGroupId));
-    if (!activeApplyState || activeApplyState.template.id !== tplId || activeApplyState.groupId !== targetGroupId) {
+    if (
+      !activeApplyState ||
+      activeApplyState.seq !== reqSeq ||
+      activeApplyState.template.id !== tplId ||
+      activeApplyState.groupId !== targetGroupId ||
+      $("modal-apply-template").hidden
+    ) {
       return;
     }
     const freshSettings = freshDash.settings || {};
@@ -1591,6 +1600,9 @@ async function openApplyTemplateModal(tplId) {
 
     setApplyTemplateModalUiState("diff");
   } catch (err) {
+    if (!activeApplyState || activeApplyState.seq !== reqSeq || $("modal-apply-template").hidden) {
+      return;
+    }
     setApplyTemplateModalUiState("error", {
       errorText: "获取最新规则失败：" + (err?.message || "请检查网络连接"),
       showRetryLoad: true,
@@ -2155,22 +2167,27 @@ void bindEmailHashPreview(
 
 $("btn-confirm-create-group")?.addEventListener("click", async () => {
   const btn = $("btn-confirm-create-group");
+  if (btn.disabled) return;
   const name = $("create-group-name").value.trim();
   if (!name) return showToast("请先填写家庭组名称");
   const rawEmail = $("create-group-owner-email").value.trim();
-  let ownerAccountHash = "";
-  if (rawEmail) {
-    ownerAccountHash = await computeAccountFingerprintLocal(rawEmail);
-    if (!ownerAccountHash) return showToast("预锁组长邮箱格式不正确，需包含 @ 或留空");
-  }
   const rawSeed = $("create-group-copy-from").value || "";
-  let templateId;
-  let copyFromGroupId;
-  if (rawSeed.startsWith("tpl:")) templateId = rawSeed.slice(4);
-  else if (rawSeed.startsWith("grp:")) copyFromGroupId = rawSeed.slice(4);
-  else if (rawSeed) copyFromGroupId = rawSeed;
   btn.disabled = true;
   try {
+    let ownerAccountHash = "";
+    if (rawEmail) {
+      ownerAccountHash = await computeAccountFingerprintLocal(rawEmail);
+      if (!ownerAccountHash) {
+        showToast("预锁组长邮箱格式不正确，需包含 @ 或留空");
+        return;
+      }
+    }
+    let templateId;
+    let copyFromGroupId;
+    if (rawSeed.startsWith("tpl:")) templateId = rawSeed.slice(4);
+    else if (rawSeed.startsWith("grp:")) copyFromGroupId = rawSeed.slice(4);
+    else if (rawSeed) copyFromGroupId = rawSeed;
+
     const out = await api("/api/admin/groups", {
       method: "POST",
       body: JSON.stringify({
@@ -2185,9 +2202,11 @@ $("btn-confirm-create-group")?.addEventListener("click", async () => {
     if (out.group?.id) {
       setActiveGroupId(out.group.id);
       expandedMemberIds.clear();
+      settingsFormDirty = false;
+      isolationFormDirty = false;
     }
     showToast(`已创建家庭组「${name}」，点击「同步全部组长档案」即可写入本机插件`);
-    await refreshAll({ showLoading: true });
+    await refreshAll({ showLoading: true, forceRefillForms: true });
   } catch (err) {
     showToast(err.message);
   } finally {

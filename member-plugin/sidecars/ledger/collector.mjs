@@ -170,12 +170,27 @@ function normalizeReclaimThresholdPct(val) {
   return Math.round(Math.min(95, n) * 10) / 10;
 }
 
-function buildAgreedRulesFromServerPricing(p = {}, { ruleVersion = null, agreedAt = "", source = "first_sync_snapshot" } = {}) {
+function buildAgreedRulesFromServerPricing(
+  p = {},
+  { ruleVersion = null, agreedAt = "", source = "first_sync_snapshot", usageRules = null } = {}
+) {
   const tpMode = normalizeThirdPartyPricingMode(p.thirdPartyPricingMode);
   const flatP = Math.round(nonNegNumOrDefault(p.thirdPartyFenPerWeeklyPct, 180));
   const linkedSub = Math.round(nonNegNumOrDefault(p.thirdPartyLinkedSubFenPerPct, 60));
-  const linkedOver = Math.round(nonNegNumOrDefault(p.thirdPartyLinkedOverFenPerPct, tpMode === "linked_gemini" ? flatP : 120));
-  const reclaimEnabled = Boolean(p.ownerReclaimEnabled);
+  const linkedOver = Math.round(
+    nonNegNumOrDefault(p.thirdPartyLinkedOverFenPerPct, tpMode === "linked_gemini" ? flatP : 120)
+  );
+  const reclaimEnabled = Boolean(
+    p.ownerReclaimEnabled !== undefined ? p.ownerReclaimEnabled : usageRules?.ownerReclaim?.enabled
+  );
+  const reclaimHours = normalizeReclaimHours(
+    p.ownerReclaimHours !== undefined ? p.ownerReclaimHours : usageRules?.ownerReclaim?.hours
+  );
+  const reclaimThreshold = normalizeReclaimThresholdPct(
+    p.ownerReclaimThresholdPct !== undefined
+      ? p.ownerReclaimThresholdPct
+      : usageRules?.ownerReclaim?.thresholdPct
+  );
   return {
     ruleVersion: Math.max(1, Math.round(Number(ruleVersion ?? p.ruleVersion) || 1)),
     ledgerMode: p.ledgerMode === "prepaid" ? "prepaid" : "board_only",
@@ -189,8 +204,8 @@ function buildAgreedRulesFromServerPricing(p = {}, { ruleVersion = null, agreedA
     applyCapToOwner: p.applyCapToOwner !== false,
     restrict3pForMembers: Boolean(p.restrict3pForMembers),
     ownerReclaimEnabled: reclaimEnabled,
-    ownerReclaimHours: normalizeReclaimHours(p.ownerReclaimHours),
-    ownerReclaimThresholdPct: normalizeReclaimThresholdPct(p.ownerReclaimThresholdPct),
+    ownerReclaimHours: reclaimHours,
+    ownerReclaimThresholdPct: reclaimThreshold,
     usageRuleNote: sanitizeUsageRuleNote(p.usageRuleNote || ""),
     usageRuleNoteHash: String(p.usageRuleNoteHash || "") || computeRuleNoteHash(p.usageRuleNote || ""),
     agreedAt: agreedAt || new Date().toISOString(),
@@ -3241,7 +3256,10 @@ export class MemberLedgerCollector {
       const ps = this._ensureProfileState(p.profileId);
       const pmv = ps.lastMemberView || null;
       const label = p.label || pmv?.pricing?.familyName || p.memberName || "家庭组";
-      const ownerAlertsList = Array.isArray(pmv?.ownerAlerts) ? pmv.ownerAlerts : [];
+      const ownerAlertsList =
+        pmv?.role === "owner" && !ownerInspect.active && Array.isArray(pmv?.ownerAlerts)
+          ? pmv.ownerAlerts
+          : [];
       const groupAlertsList = Array.isArray(pmv?.groupAlerts) ? pmv.groupAlerts : [];
       const seenIds = new Set();
       const combinedAlerts = [];
@@ -3325,7 +3343,10 @@ export class MemberLedgerCollector {
       lastError,
       accountBlocked,
       localSnapshots: vpState.lastLocalSnapshots || [],
-      memberView: mv,
+      memberView:
+        mv && (ownerInspect.active || mv.role !== "owner") && "ownerAlerts" in mv
+          ? { ...mv, ownerAlerts: undefined }
+          : mv,
       clientVersion: CLIENT_VERSION,
     };
   }
@@ -3334,6 +3355,10 @@ export class MemberLedgerCollector {
     this.maybeReloadConfig();
     const vp = this._getViewedProfile();
     if (!vp) throw new Error("尚未连接看板");
+    const inspectEntry = this._ownerInspectByProfile.get(vp.profileId);
+    if (inspectEntry && inspectEntry.targetMemberId && inspectEntry.member) {
+      throw new Error("组长预览组员视角期间不可代组员确认规则，请先切回组长本人视角");
+    }
     const ps = this._ensureProfileState(vp.profileId);
     const endpoint = `${vp.serverUrl.replace(/\/+$/, "")}/api/member/confirm-rules`;
     const mv = ps.lastMemberView;
@@ -3360,6 +3385,7 @@ export class MemberLedgerCollector {
           ruleVersion: Number(p.ruleVersion) || 1,
           agreedAt: new Date(this.nowFn()).toISOString(),
           source: "member_confirmed",
+          usageRules: data.member.usageRules || null,
         });
         this._persistConfig();
       }
@@ -3724,6 +3750,7 @@ export class MemberLedgerCollector {
             ruleVersion: Number(data.member.acceptedRuleVersion || p.ruleVersion || 1),
             agreedAt: syncedAtIso,
             source: "first_sync_snapshot",
+            usageRules: data.member.usageRules || null,
           });
           this._persistConfig();
         } else if (profile.agreedRules && data.member.pricing && data.member.role !== "owner") {

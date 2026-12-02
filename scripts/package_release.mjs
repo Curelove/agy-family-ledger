@@ -40,6 +40,38 @@ function normalizeForCompare(p) {
 
 export function validateOutDir(rawOutDir, projectRoot = ROOT) {
   const resolved = path.resolve(rawOutDir);
+  // 若目标路径或其已存在祖先包含符号链接/Junction，解析真实路径后再做安全边界判定
+  let probe = resolved;
+  while (probe && !fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  if (probe && fs.existsSync(probe)) {
+    const st = fs.lstatSync(probe);
+    if (st.isSymbolicLink()) {
+      throw new Error(`安全拦截：PACKAGE_OUT_DIR 路径包含符号链接 (${probe})`);
+    }
+    const realProbe = fs.realpathSync(probe);
+    const tail = path.relative(probe, resolved);
+    const effectiveTarget = tail ? path.resolve(realProbe, tail) : realProbe;
+    const realRoot = fs.existsSync(projectRoot) ? fs.realpathSync(projectRoot) : path.resolve(projectRoot);
+    const parsedReal = path.parse(effectiveTarget);
+    if (normalizeForCompare(effectiveTarget) === normalizeForCompare(parsedReal.root)) {
+      throw new Error(`安全拦截：PACKAGE_OUT_DIR 真实路径不允许指向文件系统根目录 (${effectiveTarget})`);
+    }
+    const homeReal = os.homedir() && fs.existsSync(os.homedir()) ? fs.realpathSync(os.homedir()) : os.homedir();
+    if (homeReal && normalizeForCompare(effectiveTarget) === normalizeForCompare(homeReal)) {
+      throw new Error(`安全拦截：PACKAGE_OUT_DIR 真实路径不允许指向用户主目录 (${effectiveTarget})`);
+    }
+    if (normalizeForCompare(effectiveTarget) === normalizeForCompare(realRoot)) {
+      throw new Error(`安全拦截：PACKAGE_OUT_DIR 真实路径不允许直接指向项目根目录 (${effectiveTarget})`);
+    }
+    const relReal = path.relative(normalizeForCompare(effectiveTarget), normalizeForCompare(realRoot));
+    if (relReal && !relReal.startsWith("..") && !path.isAbsolute(relReal)) {
+      throw new Error(`安全拦截：PACKAGE_OUT_DIR 真实路径不允许指向项目根目录的上级目录 (${effectiveTarget})`);
+    }
+  }
   const parsed = path.parse(resolved);
   if (normalizeForCompare(resolved) === normalizeForCompare(parsed.root)) {
     throw new Error(`安全拦截：PACKAGE_OUT_DIR 不允许指向文件系统根目录 (${resolved})`);
@@ -226,26 +258,29 @@ export function buildReleasePackage({
     assertPureAscii(winUninstallCmd, "uninstall_windows.cmd");
     fs.writeFileSync(path.join(bundleDir, "uninstall_windows.cmd"), winUninstallCmd, "ascii");
 
-    // 3. macOS / Linux 安装脚本（保留既有 config.json + 解析真实 node 绝对路径防止 macOS GUI 找不到 node）
+    // 3. macOS / Linux 可回滚同卷暂存安装脚本（保留既有 config.json 与 backups/ + 解析真实 node 绝对路径）
     const unixInstallSh =
       [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         'DIR="$(cd "$(dirname "$0")" && pwd)"',
-        'DST="$HOME/.gemini/config/plugins/agy-family-ledger"',
-        'CFG="$DST/sidecars/ledger/config.json"',
-        'TMP_CFG=""',
-        'if [ -f "$CFG" ]; then',
-        '  TMP_CFG="$(mktemp)"',
-        '  cp "$CFG" "$TMP_CFG"',
-        "fi",
-        'mkdir -p "$HOME/.gemini/config/plugins"',
-        'rm -rf "$DST"',
-        'cp -R "$DIR/agy-family-ledger" "$DST"',
-        'if [ -n "$TMP_CFG" ] && [ -f "$TMP_CFG" ]; then',
-        '  cp "$TMP_CFG" "$CFG"',
-        '  rm -f "$TMP_CFG"',
+        'PLUGINS_DIR="$HOME/.gemini/config/plugins"',
+        'DST="$PLUGINS_DIR/agy-family-ledger"',
+        'STAGE="$PLUGINS_DIR/.agy-family-ledger.stage.$$"',
+        'OLD_BAK="$PLUGINS_DIR/.agy-family-ledger.old.$$"',
+        "cleanup() {",
+        '  rm -rf "$STAGE" 2>/dev/null || true',
+        "}",
+        "trap cleanup EXIT",
+        'mkdir -p "$PLUGINS_DIR"',
+        'rm -rf "$STAGE" "$OLD_BAK"',
+        'cp -R "$DIR/agy-family-ledger" "$STAGE"',
+        'if [ -f "$DST/sidecars/ledger/config.json" ]; then',
+        '  cp "$DST/sidecars/ledger/config.json" "$STAGE/sidecars/ledger/config.json"',
         '  echo "[OK] Preserved existing binding config.json"',
+        "fi",
+        'if [ -d "$DST/backups" ] && [ ! -L "$DST/backups" ]; then',
+        '  cp -R "$DST/backups" "$STAGE/backups"',
         "fi",
         'NODE_BIN="$(command -v node || true)"',
         'if [ -z "$NODE_BIN" ]; then',
@@ -254,10 +289,20 @@ export function buildReleasePackage({
         "  done",
         "fi",
         'if [ -n "$NODE_BIN" ]; then',
-        '  "$NODE_BIN" -e \'const fs=require("fs");const p=process.argv[1];const b=process.argv[2];const j=JSON.parse(fs.readFileSync(p,"utf8"));j.command=b;fs.writeFileSync(p,JSON.stringify(j,null,2)+"\\n");\' "$DST/sidecars/ledger/sidecar.json" "$NODE_BIN"',
+        '  "$NODE_BIN" -e \'const fs=require("fs");const p=process.argv[1];const b=process.argv[2];const j=JSON.parse(fs.readFileSync(p,"utf8"));j.command=b;fs.writeFileSync(p,JSON.stringify(j,null,2)+"\\n");\' "$STAGE/sidecars/ledger/sidecar.json" "$NODE_BIN"',
         '  echo "[OK] Bound Node runtime: $NODE_BIN"',
         "else",
         '  echo "[WARN] Node.js not found. Please install Node.js 20+ before launching Antigravity."',
+        "fi",
+        'if [ -e "$DST" ]; then',
+        '  mv "$DST" "$OLD_BAK"',
+        "fi",
+        'if mv "$STAGE" "$DST"; then',
+        '  rm -rf "$OLD_BAK"',
+        "else",
+        '  if [ -e "$OLD_BAK" ]; then mv "$OLD_BAK" "$DST"; fi',
+        '  echo "[ERR] Failed to activate staged install; restored previous installation." >&2',
+        "  exit 1",
         "fi",
         'echo "[OK] Installed to $DST"',
         'echo "1. Restart Antigravity App and enable agy-family-ledger in Extensions."',
@@ -326,7 +371,12 @@ export function buildReleasePackage({
     const zipBytes = fs.readFileSync(zipFilePath);
     const sha256 = crypto.createHash("sha256").update(zipBytes).digest("hex");
     const sumsPath = path.join(distDir, "SHA256SUMS.txt");
-    fs.writeFileSync(sumsPath, `${sha256}  ${zipFileName}\n`, "utf8");
+    if (fs.existsSync(sumsPath) && fs.lstatSync(sumsPath).isSymbolicLink()) {
+      throw new Error(`安全拦截：SHA256SUMS.txt 目标为符号链接 (${sumsPath})`);
+    }
+    const sumsTmp = `${sumsPath}.${process.pid}.tmp`;
+    fs.writeFileSync(sumsTmp, `${sha256}  ${zipFileName}\n`, "utf8");
+    fs.renameSync(sumsTmp, sumsPath);
 
     console.log(`Built: ${zipFileName} (${zipBytes.length} bytes)`);
     console.log(`SHA256: ${sha256}`);

@@ -5697,7 +5697,7 @@ try {
     assert.equal(unconfNotes.length, 2);
     assert.ok(unconfNotes.every((r) => Number(r.charge_fen) === 0));
 
-    // 确认 v3 后余额仍为 2960；随后消耗 4% 3P 仅按新价计这 4%（2%补贴×50 + 2%超出×150 = 400 分），绝不追扣确认前的 3% 3P！
+    // 确认 v3 后余额仍为 2960；随后消耗 4% 3P 仅按新价计这 4%（前期未确认免扣的 2% Gemini 不计入付费补贴额度，故 4×150 = 600 分 -> 余额 2360），绝不追扣确认前的 3% 3P！
     t += 60_000;
     await storeL.confirmMemberRules(memA.member_token);
     assert.equal((await storeL.getMemberSelfView(memA.id, t)).balanceFen, 2960, "确认 v3 瞬间不得追溯扣费");
@@ -5714,7 +5714,7 @@ try {
       quotaSnapshots: [{ poolKey: "3p", windowKey: "weekly", remainingPct: 91.0, resetAt: reset3p2, capturedAtMs: t }],
     });
     selfA = await storeL.getMemberSelfView(memA.id, t);
-    assert.equal(selfA.balanceFen, 2560, "确认 v3 后新用 4% 3P 仅扣 2×50+2×150=400 分（余额 2560），严禁追扣确认前的 3% 3P");
+    assert.equal(selfA.balanceFen, 2360, "确认 v3 后新用 4% 3P 按 4×150=600 分扣费（余额 2360），未确认免扣 Gemini 不得白嫖补贴且绝不追扣确认前的 3% 3P");
   });
 
   // 57 (v1.9.0 #4). 组员超上限去重告警、24h 余量回收边界/零心跳触发/双池智能合并与异日保底、已读鉴权与隐私隔离
@@ -6620,6 +6620,131 @@ try {
       assert.equal(privateBotRe.test(text), false, `${rel} 严禁包含私有 QQ 机器人桥接脚本引用`);
       assert.equal(privateQqIdRe.test(text), false, `${rel} 严禁包含私人 QQ 号字面量`);
     }
+  });
+
+  // 61 (v1.9.0 Astra Red-Team). 联动补贴倒挂拦截、局部模板 PATCH 合并、未确认免扣 Gemini 不串算补贴与非法 URI 400
+  await test("redteam:v190-astra-inverted-price-unconfirmed-gemini-uri-and-partial-patch", async () => {
+    // 1) 联动单价 sub > over 必须在模板清洗与组设置两处均被严格拒绝
+    assert.throws(
+      () =>
+        sanitizeTemplateRules({
+          ledger_mode: "prepaid",
+          third_party_pricing_mode: "linked_gemini",
+          third_party_linked_sub_fen_per_pct: 150,
+          third_party_linked_over_fen_per_pct: 120,
+        }),
+      /不得高于/
+    );
+
+    let t = Date.parse("2026-12-03T10:00:00Z");
+    const dbRt = new DatabaseSync(":memory:");
+    const storeRt = new LedgerStore(wrapNodeSqliteAdapter(dbRt), { nowFn: () => t });
+    await storeRt.ensureSchema(SCHEMA_SQL);
+
+    await assert.rejects(
+      () =>
+        storeRt.updateSettings({
+          ledger_mode: "prepaid",
+          third_party_pricing_mode: "linked_gemini",
+          third_party_linked_sub_fen_per_pct: 180,
+          third_party_linked_over_fen_per_pct: 120,
+        }),
+      /不得高于/
+    );
+
+    // 2) updateTemplate 局部传入 rules 必须合并原字段而非重置 ledger_mode
+    const createdTpl = await storeRt.createTemplate({
+      name: "局部补丁测试模板",
+      rules: {
+        ledger_mode: "prepaid",
+        gemini_fen_per_weekly_pct: 90,
+        third_party_pricing_mode: "linked_gemini",
+        third_party_linked_sub_fen_per_pct: 60,
+        third_party_linked_over_fen_per_pct: 120,
+      },
+    });
+    const patchedTpl = await storeRt.updateTemplate(createdTpl.id, {
+      rules: { gemini_fen_per_weekly_pct: 85 },
+    });
+    assert.equal(patchedTpl.rules.ledger_mode, "prepaid", "局部 PATCH rules 必须保留既有 prepaid 模式");
+    assert.equal(patchedTpl.rules.gemini_fen_per_weekly_pct, 85);
+    assert.equal(patchedTpl.rules.third_party_pricing_mode, "linked_gemini");
+
+    // 3) 未确认新规则期间的免扣 Gemini 消耗绝不可充当后续已确认 3P 的联动补贴额度
+    const grpOut = await storeRt.createGroup({
+      name: "防免扣串算测试组",
+      ownerName: "组长",
+      templateId: "tpl_preset_5p_linked_reclaim",
+    });
+    const gid = grpOut.group.id;
+    const d0 = await storeRt.getAdminDashboard(t, gid);
+    const owner = d0.members.find((m) => m.role === "owner");
+    const mem = await storeRt.createMember({
+      groupId: gid,
+      name: "测试成员",
+      initialBalanceFen: 3000,
+      joinStage: "active",
+    });
+    // 调整补充说明使 rule_version 升至 v2，测试成员暂不确认 v2（accepted_rule_version = 1）
+    await storeRt.updateSettings({ usage_rule_note: "更新约定至v2" }, gid);
+    const resetIso = "2026-12-08T10:00:00Z";
+    const hOwner = engineAccountHash("rt-owner@example.com");
+
+    await storeRt.ingestHeartbeat(owner.memberToken, {
+      clientVersion: "1.9.0",
+      accountHash: hOwner,
+      accountTier: "ultra",
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 100.0, resetAt: resetIso, capturedAtMs: t },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 100.0, resetAt: resetIso, capturedAtMs: t },
+      ],
+    });
+
+    // 未确认 v2 时消耗 5% Gemini（免扣费）
+    t += 60_000;
+    await storeRt.ingestHeartbeat(mem.member_token, {
+      usageEvents: [
+        { id: "rt_unconf_gem", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 200000, outputTokens: 40000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeRt.ingestHeartbeat(owner.memberToken, {
+      clientVersion: "1.9.0",
+      accountHash: hOwner,
+      accountTier: "ultra",
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 95.0, resetAt: resetIso, capturedAtMs: t },
+      ],
+    });
+
+    // 随后成员确认 v2，再消耗 4% Claude 3P -> 因前期 5% Gemini 为未确认免扣行，不应白嫖 ¥0.60 补贴价，必须按超出价 ¥1.20 扣 480 分！
+    t += 60_000;
+    await storeRt.confirmMemberRules(mem.member_token, 2);
+    await storeRt.ingestHeartbeat(mem.member_token, {
+      usageEvents: [
+        { id: "rt_conf_3p", modelName: "claude-opus-5-5-high", uncachedInputTokens: 200000, outputTokens: 40000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeRt.ingestHeartbeat(owner.memberToken, {
+      clientVersion: "1.9.0",
+      accountHash: hOwner,
+      accountTier: "ultra",
+      quotaSnapshots: [
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 96.0, resetAt: resetIso, capturedAtMs: t },
+      ],
+    });
+
+    const selfAfter = await storeRt.getMemberSelfView(mem.id, t);
+    assert.equal(selfAfter.balanceFen, 3000 - 480, "未确认免扣 Gemini 绝不可折抵后续 3P 联动补贴段");
+
+    // 4) Worker 非法 URL 编码路径返回干净 JSON 400 而非未捕获 URIError 500
+    const badUriRes = await workerHandler.fetch(
+      new Request("https://ledger.example/api/admin/templates/%E0%A4%A", {
+        method: "PATCH",
+        headers: { "X-Admin-Secret": "sec" },
+      }),
+      { DB: {}, ADMIN_SECRET: "sec" }
+    );
+    assert.equal(badUriRes.status, 400, "非法 URL 编码路径必须返回 400 JSON");
   });
 
   console.log(`\nALL E2E TESTS PASSED (${passed}/${passed})`);

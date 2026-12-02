@@ -335,23 +335,33 @@ async function syncRenamedGroupToHostPlugin(groupId, newName, cfgSnapshot = null
   );
   try {
     if (!fs.existsSync(pluginCfgPath)) return;
-    const rawText = fs.readFileSync(pluginCfgPath, "utf8").replace(/^\uFEFF/, "");
-    const parsed = rawText.trim() ? JSON.parse(rawText) : null;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-
+    // 先完成后端查询拿到权威 ownerMemberToken，再紧邻写盘前重读最新 config.json，避免等待期间覆盖并发写入
     const groupsRes = await callBackend("/api/admin/groups", "GET", null, cfgSnapshot);
     const targetGroup = (groupsRes?.groups || []).find((g) => g.id === groupId);
     const ownerToken = String(targetGroup?.ownerMemberToken || "").trim();
     if (!ownerToken) return;
 
+    if (!fs.existsSync(pluginCfgPath) || fs.lstatSync(pluginCfgPath).isSymbolicLink()) return;
+    const rawText = fs.readFileSync(pluginCfgPath, "utf8").replace(/^\uFEFF/, "");
+    const parsed = rawText.trim() ? JSON.parse(rawText) : null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+
+    const cfg = cfgSnapshot || loadConsoleConfig();
+    const expectedCloudUrl =
+      cfg.mode === "cloud" && cfg.cloudWorkerUrl ? cfg.cloudWorkerUrl.replace(/\/+$/, "") : "";
+
     let changed = false;
     if (Array.isArray(parsed.profiles)) {
       for (const p of parsed.profiles) {
-        if (p && typeof p === "object" && String(p.memberToken || "").trim() === ownerToken) {
-          if (p.label !== cleanName) {
-            p.label = cleanName;
-            changed = true;
-          }
+        if (!p || typeof p !== "object") continue;
+        if (String(p.memberToken || "").trim() !== ownerToken) continue;
+        const pUrl = String(p.serverUrl || "").trim().replace(/\/+$/, "");
+        if (expectedCloudUrl && pUrl && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(pUrl) && pUrl !== expectedCloudUrl) {
+          continue;
+        }
+        if (p.label !== cleanName) {
+          p.label = cleanName;
+          changed = true;
         }
       }
     }
@@ -495,7 +505,13 @@ async function buildMemberInviteInfo(memberId, serverPort, groupId = "default") 
     targetAccountHash,
     joinStage,
   });
-  const isLocalOnly = /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(targetUrl);
+  let isLocalOnly = false;
+  try {
+    const h = new URL(targetUrl).hostname.toLowerCase();
+    isLocalOnly = h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+  } catch {
+    isLocalOnly = /^https?:\/\/(127\.0\.0\.1|localhost)(?:[:/]|$)/i.test(targetUrl);
+  }
 
   return {
     ok: true,
@@ -538,19 +554,23 @@ async function installOwnerPluginLocally(serverPort) {
       : `http://127.0.0.1:${serverPort}`;
 
   const dst = path.join(os.homedir(), ".gemini", "config", "plugins", "agy-family-ledger");
-  const backupDir = backupInstalledPluginDir(dst);
-  copyDirSync(MEMBER_PLUGIN_SRC, dst, { includeConfig: false });
-
   const cfgFile = path.join(dst, "sidecars", "ledger", "config.json");
   let prevCfg = {};
-  try {
-    if (fs.existsSync(cfgFile)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgFile, "utf8").replace(/^\uFEFF/, ""));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        prevCfg = parsed;
-      }
+  if (fs.existsSync(cfgFile)) {
+    let parsed;
+    try {
+      const rawCfg = fs.readFileSync(cfgFile, "utf8").replace(/^\uFEFF/, "");
+      parsed = rawCfg.trim() ? JSON.parse(rawCfg) : {};
+    } catch (parseErr) {
+      throw new Error(`本机插件现有 config.json 格式损坏，已中止覆盖以保护原文件：${parseErr?.message || parseErr}`);
     }
-  } catch {}
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      prevCfg = parsed;
+    }
+  }
+
+  const backupDir = backupInstalledPluginDir(dst);
+  copyDirSync(MEMBER_PLUGIN_SRC, dst, { includeConfig: false });
 
   // 汇总已有档案（兼容单配置旧 config.json）
   const existingProfiles = [];
@@ -587,6 +607,7 @@ async function installOwnerPluginLocally(serverPort) {
         : null);
     const pid = deriveProfileId(targetUrl, g.ownerMemberToken);
     mergedProfiles.push({
+      ...(prevMatch && typeof prevMatch === "object" ? prevMatch : {}),
       profileId: pid,
       serverUrl: targetUrl,
       memberToken: g.ownerMemberToken,
@@ -634,7 +655,16 @@ async function installOwnerPluginLocally(serverPort) {
     manualPaused: Boolean(primaryProfile.manualPaused),
   };
 
-  fs.writeFileSync(cfgFile, JSON.stringify(mergedCfg, null, 2), "utf8");
+  const cfgPayload = JSON.stringify(mergedCfg, null, 2);
+  const cfgTmp = `${cfgFile}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
+    fs.writeFileSync(cfgTmp, cfgPayload, "utf8");
+    fs.renameSync(cfgTmp, cfgFile);
+  } catch (writeErr) {
+    try { fs.unlinkSync(cfgTmp); } catch {}
+    throw writeErr;
+  }
   // 刷新 latest-current 以便回滚目录保持结构最新
   try {
     const latestDir = path.join(dst, "backups", "latest-current");
@@ -1219,6 +1249,7 @@ const server = http.createServer(async (req, res) => {
         "Cache-Control": "no-store",
         "X-Frame-Options": "DENY",
         "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
       });
       res.end(withToken);
       return;
