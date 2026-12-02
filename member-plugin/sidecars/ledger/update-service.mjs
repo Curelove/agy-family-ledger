@@ -1292,8 +1292,16 @@ export class UpdateService {
       throw new Error(`当前已是最新版本 ${tagName}，无需重复更新`);
     }
 
-    // 1. 固定由官方仓库 Releases 下载地址推导 SHA256SUMS.txt 与 ZIP 包 URL（即使检查更新走了 releases.atom 亦可精确定位）
-    const downloadBase = `https://github.com/${meta.owner}/${meta.repo}/releases/download/${tagName}`;
+    // 1. 强制校验官方仓库白名单（Curelove/agy-family-ledger），固定由官方 Releases 下载地址推导 SHA256SUMS.txt 与 ZIP 包 URL
+    if (
+      String(meta.owner || "").toLowerCase() !== "curelove" ||
+      String(meta.repo || "").toLowerCase() !== "agy-family-ledger"
+    ) {
+      throw new Error(
+        `安全拦截：仅允许从官方仓库 Curelove/agy-family-ledger 下载更新包（当前配置为 ${meta.owner}/${meta.repo}）`
+      );
+    }
+    const downloadBase = `https://github.com/Curelove/agy-family-ledger/releases/download/${tagName}`;
     const zipFileName = `agy-family-ledger-plugin-${tagName}.zip`;
     const sumsUrl = `${downloadBase}/SHA256SUMS.txt`;
     const zipUrl = `${downloadBase}/${zipFileName}`;
