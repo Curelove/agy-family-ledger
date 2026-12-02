@@ -1,4 +1,4 @@
--- Antigravity 家庭组共享额度看板 · 统一表结构 (v1.7.0 · 原生多家庭组，兼容 Cloudflare D1 与本地 Node SQLite)
+-- Antigravity 家庭组共享额度看板 · 统一表结构 (v1.8.0 · 原生多家庭组，兼容 Cloudflare D1 与本地 Node SQLite)
 
 -- 全局元信息表（专门存放 _internal_schema_ver 与 _internal_last_prune_ms，并兼容旧版迁移读取）
 CREATE TABLE IF NOT EXISTS settings (

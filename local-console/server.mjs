@@ -1,10 +1,10 @@
 /**
- * Antigravity 家庭组共享额度看板 · 本地管理控制台后端 (v1.7.0)
+ * Antigravity 家庭组共享额度看板 · 本地管理控制台后端 (v1.8.0)
  *
  * 特性：
- * - 支持 Cloudflare Workers 云端同步与本机 SQLite 离线存储切换，原生支持多家庭组切换、建组与归档。
+ * - 支持 Cloudflare Workers 云端同步与本机 SQLite 离线存储切换（懒加载 node:sqlite，Node 20 可正常运行云端模式），原生支持多家庭组切换、建组与归档。
  * - 零私包分发：所有成员统一从 GitHub Releases 官方构建包或仓库源码安装插件，组长仅发送含初始约定与待入组标记的纯文本绑定码。
- * - 启用本地随机一次性 Session Token + Origin / Content-Type 校验，彻底防跨站请求伪造（CSRF）。
+ * - 强制精确 Host 校验 + 全管理 API 读写 Session Token 鉴权 + Origin / Content-Type 校验 + 请求体 256 KB 限长，彻底防 DNS Rebinding 与 CSRF。
  * - 「同步全部组长档案到本机」先将既有已装插件完整备份至 backups/auto 与 backups/latest-current，再无损合并全部活跃家庭组组长凭证到 profiles[]。
  */
 import fs from "node:fs";
@@ -13,7 +13,6 @@ import os from "node:os";
 import http from "node:http";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { DatabaseSync } from "node:sqlite";
 import { LedgerStore, wrapNodeSqliteAdapter } from "../shared/ledger-store.mjs";
 import { formatPricingRuleSummary } from "../shared/billing-engine.mjs";
 import { buildInviteCode, deriveProfileId } from "../member-plugin/sidecars/ledger/collector.mjs";
@@ -23,6 +22,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 const PUBLIC_DIR = path.join(__dirname, "public");
+const PUBLIC_REAL_DIR = fs.realpathSync(PUBLIC_DIR);
+const ALLOWED_STATIC_FILES = new Set(["index.html", "styles.css", "app.js"]);
 const DATA_DIR = process.env.FAMILY_LEDGER_DATA_DIR
   ? path.resolve(process.env.FAMILY_LEDGER_DATA_DIR)
   : path.join(__dirname, "data");
@@ -32,9 +33,46 @@ const CONFIG_FILE = path.join(DATA_DIR, "console_config.json");
 const LOCAL_DB_FILE = path.join(DATA_DIR, "local_ledger.sqlite");
 const GITHUB_REPO_URL = "https://github.com/Curelove/agy-family-ledger";
 const SESSION_TOKEN = crypto.randomBytes(24).toString("hex");
-const CONSOLE_VERSION = "1.7.0";
+const CONSOLE_VERSION = "1.8.0";
+const MAX_CONSOLE_BODY_BYTES = 256 * 1024;
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
+
+function nonNegIntOrDefault(val, defVal) {
+  if (val === undefined || val === null || val === "") return defVal;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : defVal;
+}
+
+function validateCloudWorkerUrl(raw) {
+  const s = String(raw || "").trim().replace(/\/+$/, "");
+  if (!s) return { url: "", origin: "" };
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    throw new Error("Cloudflare Worker 地址格式不正确");
+  }
+  if (u.username || u.password || u.search || u.hash) {
+    throw new Error("Cloudflare Worker 地址不得包含账号密码、查询参数或片段");
+  }
+  const host = u.hostname.toLowerCase();
+  const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && isLoopback)) {
+    throw new Error("云端 Worker 地址仅允许 HTTPS（仅本地测试允许 http://127.0.0.1 或 localhost）");
+  }
+  return { url: `${u.origin}${u.pathname}`.replace(/\/+$/, ""), origin: u.origin };
+}
+
+function extractUrlOriginSafe(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  try {
+    return new URL(s).origin;
+  } catch {
+    return "";
+  }
+}
 
 function loadConsoleConfig() {
   const def = {
@@ -62,16 +100,34 @@ function loadConsoleConfig() {
 
 function saveConsoleConfig(patch = {}) {
   const cur = loadConsoleConfig();
+  const nextMode = patch.mode === "cloud" || patch.mode === "local" ? patch.mode : cur.mode;
+  let nextCloudUrl = cur.cloudWorkerUrl;
+  let nextOrigin = extractUrlOriginSafe(cur.cloudWorkerUrl);
+  const prevOrigin = extractUrlOriginSafe(cur.cloudWorkerUrl);
+
+  if (patch.cloudWorkerUrl !== undefined) {
+    const validated = validateCloudWorkerUrl(patch.cloudWorkerUrl);
+    nextCloudUrl = validated.url;
+    nextOrigin = validated.origin;
+  }
+
+  const providedSecret = patch.adminSecret !== undefined ? String(patch.adminSecret || "").trim() : "";
+  const originChanged = Boolean(nextOrigin && prevOrigin && nextOrigin !== prevOrigin);
+  if (originChanged && !providedSecret && cur.adminSecret) {
+    throw new Error("更换云端 Worker 地址（Origin 变化）时，为防止旧密钥泄露给新目标，请重新输入对应的管理员密钥（ADMIN_SECRET）");
+  }
+
+  let nextSecret = cur.adminSecret;
+  if (providedSecret) {
+    nextSecret = providedSecret;
+  } else if (originChanged || (patch.cloudWorkerUrl !== undefined && !nextCloudUrl)) {
+    nextSecret = "";
+  }
+
   const next = {
-    mode: patch.mode === "cloud" || patch.mode === "local" ? patch.mode : cur.mode,
-    cloudWorkerUrl:
-      patch.cloudWorkerUrl !== undefined
-        ? String(patch.cloudWorkerUrl).trim().replace(/\/+$/, "")
-        : cur.cloudWorkerUrl,
-    adminSecret:
-      patch.adminSecret !== undefined && patch.adminSecret !== ""
-        ? String(patch.adminSecret).trim()
-        : cur.adminSecret,
+    mode: nextMode,
+    cloudWorkerUrl: nextCloudUrl,
+    adminSecret: nextSecret,
     autoCheckUpdates:
       patch.autoCheckUpdates !== undefined ? Boolean(patch.autoCheckUpdates) : cur.autoCheckUpdates !== false,
     ignoredUpdateVersion:
@@ -79,7 +135,15 @@ function saveConsoleConfig(patch = {}) {
         ? String(patch.ignoredUpdateVersion || "").trim().replace(/^v/i, "")
         : cur.ignoredUpdateVersion,
   };
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(next, null, 2), "utf8");
+  const tmpFile = `${CONFIG_FILE}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  const payload = JSON.stringify(next, null, 2);
+  try {
+    fs.writeFileSync(tmpFile, payload, "utf8");
+    fs.renameSync(tmpFile, CONFIG_FILE);
+  } catch {
+    try { fs.unlinkSync(tmpFile); } catch {}
+    fs.writeFileSync(CONFIG_FILE, payload, "utf8");
+  }
   return next;
 }
 
@@ -126,17 +190,39 @@ function inspectOwnerLocalPluginTarget(cfg, serverPort) {
   }
 }
 
-const sqliteDb = new DatabaseSync(LOCAL_DB_FILE);
-const localStore = new LedgerStore(wrapNodeSqliteAdapter(sqliteDb));
-await localStore.ensureSchema(fs.readFileSync(SCHEMA_PATH, "utf8"));
+let _localStorePromise = null;
+async function getLocalStore() {
+  if (!_localStorePromise) {
+    _localStorePromise = (async () => {
+      let DatabaseSync;
+      try {
+        ({ DatabaseSync } = await import("node:sqlite"));
+      } catch (err) {
+        throw new Error(
+          `当前 Node.js (${process.version}) 不支持内置 node:sqlite，无法使用本地离线模式（需 Node 22.5+）；你仍可在设置中切换为「Cloudflare 云端同步」模式。详情：${err?.message || err}`
+        );
+      }
+      const sqliteDb = new DatabaseSync(LOCAL_DB_FILE);
+      const store = new LedgerStore(wrapNodeSqliteAdapter(sqliteDb));
+      await store.ensureSchema(fs.readFileSync(SCHEMA_PATH, "utf8"));
+      return store;
+    })().catch((err) => {
+      _localStorePromise = null;
+      throw err;
+    });
+  }
+  return _localStorePromise;
+}
 
 async function proxyToCloud(cfg, apiPathWithSearch, method = "GET", body = null) {
   if (!cfg.cloudWorkerUrl || !cfg.adminSecret) {
     throw new Error("云端模式需先填写 Cloudflare Worker 地址和管理员密钥");
   }
-  const url = `${cfg.cloudWorkerUrl}${apiPathWithSearch}`;
+  const { url: cleanBase } = validateCloudWorkerUrl(cfg.cloudWorkerUrl);
+  const url = `${cleanBase}${apiPathWithSearch}`;
   const resp = await fetch(url, {
     method,
+    redirect: "error",
     headers: {
       "User-Agent": `AgyFamilyLedger/${CONSOLE_VERSION}`,
       "Content-Type": "application/json",
@@ -145,18 +231,28 @@ async function proxyToCloud(cfg, apiPathWithSearch, method = "GET", body = null)
     ...(body !== null && method !== "GET" ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(15000),
   });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok || data?.ok === false) {
+  const text = await resp.text();
+  let data = null;
+  try {
+    data = text.trim() ? JSON.parse(text) : null;
+  } catch {
+    if (resp.ok) {
+      throw new Error("云端接口返回了非 JSON 响应，请检查 Cloudflare Worker 地址是否正确");
+    }
+    throw new Error(`云端接口返回 HTTP ${resp.status}`);
+  }
+  if (!resp.ok || !data || typeof data !== "object" || data.ok === false) {
     throw new Error(data?.error || `云端接口返回 HTTP ${resp.status}`);
   }
   return data;
 }
 
-async function callBackend(apiPathWithSearch, method = "GET", body = null) {
-  const cfg = loadConsoleConfig();
+async function callBackend(apiPathWithSearch, method = "GET", body = null, cfgSnapshot = null) {
+  const cfg = cfgSnapshot || loadConsoleConfig();
   if (cfg.mode === "cloud") {
     return await proxyToCloud(cfg, apiPathWithSearch, method, body);
   }
+  const localStore = await getLocalStore();
   const u = new URL(apiPathWithSearch, "http://127.0.0.1");
   const apiPath = u.pathname;
   const groupId = String(u.searchParams.get("groupId") || "default").trim() || "default";
@@ -253,14 +349,14 @@ function backupInstalledPluginDir(pluginDir) {
  * 生成指定成员的含初始规则约定、可选账号锁指纹与待入组标记的纯文本绑定信息
  */
 async function buildMemberInviteInfo(memberId, serverPort, groupId = "default") {
-  const dash = await callBackend(`/api/admin/dashboard?groupId=${encodeURIComponent(groupId)}`, "GET");
+  const cfg = loadConsoleConfig();
+  const dash = await callBackend(`/api/admin/dashboard?groupId=${encodeURIComponent(groupId)}`, "GET", null, cfg);
   const member = (dash.members || []).find((m) => m.id === memberId);
   if (!member) throw new Error("未找到指定成员");
   if (member.status === "archived") {
     throw new Error("该成员已停用归档，无法生成有效绑定码");
   }
 
-  const cfg = loadConsoleConfig();
   const s = dash.settings || {};
   const targetUrl =
     cfg.mode === "cloud" && cfg.cloudWorkerUrl
@@ -269,8 +365,8 @@ async function buildMemberInviteInfo(memberId, serverPort, groupId = "default") 
 
   const ruleVersion = Math.max(1, Number(s.rule_version) || 1);
   const ledgerMode = s.ledger_mode === "prepaid" ? "prepaid" : "board_only";
-  const gemFen = Number(s.gemini_fen_per_weekly_pct) || 100;
-  const p3Fen = Number(s.third_party_fen_per_weekly_pct) || 180;
+  const gemFen = nonNegIntOrDefault(s.gemini_fen_per_weekly_pct, 100);
+  const p3Fen = nonNegIntOrDefault(s.third_party_fen_per_weekly_pct, 180);
   const poolReserveFloorPct = Number(s.pool_reserve_floor_pct) || 0;
   const memberWeeklyCapPct = Number(s.member_weekly_cap_pct) || 0;
   const applyCapToOwner = s.apply_cap_to_owner !== false;
@@ -331,13 +427,13 @@ async function buildMemberInviteInfo(memberId, serverPort, groupId = "default") 
  * 3. 无损合并全部活跃组组长档案进 profiles[]，保留既有 boundAccountMasked、proxyUrl、外部第三方档案等全部用户字段。
  */
 async function installOwnerPluginLocally(serverPort) {
-  const groupsRes = await callBackend("/api/admin/groups", "GET");
+  const cfg = loadConsoleConfig();
+  const groupsRes = await callBackend("/api/admin/groups", "GET", null, cfg);
   const activeGroups = (groupsRes.groups || []).filter((g) => g.status !== "archived" && g.ownerMemberToken);
   if (activeGroups.length === 0) {
     throw new Error("未找到任何活跃家庭组的组长记录");
   }
 
-  const cfg = loadConsoleConfig();
   const targetUrl =
     cfg.mode === "cloud" && cfg.cloudWorkerUrl
       ? cfg.cloudWorkerUrl
@@ -468,6 +564,7 @@ async function seedLocalDemoScenario(groupId = "default") {
   if (cfg.mode !== "local") {
     throw new Error("示例数据仅在「本机离线模式」下提供，避免写入正式云端数据");
   }
+  const localStore = await getLocalStore();
   const dash0 = await localStore.getAdminDashboard(undefined, groupId);
   const owner = dash0.members.find((m) => m.role === "owner");
   let alice = dash0.members.find((m) => m.name === "林屿（示例）" && m.status !== "archived");
@@ -665,70 +762,135 @@ const MIME = {
 };
 
 function sendJson(res, data, status = 200) {
+  if (res.writableEnded) return;
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
   });
   res.end(JSON.stringify(data));
 }
 
-function checkLocalCsrf(req, port) {
-  const origin = String(req.headers.origin || "").trim();
-  if (origin && origin !== `http://127.0.0.1:${port}` && origin !== `http://localhost:${port}`) {
-    return { ok: false, error: "拒绝跨站来源请求（CSRF 防护）" };
-  }
+function isAllowedLoopbackHost(req, port) {
+  const raw = req.headers.host;
+  if (typeof raw !== "string") return false;
+  const host = raw.trim().toLowerCase();
+  if (!host || host.includes(",") || /\s/.test(host)) return false;
+  return host === `127.0.0.1:${port}` || host === `localhost:${port}`;
+}
+
+function checkLocalConsoleAuth(req, port, { requireOrigin = false } = {}) {
   const token = String(req.headers["x-console-token"] || "").trim();
   if (token !== SESSION_TOKEN) {
     return { ok: false, error: "缺少或无效的本地会话令牌，请刷新控制台页面重试" };
   }
+  if (requireOrigin) {
+    const origin = String(req.headers.origin || "").trim();
+    if (origin && origin !== `http://127.0.0.1:${port}` && origin !== `http://localhost:${port}`) {
+      return { ok: false, error: "拒绝跨站来源请求（CSRF 防护）" };
+    }
+  }
   return { ok: true };
 }
 
-const PORT = Number(process.env.FAMILY_LEDGER_PORT || 18945);
-
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", `http://127.0.0.1:${PORT}`);
-  const pathname = url.pathname;
-  const method = req.method || "GET";
-
-  const isMemberRoute = pathname.startsWith("/api/member/");
-  const isMutatingConsoleApi =
-    pathname.startsWith("/api/") && !isMemberRoute && ["POST", "PATCH", "PUT", "DELETE"].includes(method);
-
-  if (isMutatingConsoleApi) {
-    const csrf = checkLocalCsrf(req, PORT);
-    if (!csrf.ok) {
-      return sendJson(res, { ok: false, error: csrf.error }, 403);
-    }
-  }
-
-  let body = {};
-  if (["POST", "PATCH", "PUT"].includes(method)) {
+async function readJsonBodyBounded(req, { requireJsonContentType = false, maxBytes = MAX_CONSOLE_BODY_BYTES } = {}) {
+  return new Promise((resolve, reject) => {
     const chunks = [];
-    for await (const c of req) chunks.push(c);
-    const raw = Buffer.concat(chunks).toString("utf8");
-    if (raw.trim()) {
-      const ct = String(req.headers["content-type"] || "").toLowerCase();
-      if (isMutatingConsoleApi && !ct.includes("application/json")) {
-        return sendJson(res, { ok: false, error: "仅接受 application/json 请求体" }, 415);
+    let total = 0;
+    let settled = false;
+    const fail = (status, message) => {
+      if (settled) return;
+      settled = true;
+      const err = new Error(message);
+      err.status = status;
+      reject(err);
+    };
+    req.on("data", (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.pause();
+        fail(413, `请求体超出大小限制（最大 ${Math.round(maxBytes / 1024)} KB）`);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("error", () => fail(400, "读取请求体失败或连接已中断"));
+    req.on("aborted", () => fail(400, "请求连接已中止"));
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) return resolve({});
+      if (requireJsonContentType) {
+        const ct = String(req.headers["content-type"] || "").toLowerCase();
+        if (!ct.includes("application/json")) {
+          const err = new Error("仅接受 application/json 请求体");
+          err.status = 415;
+          return reject(err);
+        }
       }
       try {
-        body = JSON.parse(raw);
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          const err = new Error("请求体必须为 JSON 对象");
+          err.status = 400;
+          return reject(err);
+        }
+        resolve(parsed);
       } catch {
-        return sendJson(res, { ok: false, error: "请求体不是合法 JSON" }, 400);
+        const err = new Error("请求体不是合法 JSON");
+        err.status = 400;
+        reject(err);
+      }
+    });
+  });
+}
+
+const REQUESTED_PORT = Number.isFinite(Number(process.env.FAMILY_LEDGER_PORT))
+  ? Number(process.env.FAMILY_LEDGER_PORT)
+  : 18945;
+let activePort = REQUESTED_PORT;
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const currentPort = server.address()?.port || activePort;
+    if (!isAllowedLoopbackHost(req, currentPort)) {
+      return sendJson(res, { ok: false, error: "非法 Host 请求头（防 DNS Rebinding 保护）" }, 403);
+    }
+
+    const url = new URL(req.url || "/", `http://127.0.0.1:${currentPort}`);
+    const pathname = url.pathname;
+    const method = req.method || "GET";
+
+    const isHealthRoute = pathname === "/api/health" && method === "GET";
+    const isMemberRoute = pathname.startsWith("/api/member/");
+    const isConsoleApi = pathname.startsWith("/api/") && !isMemberRoute && !isHealthRoute;
+    const isMutatingConsoleApi = isConsoleApi && ["POST", "PATCH", "PUT", "DELETE"].includes(method);
+
+    if (isConsoleApi) {
+      const auth = checkLocalConsoleAuth(req, currentPort, { requireOrigin: isMutatingConsoleApi });
+      if (!auth.ok) {
+        return sendJson(res, { ok: false, error: auth.error }, 403);
       }
     }
-  }
 
-  try {
-    if (pathname === "/api/health" && method === "GET") {
+    let body = {};
+    if (["POST", "PATCH", "PUT"].includes(method)) {
+      body = await readJsonBodyBounded(req, {
+        requireJsonContentType: isMutatingConsoleApi,
+        maxBytes: MAX_CONSOLE_BODY_BYTES,
+      });
+    }
+
+    if (isHealthRoute) {
       const cfg = loadConsoleConfig();
       return sendJson(res, {
         ok: true,
         app: "agy-family-ledger-console",
         version: CONSOLE_VERSION,
         mode: cfg.mode,
-        port: PORT,
+        port: currentPort,
       });
     }
 
@@ -743,11 +905,15 @@ const server = http.createServer(async (req, res) => {
       });
     }
     if (pathname === "/api/update/check" && method === "GET") {
-      const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
-      return sendJson(res, await consoleUpdateService.checkForUpdates({ force }));
+      const forceParam = url.searchParams.get("force");
+      if (forceParam === "1" || forceParam === "true") {
+        return sendJson(res, { ok: false, error: "强制检查更新请使用 POST /api/update/check" }, 405);
+      }
+      return sendJson(res, await consoleUpdateService.checkForUpdates({ force: false }));
     }
     if (pathname === "/api/update/check" && method === "POST") {
-      return sendJson(res, await consoleUpdateService.checkForUpdates({ force: Boolean(body?.force) }));
+      const force = body?.force === true || body?.force === 1 || body?.force === "true" || body?.force === "1";
+      return sendJson(res, await consoleUpdateService.checkForUpdates({ force }));
     }
     if (pathname === "/api/update/ignore" && method === "POST") {
       const version = String(body?.version || "").trim().replace(/^v/i, "");
@@ -782,6 +948,7 @@ const server = http.createServer(async (req, res) => {
           409
         );
       }
+      const localStore = await getLocalStore();
       const token = req.headers["x-member-token"] || body.memberToken || "";
       const { nowMs: _ignoredNowMs, ...safeBody } = body && typeof body === "object" ? body : {};
       return sendJson(res, await localStore.ingestHeartbeat(token, safeBody));
@@ -792,6 +959,7 @@ const server = http.createServer(async (req, res) => {
       if (cfg.mode === "cloud") {
         return sendJson(res, { ok: false, error: "管理台已切换为云端同步模式，请改连云端地址" }, 409);
       }
+      const localStore = await getLocalStore();
       const token = req.headers["x-member-token"] || body.memberToken || "";
       return sendJson(res, await localStore.confirmMemberRules(token, body?.ruleVersion ?? null));
     }
@@ -805,15 +973,31 @@ const server = http.createServer(async (req, res) => {
         String(req.headers["x-member-token"] || "").trim() ||
         String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
       if (!token) return sendJson(res, { ok: false, error: "请通过请求头提供成员凭证" }, 401);
+      const localStore = await getLocalStore();
       const row = await localStore.db.first("SELECT id FROM members WHERE member_token = ?", [token]);
       if (!row) return sendJson(res, { ok: false, error: "无效的成员凭证" }, 401);
       const member = await localStore.getMemberSelfView(row.id);
       return sendJson(res, { ok: true, member });
     }
 
+    if (pathname === "/api/member/owner-inspect" && method === "GET") {
+      const cfg = loadConsoleConfig();
+      if (cfg.mode === "cloud") {
+        return sendJson(res, { ok: false, error: "管理台已切换为云端同步模式，请改连云端地址" }, 409);
+      }
+      const token =
+        String(req.headers["x-member-token"] || "").trim() ||
+        String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim();
+      if (!token) return sendJson(res, { ok: false, error: "请通过请求头提供成员凭证" }, 401);
+      const targetMemberId = String(url.searchParams.get("memberId") || "").trim();
+      if (!targetMemberId) return sendJson(res, { ok: false, error: "请提供要预览的 memberId" }, 400);
+      const localStore = await getLocalStore();
+      return sendJson(res, await localStore.getOwnerInspectedMemberView(token, targetMemberId));
+    }
+
     if (pathname === "/api/console-config" && method === "GET") {
       const cfg = loadConsoleConfig();
-      const ownerLocal = inspectOwnerLocalPluginTarget(cfg, PORT);
+      const ownerLocal = inspectOwnerLocalPluginTarget(cfg, currentPort);
       return sendJson(res, {
         ok: true,
         config: {
@@ -829,7 +1013,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === "/api/console-config" && method === "PATCH") {
       const next = saveConsoleConfig(body);
-      const ownerLocal = inspectOwnerLocalPluginTarget(next, PORT);
+      const ownerLocal = inspectOwnerLocalPluginTarget(next, currentPort);
       return sendJson(res, {
         ok: true,
         config: {
@@ -847,11 +1031,11 @@ const server = http.createServer(async (req, res) => {
     const invMatch = pathname.match(/^\/api\/invite-info\/([^/]+)$/);
     if (invMatch && method === "GET") {
       const groupId = String(url.searchParams.get("groupId") || "default").trim() || "default";
-      return sendJson(res, await buildMemberInviteInfo(decodeURIComponent(invMatch[1]), PORT, groupId));
+      return sendJson(res, await buildMemberInviteInfo(decodeURIComponent(invMatch[1]), currentPort, groupId));
     }
 
     if (pathname === "/api/install-owner-local" && method === "POST") {
-      return sendJson(res, await installOwnerPluginLocally(PORT));
+      return sendJson(res, await installOwnerPluginLocally(currentPort));
     }
 
     if (pathname === "/api/demo/seed" && method === "POST") {
@@ -863,17 +1047,41 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, await callBackend(`${pathname}${url.search}`, method, body));
     }
 
+    if (method !== "GET" && method !== "HEAD") {
+      return sendJson(res, { ok: false, error: "Method Not Allowed" }, 405);
+    }
+
     const relPath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-    const safeFile = path.resolve(PUBLIC_DIR, relPath);
-    const relCheck = path.relative(PUBLIC_DIR, safeFile);
-    if (relCheck.startsWith("..") || path.isAbsolute(relCheck) || !fs.existsSync(safeFile) || fs.statSync(safeFile).isDirectory()) {
+    if (!ALLOWED_STATIC_FILES.has(relPath)) {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Not Found");
       return;
     }
-    const ext = path.extname(safeFile).toLowerCase();
+    const safeFile = path.resolve(PUBLIC_DIR, relPath);
+    let lstat;
+    try {
+      lstat = fs.lstatSync(safeFile);
+    } catch {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not Found");
+      return;
+    }
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Forbidden");
+      return;
+    }
+    const realFile = fs.realpathSync(safeFile);
+    const relReal = path.relative(PUBLIC_REAL_DIR, realFile);
+    if (relReal.startsWith("..") || path.isAbsolute(relReal)) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Forbidden");
+      return;
+    }
+
+    const ext = path.extname(realFile).toLowerCase();
     if (ext === ".html") {
-      const rawHtml = fs.readFileSync(safeFile, "utf8");
+      const rawHtml = fs.readFileSync(realFile, "utf8");
       const withToken = rawHtml.replace(
         "</head>",
         `  <meta name="console-token" content="${SESSION_TOKEN}"/>\n</head>`
@@ -881,6 +1089,8 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, {
         "Content-Type": MIME[ext],
         "Cache-Control": "no-store",
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
       });
       res.end(withToken);
       return;
@@ -888,20 +1098,25 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, {
       "Content-Type": MIME[ext] || "application/octet-stream",
       "Cache-Control": "no-store",
+      "X-Frame-Options": "DENY",
+      "X-Content-Type-Options": "nosniff",
     });
-    fs.createReadStream(safeFile).pipe(res);
+    fs.createReadStream(realFile).pipe(res);
   } catch (err) {
-    sendJson(res, { ok: false, error: String(err?.message || err) }, 400);
+    const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 400;
+    sendJson(res, { ok: false, error: String(err?.message || err) }, status);
   }
 });
 
-server.listen(PORT, "127.0.0.1", () => {
+server.listen(REQUESTED_PORT, "127.0.0.1", () => {
+  activePort = server.address()?.port || REQUESTED_PORT;
   console.log(
     JSON.stringify({
       ok: true,
       app: "agy-family-ledger-console",
       version: CONSOLE_VERSION,
-      url: `http://127.0.0.1:${PORT}`,
+      port: activePort,
+      url: `http://127.0.0.1:${activePort}`,
       mode: loadConsoleConfig().mode,
     })
   );

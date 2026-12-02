@@ -144,10 +144,70 @@ function startSyncLoop() {
   registerTimer(initUpdate);
 }
 
+const MAX_PANEL_BODY_BYTES = 256 * 1024;
+
+function parseStrictBool(val) {
+  return val === true || val === 1 || val === "true" || val === "1";
+}
+
+function isAllowedLoopbackHost(req, port) {
+  const raw = req.headers.host;
+  if (typeof raw !== "string") return false;
+  const host = raw.trim().toLowerCase();
+  if (!host || host.includes(",") || /\s/.test(host)) return false;
+  return host === `127.0.0.1:${port}` || host === `localhost:${port}`;
+}
+
 function isAllowedLoopbackOrigin(req, port) {
   const origin = String(req.headers.origin || "").trim();
   if (!origin) return true;
   return origin === `http://127.0.0.1:${port}` || origin === `http://localhost:${port}`;
+}
+
+async function readJsonBodyBounded(req, maxBytes = MAX_PANEL_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const fail = (status, message) => {
+      if (settled) return;
+      settled = true;
+      const err = new Error(message);
+      err.status = status;
+      reject(err);
+    };
+    req.on("data", (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.pause();
+        fail(413, `请求体超出大小限制（最大 ${Math.round(maxBytes / 1024)} KB）`);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("error", () => fail(400, "读取请求体失败或连接已中断"));
+    req.on("aborted", () => fail(400, "请求连接已中止"));
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) return resolve({});
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          const err = new Error("请求体必须为 JSON 对象");
+          err.status = 400;
+          return reject(err);
+        }
+        resolve(parsed);
+      } catch {
+        const err = new Error("请求体 JSON 格式错误");
+        err.status = 400;
+        reject(err);
+      }
+    });
+  });
 }
 
 if (IS_HOSTED_SIDECAR) {
@@ -291,6 +351,19 @@ if (IS_HOSTED_SIDECAR) {
   );
 
   app.api(
+    "/api/owner/inspect-member",
+    async (data) => {
+      try {
+        const out = await collector.inspectMember(data || {});
+        return jsonResp(enrichOut(out));
+      } catch (err) {
+        return jsonResp({ ok: false, error: String(err?.message || err), state: buildFullState() });
+      }
+    },
+    "POST"
+  );
+
+  app.api(
     "/api/unbind",
     () => {
       collector.unbind();
@@ -316,10 +389,9 @@ if (IS_HOSTED_SIDECAR) {
 
   app.api(
     "/api/update/check",
-    async (data) => {
+    async () => {
       collector.maybeReloadConfig();
-      const force = data?.force === "1" || data?.force === "true" || Boolean(data?.force);
-      const res = await updateService.checkForUpdates({ force });
+      const res = await updateService.checkForUpdates({ force: false });
       return jsonResp(res);
     },
     "GET"
@@ -329,7 +401,7 @@ if (IS_HOSTED_SIDECAR) {
     "/api/update/check",
     async (data) => {
       collector.maybeReloadConfig();
-      const res = await updateService.checkForUpdates({ force: Boolean(data?.force) });
+      const res = await updateService.checkForUpdates({ force: parseStrictBool(data?.force) });
       return jsonResp(res);
     },
     "POST"
@@ -366,147 +438,184 @@ if (IS_HOSTED_SIDECAR) {
   app.run();
   startSyncLoop();
 } else {
-  // 独立预览 / 自动化测试模式（仅监听 127.0.0.1，启用 Origin + 随机一次性 Token 防 CSRF）
-  const port = Number(process.env.MEMBER_LEDGER_PORT || 18946);
+  // 独立预览 / 自动化测试模式（仅监听 127.0.0.1，强制精确 Host + 全 API 读写 Token 鉴权 + 请求体限长）
+  const requestedPort = Number.isFinite(Number(process.env.MEMBER_LEDGER_PORT))
+    ? Number(process.env.MEMBER_LEDGER_PORT)
+    : 18946;
+  let boundPort = requestedPort;
   const server = http.createServer(async (req, res) => {
-    const u = new URL(req.url || "/", `http://127.0.0.1:${port}`);
-    if (req.method === "POST") {
-      if (!isAllowedLoopbackOrigin(req, port) || req.headers["x-panel-token"] !== PANEL_SESSION_TOKEN) {
-        res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: false, error: "来源校验失败（防跨站请求保护）" }));
-        return;
-      }
-    }
-
-    let body = {};
-    if (req.method === "POST") {
-      const chunks = [];
-      for await (const c of req) chunks.push(c);
-      try {
-        body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-      } catch {}
-    }
-
     const sendJson = (obj, status = 200) => {
-      res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      if (res.writableEnded) return;
+      res.writeHead(status, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
       res.end(JSON.stringify(obj));
     };
 
-    if (u.pathname === "/api/state" && req.method === "GET") {
-      return sendJson(buildFullState());
-    }
-    if (u.pathname === "/api/sync-now" && req.method === "POST") {
-      const out = await collector.syncOnce();
-      return sendJson(enrichOut(out));
-    }
-    if (u.pathname === "/api/profile/select" && req.method === "POST") {
-      try {
-        const out = await collector.selectProfile(body || {});
-        return sendJson(enrichOut(out));
-      } catch (err) {
-        return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
+    try {
+      const actualPort = server.address()?.port || boundPort;
+      if (!isAllowedLoopbackHost(req, actualPort)) {
+        return sendJson({ ok: false, error: "非法 Host 请求头（防 DNS Rebinding 保护）" }, 403);
       }
-    }
-    if (u.pathname === "/api/profile/add" && req.method === "POST") {
-      try {
-        const entry = collector.addOrUpdateProfile(body || {}, { selectNew: true });
-        const out = await collector.syncOnce();
-        return sendJson(enrichOut({ ...out, profileId: entry.profileId }));
-      } catch (err) {
-        return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
-      }
-    }
-    if (u.pathname === "/api/profile/remove" && req.method === "POST") {
-      try {
-        collector.removeProfile(String(body?.profileId || ""));
-        return sendJson({ ok: true, state: buildFullState() });
-      } catch (err) {
-        return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
-      }
-    }
-    if (u.pathname === "/api/pause-toggle" && req.method === "POST") {
-      try {
-        collector.setManualPaused(Boolean(body?.paused));
-        const out = collector._isConfigured() ? await collector.syncOnce() : { ok: true };
-        return sendJson(enrichOut(out));
-      } catch (err) {
-        return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
-      }
-    }
-    if (u.pathname === "/api/rebind-account" && req.method === "POST") {
-      try {
-        await collector.rebindToCurrentAccount();
-        const out = await collector.syncOnce();
-        return sendJson(enrichOut(out));
-      } catch (err) {
-        return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
-      }
-    }
-    if (u.pathname === "/api/retry-identity" && req.method === "POST") {
-      try {
-        const out = await collector.retryIdentityCheck();
-        return sendJson(enrichOut(out));
-      } catch (err) {
-        return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
-      }
-    }
-    if (u.pathname === "/api/config" && req.method === "POST") {
-      try {
-        collector.saveConfig(body);
-        const out = await collector.syncOnce();
-        return sendJson(enrichOut(out));
-      } catch (err) {
-        return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
-      }
-    }
-    if (u.pathname === "/api/confirm-rules" && req.method === "POST") {
-      try {
-        const out = await collector.confirmRules();
-        return sendJson(enrichOut(out));
-      } catch (err) {
-        return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
-      }
-    }
-    if (u.pathname === "/api/unbind" && req.method === "POST") {
-      collector.unbind();
-      return sendJson({ ok: true, state: buildFullState() });
-    }
-    if (u.pathname === "/api/update/status" && req.method === "GET") {
-      collector.maybeReloadConfig();
-      return sendJson({
-        ok: true,
-        meta: updateService.getPluginMeta(),
-        update: updateService.getCachedResult(),
-        autoCheckUpdates: collector.config.autoCheckUpdates !== false,
-        ignoredUpdateVersion: collector.config.ignoredUpdateVersion || "",
-      });
-    }
-    if (u.pathname === "/api/update/check" && req.method === "GET") {
-      collector.maybeReloadConfig();
-      const force = u.searchParams.get("force") === "1" || u.searchParams.get("force") === "true";
-      return sendJson(await updateService.checkForUpdates({ force }));
-    }
-    if (u.pathname === "/api/update/check" && req.method === "POST") {
-      collector.maybeReloadConfig();
-      return sendJson(await updateService.checkForUpdates({ force: Boolean(body?.force) }));
-    }
-    if (u.pathname === "/api/update/ignore" && req.method === "POST") {
-      const version = String(body?.version || "").trim().replace(/^v/i, "");
-      collector.saveConfig({ ignoredUpdateVersion: version });
-      return sendJson({ ok: true, update: updateService.getCachedResult(), state: buildFullState() });
-    }
-    if (u.pathname === "/api/update/settings" && req.method === "POST") {
-      if (typeof body?.autoCheckUpdates === "boolean") {
-        collector.saveConfig({ autoCheckUpdates: body.autoCheckUpdates });
-      }
-      return sendJson({ ok: true, state: buildFullState() });
-    }
 
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-    res.end(readPanelHtml(true));
+      const u = new URL(req.url || "/", `http://127.0.0.1:${actualPort}`);
+
+      if (u.pathname.startsWith("/api/")) {
+        if (req.headers["x-panel-token"] !== PANEL_SESSION_TOKEN) {
+          return sendJson({ ok: false, error: "会话凭证校验失败（缺少或无效的 X-Panel-Token）" }, 403);
+        }
+        if (req.method !== "GET" && req.method !== "HEAD" && !isAllowedLoopbackOrigin(req, actualPort)) {
+          return sendJson({ ok: false, error: "来源校验失败（防跨站请求保护）" }, 403);
+        }
+      }
+
+      let body = {};
+      if (req.method === "POST") {
+        body = await readJsonBodyBounded(req, MAX_PANEL_BODY_BYTES);
+      }
+
+      if (u.pathname === "/api/state" && req.method === "GET") {
+        return sendJson(buildFullState());
+      }
+      if (u.pathname === "/api/sync-now" && req.method === "POST") {
+        const out = await collector.syncOnce();
+        return sendJson(enrichOut(out));
+      }
+      if (u.pathname === "/api/profile/select" && req.method === "POST") {
+        try {
+          const out = await collector.selectProfile(body || {});
+          return sendJson(enrichOut(out));
+        } catch (err) {
+          return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
+        }
+      }
+      if (u.pathname === "/api/profile/add" && req.method === "POST") {
+        try {
+          const entry = collector.addOrUpdateProfile(body || {}, { selectNew: true });
+          const out = await collector.syncOnce();
+          return sendJson(enrichOut({ ...out, profileId: entry.profileId }));
+        } catch (err) {
+          return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
+        }
+      }
+      if (u.pathname === "/api/profile/remove" && req.method === "POST") {
+        try {
+          collector.removeProfile(String(body?.profileId || ""));
+          return sendJson({ ok: true, state: buildFullState() });
+        } catch (err) {
+          return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
+        }
+      }
+      if (u.pathname === "/api/owner/inspect-member" && req.method === "POST") {
+        try {
+          const out = await collector.inspectMember(body || {});
+          return sendJson(enrichOut(out), out?.ok === false ? Number(out.status || 400) : 200);
+        } catch (err) {
+          return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
+        }
+      }
+      if (u.pathname === "/api/pause-toggle" && req.method === "POST") {
+        try {
+          collector.setManualPaused(Boolean(body?.paused));
+          const out = collector._isConfigured() ? await collector.syncOnce() : { ok: true };
+          return sendJson(enrichOut(out));
+        } catch (err) {
+          return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
+        }
+      }
+      if (u.pathname === "/api/rebind-account" && req.method === "POST") {
+        try {
+          await collector.rebindToCurrentAccount();
+          const out = await collector.syncOnce();
+          return sendJson(enrichOut(out));
+        } catch (err) {
+          return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
+        }
+      }
+      if (u.pathname === "/api/retry-identity" && req.method === "POST") {
+        try {
+          const out = await collector.retryIdentityCheck();
+          return sendJson(enrichOut(out));
+        } catch (err) {
+          return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
+        }
+      }
+      if (u.pathname === "/api/config" && req.method === "POST") {
+        try {
+          collector.saveConfig(body);
+          const out = await collector.syncOnce();
+          return sendJson(enrichOut(out));
+        } catch (err) {
+          return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
+        }
+      }
+      if (u.pathname === "/api/confirm-rules" && req.method === "POST") {
+        try {
+          const out = await collector.confirmRules();
+          return sendJson(enrichOut(out));
+        } catch (err) {
+          return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
+        }
+      }
+      if (u.pathname === "/api/unbind" && req.method === "POST") {
+        collector.unbind();
+        return sendJson({ ok: true, state: buildFullState() });
+      }
+      if (u.pathname === "/api/update/status" && req.method === "GET") {
+        collector.maybeReloadConfig();
+        return sendJson({
+          ok: true,
+          meta: updateService.getPluginMeta(),
+          update: updateService.getCachedResult(),
+          autoCheckUpdates: collector.config.autoCheckUpdates !== false,
+          ignoredUpdateVersion: collector.config.ignoredUpdateVersion || "",
+        });
+      }
+      if (u.pathname === "/api/update/check" && req.method === "GET") {
+        const forceParam = u.searchParams.get("force");
+        if (forceParam === "1" || forceParam === "true") {
+          return sendJson({ ok: false, error: "强制检查更新请使用 POST /api/update/check" }, 405);
+        }
+        collector.maybeReloadConfig();
+        return sendJson(await updateService.checkForUpdates({ force: false }));
+      }
+      if (u.pathname === "/api/update/check" && req.method === "POST") {
+        collector.maybeReloadConfig();
+        return sendJson(await updateService.checkForUpdates({ force: parseStrictBool(body?.force) }));
+      }
+      if (u.pathname === "/api/update/ignore" && req.method === "POST") {
+        const version = String(body?.version || "").trim().replace(/^v/i, "");
+        collector.saveConfig({ ignoredUpdateVersion: version });
+        return sendJson({ ok: true, update: updateService.getCachedResult(), state: buildFullState() });
+      }
+      if (u.pathname === "/api/update/settings" && req.method === "POST") {
+        if (typeof body?.autoCheckUpdates === "boolean") {
+          collector.saveConfig({ autoCheckUpdates: body.autoCheckUpdates });
+        }
+        return sendJson({ ok: true, state: buildFullState() });
+      }
+
+      if (u.pathname === "/" && req.method === "GET") {
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Frame-Options": "DENY",
+        });
+        res.end(readPanelHtml(true));
+        return;
+      }
+
+      return sendJson({ ok: false, error: "Not Found" }, 404);
+    } catch (err) {
+      const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
+      return sendJson({ ok: false, error: String(err?.message || err) }, status);
+    }
   });
-  server.listen(port, "127.0.0.1", () => {
-    console.log(JSON.stringify({ ok: true, mode: "standalone_member_preview", url: `http://127.0.0.1:${port}` }));
+  server.listen(requestedPort, "127.0.0.1", () => {
+    boundPort = server.address()?.port || requestedPort;
+    console.log(JSON.stringify({ ok: true, mode: "standalone_member_preview", url: `http://127.0.0.1:${boundPort}`, port: boundPort }));
   });
   startSyncLoop();
 }

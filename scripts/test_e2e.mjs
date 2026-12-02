@@ -1,24 +1,27 @@
 /**
- * Antigravity 家庭组共享额度看板 · 全链路自动化端到端与红队安全回归验证 (v1.7.0)
- * 覆盖既有 33 组回归测试 + 10 组 v1.7.0 多家庭组/跨缓存防抖/单租约接管/待入组验身/红线审计测试（合计 43 组）。
+ * Antigravity 家庭组共享额度看板 · 全链路自动化端到端与红队安全回归验证 (v1.8.0)
+ * 覆盖既有 43 组回归测试 + 10 组 v1.8.0 组长预览/占位符纠偏/慢网零丢单/回环防重绑定/安全加固对抗测试（合计 53 组）。
  */
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import {
   computeRuleNoteHash as engineNoteHash,
   computeAccountFingerprint as engineAccountHash,
   classifyModelPool as engineClassifyPool,
+  isExplicit3pModel as engineIsExplicit3p,
+  formatPricingRuleSummary,
   getModelMultiplier,
   evaluateQuotaDelta,
   resolveEffectiveMemberStatus,
 } from "../shared/billing-engine.mjs";
-import { LedgerStore, wrapNodeSqliteAdapter } from "../shared/ledger-store.mjs";
+import { LedgerStore, HttpError, wrapNodeSqliteAdapter } from "../shared/ledger-store.mjs";
+import workerHandler from "../worker/index.mjs";
 import {
   extractNumericUsageFromLine,
   scanIncrementalTranscriptUsage,
@@ -27,11 +30,13 @@ import {
   fetchLocalUserStatus,
   parseInviteCode,
   buildInviteCode,
+  redactProxyUrl,
   evaluateRuleMismatch,
   computeRuleNoteHash as collectorNoteHash,
   computeAccountFingerprint as collectorAccountHash,
   maskEmailForLocalDisplay,
   classifyModelPool as collectorClassifyPool,
+  isExplicit3pModel as collectorIsExplicit3p,
   SidecarLease,
   COLLECTION_STATES,
   MemberLedgerCollector,
@@ -40,8 +45,14 @@ import {
   compareSemver,
   parseReleasesAtom,
   computeUpdateNotificationState,
+  sanitizeGithubUpdateUrl,
   UpdateService,
 } from "../member-plugin/sidecars/ledger/update-service.mjs";
+import {
+  validateOutDir,
+  copyCleanPlugin,
+  buildReleasePackage,
+} from "./package_release.mjs";
 import http from "node:http";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -2414,7 +2425,7 @@ try {
 
   // 32. D1 读耗压降核心验证：预汇总表（usage_slice_rollups / member_week_totals）精确对齐、幂等重放、跨切片边界毫秒精确与 v161->v162 并发回填
   await test("perf:d1-materialized-rollups-parity-idempotency-boundary-and-upgrade-backfill", async () => {
-    let t = Date.parse("2026-11-30T10:02:30Z"); // 刻意选在 5 分钟切片 [10:00, 10:05) 正中，测试跨切片边界
+    let t = Date.parse("2026-11-30T05:00:00Z"); // 提前启用禁用 3P 规则，使 06:03:00Z 事件处于规则生效后
     const dbR = new DatabaseSync(":memory:");
     const storeR = new LedgerStore(wrapNodeSqliteAdapter(dbR), { nowFn: () => t });
     await storeR.ensureSchema(SCHEMA_SQL);
@@ -2424,6 +2435,7 @@ try {
       gemini_fen_per_weekly_pct: 100,
       third_party_fen_per_weekly_pct: 180,
     });
+    t = Date.parse("2026-11-30T10:02:30Z"); // 刻意选在 5 分钟切片 [10:00, 10:05) 正中，测试跨切片边界
 
     // 1) EXPLAIN QUERY PLAN 验证所有新预汇总查询 100% 走主键索引 SEARCH、零 SCAN（v1.7.0 含 group_id 前导键）
     const rollupPlans = [
@@ -2897,7 +2909,7 @@ try {
     await storeM.ensureSchema(SCHEMA_SQL);
 
     const verRow = await storeM.db.first("SELECT value FROM settings WHERE key = '_internal_schema_ver'");
-    assert.equal(Number(verRow?.value), 170, "迁移后 _internal_schema_ver 必须为 170");
+    assert.equal(Number(verRow?.value), 180, "迁移后 _internal_schema_ver 必须平滑直升至 180");
 
     const dashM = await storeM.getAdminDashboard(t, "default");
     assert.equal(dashM.settings.family_name, "一号生产家庭组");
@@ -3631,7 +3643,7 @@ try {
     const collectSourceFiles = (dir, out = []) => {
       if (!fs.existsSync(dir)) return out;
       for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (ent.name === "node_modules" || ent.name === "backups" || ent.name.startsWith(".")) continue;
+        if (ent.name === "node_modules" || ent.name === "backups" || ent.name === "data" || ent.name.startsWith(".")) continue;
         const full = path.join(dir, ent.name);
         if (ent.isDirectory()) collectSourceFiles(full, out);
         else if (/\.(mjs|js|html|json)$/i.test(ent.name)) out.push(full);
@@ -3754,6 +3766,1177 @@ try {
         "uninstall_windows.cmd 必须干净卸载插件目录"
       );
     }
+  });
+
+  // =========================================================================
+  // v1.8.0 专项回归与红队对抗测试（44 ~ 53）
+  // =========================================================================
+
+  // 44 (v1.8.0 #1). v170 -> v180 幂等迁移与 MODEL_PLACEHOLDER_M* 误判 3P 洗冤
+  await test("migration:v170-to-v180-placeholder-3p-exonerated", async () => {
+    let t = Date.parse("2026-12-02T09:00:00Z");
+    const db180 = new DatabaseSync(":memory:");
+    const store180 = new LedgerStore(wrapNodeSqliteAdapter(db180), { nowFn: () => t });
+    await store180.ensureSchema(SCHEMA_SQL);
+    await store180.updateSettings({
+      ledger_mode: "prepaid",
+      restrict_3p_for_members: true,
+      gemini_fen_per_weekly_pct: 100,
+      third_party_fen_per_weekly_pct: 180,
+    });
+
+    const yu = await store180.createMember({
+      name: "余",
+      initialBalanceFen: 500,
+      joinStage: "active",
+    });
+    await store180.confirmMemberRules(yu.member_token);
+
+    // 模拟回退至 v170 库态，注入「余」在 v1.5.0 客户端下被旧兜底误标为 3p 的 MODEL_PLACEHOLDER_M532 记录与误报告警
+    const sliceMs = Math.floor((t - 600_000) / 300_000) * 300_000;
+    const nowIso = new Date(t - 600_000).toISOString();
+    await store180.db.run(
+      `INSERT INTO usage_reports (id, group_id, member_id, pool_key, model_name, uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, weighted_units, request_count, slice_start_ms, event_ts_ms, settled_snapshot_id, reported_at)
+       VALUES
+         ('yu_ph_1', 'default', ?, '3p', 'MODEL_PLACEHOLDER_M532', 40000, 10000, 0, 5000, 62000, 1, ?, ?, NULL, ?),
+         ('yu_ph_2', 'default', ?, '3p', 'model_placeholder_m511', 20000, 0, 0, 2000, 28000, 1, ?, ?, NULL, ?),
+         ('yu_gem_1', 'default', ?, 'gemini', 'gemini-4-neon-xhigh', 30000, 0, 0, 3000, 42000, 1, ?, ?, NULL, ?)`,
+      [yu.id, sliceMs, t - 590_000, nowIso, yu.id, sliceMs, t - 580_000, nowIso, yu.id, sliceMs, t - 570_000, nowIso]
+    );
+    await store180.db.run(
+      `INSERT INTO usage_slice_rollups (group_id, pool_key, slice_start_ms, member_id, weighted_units, request_count, input_tokens, output_tokens, updated_at)
+       VALUES
+         ('default', '3p', ?, ?, 90000, 2, 60000, 7000, ?),
+         ('default', 'gemini', ?, ?, 42000, 1, 30000, 3000, ?)`,
+      [sliceMs, yu.id, nowIso, sliceMs, yu.id, nowIso]
+    );
+    await store180.db.run(
+      `INSERT INTO alerts (id, group_id, kind, severity, pool_key, member_id, missing_pct, title, detail, acknowledged, created_at)
+       VALUES
+         ('al_yu_rule', 'default', 'rule_violation_3p', 'critical', '3p', ?, 0, '余 误用 3P', 'MODEL_PLACEHOLDER_M532 误报', 0, ?),
+         ('al_yu_pool', 'default', 'pool_violation', 'critical', '3p', ?, 0, '成员「余」违反了仅限 Gemini 池的约定', '检测到余有 2 次 3P 调用', 0, ?)`,
+      [yu.id, nowIso, yu.id, nowIso]
+    );
+    await store180.db.run("UPDATE settings SET value = '170' WHERE key = '_internal_schema_ver'");
+
+    // 连续运行两次 ensureSchema，验证 170 -> 180 迁移 100% 幂等且不重复累加
+    await store180.ensureSchema(SCHEMA_SQL);
+    await store180.ensureSchema(SCHEMA_SQL);
+
+    const verRow = await store180.db.first("SELECT value FROM settings WHERE key = '_internal_schema_ver'");
+    assert.equal(Number(verRow?.value), 180, "迁移完成后 _internal_schema_ver 必须为 180");
+
+    const phRows = await store180.db.all("SELECT id, pool_key FROM usage_reports WHERE id IN ('yu_ph_1', 'yu_ph_2')");
+    assert.equal(phRows.length, 2);
+    assert.ok(phRows.every((r) => r.pool_key === "gemini"), "未结算 MODEL_PLACEHOLDER_* 记录必须全部归正为 gemini");
+
+    const p3Rollup = await store180.db.all("SELECT * FROM usage_slice_rollups WHERE member_id = ? AND pool_key = '3p'", [yu.id]);
+    assert.equal(p3Rollup.length, 0, "归正后该桶 3p 汇总请求归零必须删除，不得残留脏 3p 行");
+
+    const gemRollup = await store180.db.first(
+      "SELECT request_count, weighted_units, input_tokens, output_tokens FROM usage_slice_rollups WHERE member_id = ? AND pool_key = 'gemini' AND slice_start_ms = ?",
+      [yu.id, sliceMs]
+    );
+    assert.equal(Number(gemRollup.request_count), 3, "gemini 汇总必须为精确重算的 3 次（2 条归正 + 1 条原记录），严禁重复累加");
+    assert.equal(Number(gemRollup.weighted_units), 132000, "gemini 加权总和必须精确等于 62000+28000+42000");
+
+    const remainingAlerts = await store180.db.all("SELECT id FROM alerts WHERE id IN ('al_yu_rule', 'al_yu_pool')");
+    assert.equal(remainingAlerts.length, 0, "无真实 3P 消耗后，对应未确认 3P 误报告警必须自动清理");
+
+    const selfYu = await store180.getMemberSelfView(yu.id, t);
+    assert.equal(selfYu.usageRules.poolRestriction.thirdPartyViolated, false, "迁移洗冤后余的 poolViolated 必须为 false");
+    assert.equal(selfYu.balanceFen, 500, "余额必须分毫不差保持 500 分");
+  });
+
+  // 45 (v1.8.0 #2). 动态模型占位符解析与服务端权威分池覆盖（含老版本 v1.5.0 兼容）
+  await test("model-pool:dynamic-alias-and-server-override", async () => {
+    // 1) 统一安全分池与 isExplicit3pModel 矩阵一致性
+    const cases = [
+      ["", "gemini", false],
+      ["MODEL_PLACEHOLDER_M532", "gemini", false],
+      ["model_placeholder_m999", "gemini", false],
+      ["UNKNOWN_INTERNAL_ENUM_X7", "gemini", false],
+      ["Gemini 4 Neon (High)", "gemini", false],
+      ["claude-opus-5-5-high", "3p", true],
+      ["Claude Sonnet 4.5", "3p", true],
+      ["gpt-oss-120b", "3p", true],
+      ["o3-mini", "3p", true],
+      ["deepseek-r1", "3p", true],
+    ];
+    for (const [m, expectedPool, expected3p] of cases) {
+      assert.equal(engineClassifyPool(m), expectedPool, `billing-engine classifyModelPool(${m})`);
+      assert.equal(collectorClassifyPool(m), expectedPool, `collector classifyModelPool(${m})`);
+      assert.equal(engineIsExplicit3p(m), expected3p, `billing-engine isExplicit3pModel(${m})`);
+      assert.equal(collectorIsExplicit3p(m), expected3p, `collector isExplicit3pModel(${m})`);
+    }
+
+    // 2) Mock LS GetUserStatus 返回 cascadeModelConfigData.clientModelConfigs -> 客户端动态解析占位符
+    const lsServer = http.createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          userStatus: {
+            email: "alias-user@example.com",
+            userTier: { id: "google_ai_ultra", name: "Google AI Ultra" },
+            cascadeModelConfigData: {
+              clientModelConfigs: [
+                { label: "Gemini 4 Neon (High)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M532" } },
+                { displayName: "Claude Opus 5.5 (High)", model: "MODEL_PLACEHOLDER_M999" },
+              ],
+            },
+          },
+        })
+      );
+    });
+    await new Promise((r) => lsServer.listen(0, "127.0.0.1", r));
+    try {
+      const port = lsServer.address().port;
+      const status = await fetchLocalUserStatus({
+        ANTIGRAVITY_LS_ADDRESS: `http://127.0.0.1:${port}`,
+        ANTIGRAVITY_CSRF_TOKEN: "csrf-alias-test",
+      });
+      assert.equal(status.ok, true);
+      assert.equal(status.modelAliasMap["model_placeholder_m532"], "Gemini 4 Neon (High)");
+      assert.equal(status.modelAliasMap["model_placeholder_m999"], "Claude Opus 5.5 (High)");
+
+      const lineGem = JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "MODEL_PLACEHOLDER_M532",
+        created_at: "2026-12-02T09:10:00Z",
+        input_tokens: 15000,
+        output_tokens: 2000,
+      });
+      const evGem = extractNumericUsageFromLine(lineGem, "conv-alias-1", { modelAliasMap: status.modelAliasMap });
+      assert.equal(evGem.modelName, "Gemini 4 Neon (High)");
+      assert.equal(evGem.poolKey, "gemini");
+
+      const line3p = JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "MODEL_PLACEHOLDER_M999",
+        created_at: "2026-12-02T09:11:00Z",
+        input_tokens: 10000,
+        output_tokens: 1000,
+      });
+      const ev3p = extractNumericUsageFromLine(line3p, "conv-alias-1", { modelAliasMap: status.modelAliasMap });
+      assert.equal(ev3p.modelName, "Claude Opus 5.5 (High)");
+      assert.equal(ev3p.poolKey, "3p");
+
+      // 同一行不论是否命中别名表，基于 rawModelName 的事件 ID 保持幂等一致
+      const evGemRaw = extractNumericUsageFromLine(lineGem, "conv-alias-1", {});
+      assert.equal(evGem.id, evGemRaw.id, "动态别名解析不得改变事件幂等 ID");
+    } finally {
+      await new Promise((r) => lsServer.close(r));
+    }
+
+    // 3) 服务端权威重判：老版本 v1.5.0 客户端将 MODEL_PLACEHOLDER_M532 标为 poolKey: "3p" 上报 -> 服务端强纠为 gemini 且零违规
+    let t = Date.parse("2026-12-02T09:00:00Z");
+    const dbOv = new DatabaseSync(":memory:");
+    const storeOv = new LedgerStore(wrapNodeSqliteAdapter(dbOv), { nowFn: () => t });
+    await storeOv.ensureSchema(SCHEMA_SQL);
+    await storeOv.updateSettings({ restrict_3p_for_members: true });
+    const legacyMem = await storeOv.createMember({ name: "老版本成员", joinStage: "active" });
+    t += 60_000;
+    await storeOv.ingestHeartbeat(legacyMem.member_token, {
+      clientVersion: "1.5.0",
+      usageEvents: [
+        {
+          id: "legacy_ph_evt_1",
+          poolKey: "3p",
+          modelName: "MODEL_PLACEHOLDER_M532",
+          uncachedInputTokens: 30000,
+          outputTokens: 3000,
+          timestampMs: t - 5000,
+        },
+      ],
+    });
+    const storedRow = await storeOv.db.first("SELECT pool_key FROM usage_reports WHERE id = ?", [`${legacyMem.id}:legacy_ph_evt_1`]);
+    assert.equal(storedRow.pool_key, "gemini", "服务端必须覆盖老客户端误标的 3p 并以 gemini 入库");
+    const selfLegacy = await storeOv.getMemberSelfView(legacyMem.id, t);
+    assert.equal(selfLegacy.usageRules.poolRestriction.thirdPartyViolated, false, "纠偏为 gemini 后严禁触发 3P 违规");
+  });
+
+  // 46 (v1.8.0 #3). 组长专属真实组员视角预览：严格 RBAC 权限、零写库不污染在线态、全异常态 100% 同源复现
+  await test("owner-inspect:rbac-and-authentic-member-view", async () => {
+    let t = Date.parse("2026-12-02T10:00:00Z");
+    const dbIns = new DatabaseSync(":memory:");
+    const storeIns = new LedgerStore(wrapNodeSqliteAdapter(dbIns), { nowFn: () => t });
+    await storeIns.ensureSchema(SCHEMA_SQL);
+    await storeIns.updateSettings({
+      family_name: "一号家庭组",
+      ledger_mode: "prepaid",
+      gemini_fen_per_weekly_pct: 100,
+      third_party_fen_per_weekly_pct: 180,
+      pool_reserve_floor_pct: 20,
+    });
+    const d0 = await storeIns.getAdminDashboard(t);
+    const owner = d0.members.find((m) => m.role === "owner");
+
+    const yu = await storeIns.createMember({ name: "余", initialBalanceFen: 500, joinStage: "active" });
+    await storeIns.confirmMemberRules(yu.member_token); // 确认 v2
+    const bob = await storeIns.createMember({
+      name: "小明",
+      initialBalanceFen: 1000,
+      joinStage: "active",
+      boundAccountHash: engineAccountHash("bob-family@example.com"),
+      boundAccountLockedByAdmin: true,
+    });
+    const charlie = await storeIns.createMember({ name: "陈思", initialBalanceFen: 500, joinStage: "pending_join" });
+    const dave = await storeIns.createMember({ name: "老赵", initialBalanceFen: 200, joinStage: "active" });
+
+    // 让余（v1.5.0）与小明（切号暂停）各上报一次心跳，记录各自 last_seen_at
+    t += 30_000;
+    await storeIns.ingestHeartbeat(owner.memberToken, {
+      clientVersion: "1.8.0",
+      accountHash: engineAccountHash("owner@example.com"),
+      accountTier: "ultra",
+      collectionStatus: "active",
+    });
+    await storeIns.ingestHeartbeat(yu.member_token, {
+      clientVersion: "1.5.0",
+      accountHash: "",
+      collectionStatus: "active",
+    });
+    await storeIns.ingestHeartbeat(bob.member_token, {
+      clientVersion: "1.8.0",
+      accountHash: engineAccountHash("bob-personal@example.com"),
+      collectionStatus: "paused_account_mismatch",
+    });
+    await storeIns.ingestHeartbeat(charlie.member_token, {
+      clientVersion: "1.8.0",
+      accountHash: engineAccountHash("charlie@example.com"),
+      accountTier: "free",
+      collectionStatus: "pending_join",
+    });
+    await storeIns.updateMember(dave.id, { status: "paused" });
+
+    // 组长升规则至 v3（余留在 v2 -> needsRuleConfirm === true）
+    t += 60_000;
+    await storeIns.updateSettings({ restrict_3p_for_members: true });
+
+    // 1) 普通成员视图绝不暴露 inspectableMembers，且 peers 不泄露 memberId
+    const yuSelf = await storeIns.getMemberSelfView(yu.id, t);
+    assert.equal("inspectableMembers" in yuSelf, false, "普通成员绝不得返回 inspectableMembers");
+    assert.ok(yuSelf.peers.every((p) => !("id" in p)), "peers 列表严禁暴露其他成员 id");
+
+    // 2) 组长视图必须返回 inspectableMembers
+    const ownerSelf = await storeIns.getMemberSelfView(owner.id, t);
+    assert.ok(Array.isArray(ownerSelf.inspectableMembers) && ownerSelf.inspectableMembers.length === 4);
+    assert.equal(ownerSelf.inspectableMembers.find((x) => x.id === yu.id)?.needsRuleConfirm, true);
+    assert.equal(ownerSelf.inspectableMembers.find((x) => x.id === dave.id)?.status, "paused");
+
+    // 3) 权限硬拦截：普通成员 403、无效 token 401、不存在/跨组 404
+    await assert.rejects(
+      () => storeIns.getOwnerInspectedMemberView(yu.member_token, bob.id, t),
+      (e) => e instanceof HttpError && e.status === 403,
+      "普通成员调用 owner-inspect 必须严格返回 403"
+    );
+    await assert.rejects(
+      () => storeIns.getOwnerInspectedMemberView("agf_invalid_token_xyz", yu.id, t),
+      (e) => e instanceof HttpError && e.status === 401
+    );
+    await assert.rejects(
+      () => storeIns.getOwnerInspectedMemberView(owner.memberToken, "nonexistent_mem", t),
+      (e) => e instanceof HttpError && e.status === 404
+    );
+
+    // 4) 组长推进 10 分钟后预览全部 4 位组员：严格零写库，不污染双方 last_seen_at！
+    const beforeOwnerSeen = (await storeIns.db.first("SELECT last_seen_at FROM members WHERE id = ?", [owner.id])).last_seen_at;
+    const beforeYuSeen = (await storeIns.db.first("SELECT last_seen_at FROM members WHERE id = ?", [yu.id])).last_seen_at;
+    t += 600_000;
+
+    const insYu = await storeIns.getOwnerInspectedMemberView(owner.memberToken, yu.id, t);
+    assert.equal(insYu.ok, true);
+    assert.equal(insYu.member.needsRuleConfirm, true);
+    assert.equal(insYu.diagnostics.lastClientVersion, "1.5.0");
+
+    const insBob = await storeIns.getOwnerInspectedMemberView(owner.memberToken, bob.id, t);
+    assert.equal(insBob.diagnostics.collectionStatus, "paused_account_mismatch");
+
+    const insCharlie = await storeIns.getOwnerInspectedMemberView(owner.memberToken, charlie.id, t);
+    assert.equal(insCharlie.member.joinStage, "pending_join");
+
+    const insDave = await storeIns.getOwnerInspectedMemberView(owner.memberToken, dave.id, t);
+    assert.equal(insDave.member.status, "paused", "预览已暂停成员绝不得抛错，必须返回真实 paused 视图");
+
+    const afterOwnerSeen = (await storeIns.db.first("SELECT last_seen_at FROM members WHERE id = ?", [owner.id])).last_seen_at;
+    const afterYuSeen = (await storeIns.db.first("SELECT last_seen_at FROM members WHERE id = ?", [yu.id])).last_seen_at;
+    assert.equal(afterOwnerSeen, beforeOwnerSeen, "owner-inspect 绝不得修改组长 last_seen_at");
+    assert.equal(afterYuSeen, beforeYuSeen, "owner-inspect 绝不得修改被预览组员 last_seen_at");
+
+    // 5) Worker 路由 401/403/404/200 透传 + Collector 内存预览合成验证
+    const d1Shim = {
+      prepare(sql) {
+        const stmt = dbIns.prepare(sql);
+        let bound = [];
+        return {
+          bind(...args) {
+            bound = args;
+            return this;
+          },
+          async first() {
+            return stmt.get(...bound) ?? null;
+          },
+          async all() {
+            return { results: stmt.all(...bound) };
+          },
+          async run() {
+            return stmt.run(...bound);
+          },
+        };
+      },
+      async batch(stmts) {
+        const out = [];
+        for (const s of stmts) out.push(await s.run());
+        return out;
+      },
+    };
+    const workerEnv = { DB: d1Shim, ADMIN_SECRET: "unit-test-secret" };
+    const r403 = await workerHandler.fetch(
+      new Request(`https://ledger.example/api/member/owner-inspect?memberId=${encodeURIComponent(yu.id)}`, {
+        headers: { "X-Member-Token": yu.member_token },
+      }),
+      workerEnv
+    );
+    assert.equal(r403.status, 403, "Worker 必须透传 403");
+    const r200 = await workerHandler.fetch(
+      new Request(`https://ledger.example/api/member/owner-inspect?memberId=${encodeURIComponent(yu.id)}`, {
+        headers: { "X-Member-Token": owner.memberToken },
+      }),
+      workerEnv
+    );
+    assert.equal(r200.status, 200, "Worker 必须允许组长预览返回 200");
+
+    // Collector 侧边栏合成：起本地模拟云端 HTTP 服务，切入余（待确认规则对比卡）与老赵（paused 红框），确认预览态绝不落盘
+    const colDir = path.join(tmpDir, "owner-inspect-col");
+    fs.mkdirSync(colDir, { recursive: true });
+    const cfgPath = path.join(colDir, "config.json");
+    const stPath = path.join(colDir, "state.json");
+    const hOwnLocal = collectorAccountHash("owner@example.com");
+    const insMockSrv = http.createServer(async (req, res) => {
+      const u = new URL(req.url || "/", "http://127.0.0.1");
+      if (u.pathname === "/api/member/heartbeat" && req.method === "POST") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, member: ownerSelf }));
+        return;
+      }
+      if (u.pathname === "/api/member/owner-inspect" && req.method === "GET") {
+        const mid = u.searchParams.get("memberId") || "";
+        try {
+          const out = await storeIns.getOwnerInspectedMemberView(owner.memberToken, mid, t);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(out));
+        } catch (err) {
+          res.writeHead(err.status || 400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => insMockSrv.listen(0, "127.0.0.1", r));
+    try {
+      const insPort = insMockSrv.address().port;
+      const col = new MemberLedgerCollector({
+        configPath: cfgPath,
+        defaultConfigPath: path.join(PROJECT_ROOT, "member-plugin", "sidecars", "ledger", "config.default.json"),
+        statePath: stPath,
+        transcriptRoots: [],
+        fetchUserStatusImpl: async () => ({
+          ok: true,
+          loggedIn: true,
+          accountHash: hOwnLocal,
+          accountMasked: "own***@example.com",
+          accountTier: "ultra",
+          modelAliasMap: {},
+        }),
+        fetchQuotaSnapshotsImpl: async () => ({ ok: true, snapshots: [], hasSeparateArgonPool: false }),
+      });
+      col.saveConfig({ serverUrl: `http://127.0.0.1:${insPort}`, memberToken: owner.memberToken });
+      await col.syncOnce();
+
+      await col.inspectMember({ memberId: yu.id });
+      const pubYu = col.getPublicState();
+      assert.equal(pubYu.ownerInspect.active, true);
+      assert.equal(pubYu.ownerInspect.targetName, "余");
+      assert.equal(pubYu.ruleMismatch.mismatch, true, "预览待确认规则的余时必须原样合成 ruleMismatch 对比卡");
+      assert.equal(fs.readFileSync(cfgPath, "utf8").includes(yu.id), false, "预览态绝不得写入 config.json");
+
+      await col.inspectMember({ memberId: dave.id });
+      const pubDave = col.getPublicState();
+      assert.equal(pubDave.accountBlocked?.kind, "paused", "预览已暂停成员老赵必须合成 accountBlocked paused 红框");
+
+      await col.inspectMember({ memberId: "self" });
+      assert.equal(col.getPublicState().ownerInspect.active, false, "切回 self 必须立即退出预览态");
+    } finally {
+      await new Promise((r) => insMockSrv.close(r));
+    }
+  });
+
+  // 47 (v1.8.0 #4). 慢网并发入队零丢失（心跳挂起期间新入队事件严禁被旧快照覆盖）
+  await test("collector:slow-network-concurrent-enqueue-zero-loss", async () => {
+    const colDir = path.join(tmpDir, "slow-net-col");
+    const convDir = path.join(colDir, "brain", "conv-slow-1", ".system_generated", "logs");
+    fs.mkdirSync(convDir, { recursive: true });
+    const logPath = path.join(convDir, "transcript.jsonl");
+
+    const nowMs = Date.now();
+    const hAcct = collectorAccountHash("slow-user@example.com");
+    let releaseHeartbeat;
+    let heartbeatEntered;
+    const heartbeatGate = new Promise((r) => {
+      heartbeatEntered = r;
+    });
+    const heartbeatWait = new Promise((r) => {
+      releaseHeartbeat = r;
+    });
+
+    const receivedBatches = [];
+    const slowSrv = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      receivedBatches.push(payload.usageEvents || []);
+      if (receivedBatches.length === 1) {
+        heartbeatEntered(payload);
+        await heartbeatWait;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          member: {
+            name: "慢网测试",
+            role: "member",
+            joinStage: "active",
+            pricing: { ledgerMode: "board_only", ruleVersion: 1 },
+            accountLock: { boundAccountHash: hAcct, isolationMode: "per_member_lock" },
+          },
+        })
+      );
+    });
+    await new Promise((r) => slowSrv.listen(0, "127.0.0.1", r));
+    try {
+      const slowPort = slowSrv.address().port;
+      const col = new MemberLedgerCollector({
+        configPath: path.join(colDir, "config.json"),
+        defaultConfigPath: path.join(PROJECT_ROOT, "member-plugin", "sidecars", "ledger", "config.default.json"),
+        statePath: path.join(colDir, "state.json"),
+        transcriptRoots: [path.join(colDir, "brain")],
+        fetchUserStatusImpl: async () => ({
+          ok: true,
+          loggedIn: true,
+          accountHash: hAcct,
+          accountMasked: "slo***@example.com",
+          accountTier: "ultra",
+          modelAliasMap: {},
+        }),
+        fetchQuotaSnapshotsImpl: async () => ({ ok: true, snapshots: [], hasSeparateArgonPool: false }),
+      });
+      col.saveConfig({ serverUrl: `http://127.0.0.1:${slowPort}`, memberToken: "agf_slow_net_test_token_123456" });
+      const pid = col.config.profiles[0].profileId;
+      col.config.profiles[0].boundAccountHash = hAcct;
+      col.state.profileStates[pid] = {
+        collectionState: COLLECTION_STATES.ACTIVE_MATCH,
+      };
+      // 先放 1 条待传旧事件
+      col.state.pendingEvents = [
+        {
+          id: "ev_old_inflight_1",
+          profileId: pid,
+          accountHash: hAcct,
+          poolKey: "gemini",
+          modelName: "gemini-4-neon-xhigh",
+          uncachedInputTokens: 10000,
+          outputTokens: 1000,
+          timestampMs: nowMs - 20_000,
+        },
+      ];
+      // 锚定日志文件初始为空
+      fs.writeFileSync(logPath, "", "utf8");
+      col.state.fileOffsets[logPath.toLowerCase()] = 0;
+
+      // 发起慢网同步（将在 slowSrv 挂起）
+      const syncPromise = col.syncOnce();
+      const sentPayload = await heartbeatGate;
+      assert.equal(sentPayload.usageEvents.length, 1);
+      assert.equal(sentPayload.usageEvents[0].id, "ev_old_inflight_1");
+
+      // 挂起期间写入一条新对话日志并触发 tickAccountGuard 扫入队列并推进游标
+      fs.appendFileSync(
+        logPath,
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-neon-xhigh",
+          created_at: new Date(nowMs - 5000).toISOString(),
+          input_tokens: 25000,
+          output_tokens: 3000,
+        }) + "\n",
+        "utf8"
+      );
+      await col.tickAccountGuard();
+      assert.equal(col.state.pendingEvents.length, 2, "挂起期间新事件必须成功入队");
+
+      // 放行慢网心跳响应：第 1 批剔除 ev_old_inflight_1 后绝不覆盖新事件，第 2 批紧接着把 25000 token 新事件完整送达服务端（0 丢失）
+      releaseHeartbeat();
+      await syncPromise;
+
+      const allDelivered = receivedBatches.flat();
+      assert.equal(allDelivered.length, 2, "旧事件与慢网挂起期间并发扫入的新事件必须全部送达，0 丢失！");
+      assert.equal(allDelivered[0].id, "ev_old_inflight_1");
+      assert.equal(allDelivered[1].uncachedInputTokens, 25000, "挂起期间并发入队的 25000 token 新事件必须完整保留并送达");
+      assert.equal(col.state.pendingEvents.length, 0, "全部送达后队列干净清空");
+    } finally {
+      await new Promise((r) => slowSrv.close(r));
+    }
+  });
+
+  // 48 (v1.8.0 #5). 离线接管 Gemini 周池同源对齐校验：拒收个人号错位池且不授租约，对齐 ±180s 正常接管
+  await test("failover:reject-unaligned-personal-gemini-pool", async () => {
+    let t = Date.parse("2026-12-02T10:00:00Z");
+    const dbFo = new DatabaseSync(":memory:");
+    const storeFo = new LedgerStore(wrapNodeSqliteAdapter(dbFo), { nowFn: () => t });
+    await storeFo.ensureSchema(SCHEMA_SQL);
+    await storeFo.updateSettings({ quota_snapshot_authority: "owner_with_failover", ledger_mode: "prepaid" });
+
+    const d0 = await storeFo.getAdminDashboard(t);
+    const owner = d0.members.find((m) => m.role === "owner");
+    const hOwner = engineAccountHash("fo-owner@example.com");
+    const hPersonal = engineAccountHash("fo-personal@example.com");
+    const hAligned = engineAccountHash("fo-aligned@example.com");
+    const memPersonal = await storeFo.createMember({ name: "个人池成员", initialBalanceFen: 1000, joinStage: "active", boundAccountHash: hPersonal });
+    const memAligned = await storeFo.createMember({ name: "同池成员", initialBalanceFen: 1000, joinStage: "active", boundAccountHash: hAligned });
+
+    const groupResetIso = "2026-12-07T10:00:00Z";
+    await storeFo.ingestHeartbeat(owner.memberToken, {
+      clientVersion: "1.8.0",
+      accountHash: hOwner,
+      accountTier: "ultra",
+      collectionStatus: "active",
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 80.0, resetAt: groupResetIso, capturedAtMs: t }],
+    });
+
+    // 组长离线 6 分钟
+    t += 6 * 60_000;
+
+    // 个人池成员上报 resetAt 差 3 天的个人号 Gemini 快照 -> 必须拒收且不授予租约！
+    const wrongResetIso = "2026-12-04T10:00:00Z";
+    const resReject = await storeFo.ingestHeartbeat(memPersonal.member_token, {
+      clientVersion: "1.8.0",
+      accountHash: hPersonal,
+      accountTier: "ultra",
+      collectionStatus: "active",
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 60.0, resetAt: wrongResetIso, capturedAtMs: t }],
+    });
+    assert.equal(resReject.acceptedQuotaSnapshots, 0, "错位个人 Gemini 周池必须被严格拒收");
+    assert.ok(resReject.ignoredQuotaSnapshots >= 1);
+
+    const leaseAfterReject = (await storeFo.getSettings("default"))._quotaLease;
+    assert.equal(leaseAfterReject?.holderMemberId || "", "", "所有快照被拒收时严禁授予 5 分钟水位租约");
+    assert.equal(Number(leaseAfterReject?.expiresAtMs || 0), 0, "拒收时租约过期时间必须保持 0");
+    const dashAfterReject = await storeFo.getAdminDashboard(t);
+    assert.equal(dashAfterReject.pools.gemini.weekly.remainingPct, 80.0, "全组水位必须保持原 80.0% 未被污染");
+
+    // 同池成员上报 resetAt 对齐 ±120s 的合法 Gemini 快照 -> 正常接管并获得租约
+    const alignedResetIso = "2026-12-07T10:02:00Z";
+    const resAccept = await storeFo.ingestHeartbeat(memAligned.member_token, {
+      clientVersion: "1.8.0",
+      accountHash: hAligned,
+      accountTier: "ultra",
+      collectionStatus: "active",
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 78.0, resetAt: alignedResetIso, capturedAtMs: t }],
+    });
+    assert.equal(resAccept.acceptedQuotaSnapshots, 1, "resetAt 对齐 ±180s 的同池组员必须顺利接管");
+    const leaseAfterAccept = (await storeFo.getSettings("default"))._quotaLease;
+    assert.equal(leaseAfterAccept?.holderMemberId, memAligned.id, "通过校验后才授予该成员水位租约");
+    const dashAfterAccept = await storeFo.getAdminDashboard(t);
+    assert.equal(dashAfterAccept.pools.gemini.weekly.remainingPct, 78.0);
+  });
+
+  // 49 (v1.8.0 #6). 回环精确 Host / 读写 Token 鉴权 / 代理密码脱敏 / Worker 请求体边界与 XSS/URL 白名单
+  await test("security:loopback-host-token-and-proxy-redaction", async () => {
+    const rawHttp = (port, { method = "GET", reqPath = "/", headers = {}, body = "" }) =>
+      new Promise((resolve, reject) => {
+        const req = http.request({ host: "127.0.0.1", port, method, path: reqPath, headers }, (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString("utf8") }));
+        });
+        req.on("error", reject);
+        if (body) req.write(body);
+        req.end();
+      });
+
+    const spawnServer = (scriptPath, env) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [scriptPath], { env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+        let buf = "";
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            try { child.kill(); } catch {}
+            reject(new Error(`启动超时: ${scriptPath}\n${buf}`));
+          }
+        }, 10000);
+        child.stdout.on("data", (d) => {
+          buf += d.toString("utf8");
+          const line = buf.split(/\r?\n/).find((l) => l.trim().startsWith("{"));
+          if (line && !settled) {
+            try {
+              const parsed = JSON.parse(line.trim());
+              settled = true;
+              clearTimeout(timer);
+              resolve({ child, info: parsed });
+            } catch {}
+          }
+        });
+        child.stderr.on("data", (d) => { buf += d.toString("utf8"); });
+        child.once("exit", (code) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error(`进程提前退出 (${code}): ${buf}`));
+          }
+        });
+      });
+
+    const consoleDataDir = path.join(tmpDir, "sec-console-data");
+    const panelCfgDir = path.join(tmpDir, "sec-panel-data");
+    fs.mkdirSync(consoleDataDir, { recursive: true });
+    fs.mkdirSync(panelCfgDir, { recursive: true });
+
+    const { child: consoleProc, info: consoleInfo } = await spawnServer(
+      path.join(PROJECT_ROOT, "local-console", "server.mjs"),
+      { FAMILY_LEDGER_PORT: "0", FAMILY_LEDGER_DATA_DIR: consoleDataDir }
+    );
+    const { child: panelProc, info: panelInfo } = await spawnServer(
+      path.join(PROJECT_ROOT, "member-plugin", "sidecars", "ledger", "main.mjs"),
+      {
+        MEMBER_LEDGER_PORT: "0",
+        MEMBER_LEDGER_CONFIG_PATH: path.join(panelCfgDir, "config.json"),
+        MEMBER_LEDGER_STATE_PATH: path.join(panelCfgDir, "state.json"),
+        ANTIGRAVITY_SIDECAR_WEB_PORT: "",
+      }
+    );
+
+    try {
+      // 1) local-console: 非法 Host 拦截（防 DNS Rebinding）
+      const cBadHost = await rawHttp(consoleInfo.port, {
+        reqPath: "/api/health",
+        headers: { Host: "evil.rebind.attacker:18945" },
+      });
+      assert.equal(cBadHost.status, 403, "local-console 必须拒绝非法 Host");
+
+      // 2) local-console: 未带 X-Console-Token 拦截 GET /api/admin/dashboard；带 Token 放行
+      const cNoTok = await rawHttp(consoleInfo.port, {
+        reqPath: "/api/admin/dashboard",
+        headers: { Host: `127.0.0.1:${consoleInfo.port}` },
+      });
+      assert.equal(cNoTok.status, 403, "未携带 X-Console-Token 的 GET /api/admin/dashboard 必须拦截");
+
+      const cIndex = await rawHttp(consoleInfo.port, {
+        reqPath: "/",
+        headers: { Host: `127.0.0.1:${consoleInfo.port}` },
+      });
+      assert.equal(cIndex.status, 200);
+      assert.equal(cIndex.headers["x-frame-options"], "DENY");
+      const consoleTok = /meta name="console-token" content="([^"]+)"/.exec(cIndex.text)?.[1];
+      assert.ok(consoleTok && consoleTok.length >= 20);
+
+      const cWithTok = await rawHttp(consoleInfo.port, {
+        reqPath: "/api/admin/dashboard",
+        headers: { Host: `127.0.0.1:${consoleInfo.port}`, "X-Console-Token": consoleTok },
+      });
+      assert.equal(cWithTok.status, 200);
+
+      // GET /api/update/check?force=true 禁止写副作用 -> 405
+      const cGetForce = await rawHttp(consoleInfo.port, {
+        reqPath: "/api/update/check?force=true",
+        headers: { Host: `127.0.0.1:${consoleInfo.port}`, "X-Console-Token": consoleTok },
+      });
+      assert.equal(cGetForce.status, 405, "GET /api/update/check?force=true 必须返回 405");
+
+      // 更换云端 Origin 未重输 adminSecret 必须拦截
+      const cSave1 = await rawHttp(consoleInfo.port, {
+        method: "PATCH",
+        reqPath: "/api/console-config",
+        headers: {
+          Host: `127.0.0.1:${consoleInfo.port}`,
+          "X-Console-Token": consoleTok,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ mode: "local", cloudWorkerUrl: "https://one.example.com", adminSecret: "sec-1" }),
+      });
+      assert.equal(cSave1.status, 200);
+      const cOriginSwap = await rawHttp(consoleInfo.port, {
+        method: "PATCH",
+        reqPath: "/api/console-config",
+        headers: {
+          Host: `127.0.0.1:${consoleInfo.port}`,
+          "X-Console-Token": consoleTok,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ mode: "local", cloudWorkerUrl: "https://two.example.com", adminSecret: "" }),
+      });
+      assert.equal(cOriginSwap.status, 400, "更换 cloudWorkerUrl Origin 且未重输密钥必须拒绝");
+
+      // 3) standalone main.mjs: 非法 Host 拦截、未带 X-Panel-Token 拦截 GET /api/state、未知路径 404 不泄露 Token
+      const pBadHost = await rawHttp(panelInfo.port, {
+        reqPath: "/",
+        headers: { Host: "evil.rebind.attacker:18946" },
+      });
+      assert.equal(pBadHost.status, 403, "独立 main.mjs 必须拒绝非法 Host");
+
+      const pUnknown = await rawHttp(panelInfo.port, {
+        reqPath: "/arbitrary-unknown-path",
+        headers: { Host: `127.0.0.1:${panelInfo.port}` },
+      });
+      assert.equal(pUnknown.status, 404, "独立 main.mjs 未知路径必须返回 404 且绝不泄露 panel-token");
+      assert.equal(pUnknown.text.includes("panel-token"), false);
+
+      const pNoTok = await rawHttp(panelInfo.port, {
+        reqPath: "/api/state",
+        headers: { Host: `127.0.0.1:${panelInfo.port}` },
+      });
+      assert.equal(pNoTok.status, 403, "独立 main.mjs 未带 X-Panel-Token 的 GET /api/state 必须返回 403");
+
+      const pIndex = await rawHttp(panelInfo.port, {
+        reqPath: "/",
+        headers: { Host: `127.0.0.1:${panelInfo.port}` },
+      });
+      const panelTok = /meta name="panel-token" content="([^"]+)"/.exec(pIndex.text)?.[1];
+      assert.ok(panelTok && panelTok.length >= 20);
+
+      const pWithTok = await rawHttp(panelInfo.port, {
+        reqPath: "/api/state",
+        headers: { Host: `127.0.0.1:${panelInfo.port}`, "X-Panel-Token": panelTok },
+      });
+      assert.equal(pWithTok.status, 200);
+
+      const pGetForce = await rawHttp(panelInfo.port, {
+        reqPath: "/api/update/check?force=true",
+        headers: { Host: `127.0.0.1:${panelInfo.port}`, "X-Panel-Token": panelTok },
+      });
+      assert.equal(pGetForce.status, 405);
+    } finally {
+      try { consoleProc.kill(); } catch {}
+      try { panelProc.kill(); } catch {}
+    }
+
+    // 4) proxyUrl 密码脱敏与保存脱敏串不破坏原密码
+    assert.equal(redactProxyUrl("http://alice:s3cr3t@127.0.0.1:7897"), "http://alice:***@127.0.0.1:7897");
+    const proxyColDir = path.join(tmpDir, "proxy-redact-col");
+    fs.mkdirSync(proxyColDir, { recursive: true });
+    const proxyCol = new MemberLedgerCollector({
+      configPath: path.join(proxyColDir, "config.json"),
+      statePath: path.join(proxyColDir, "state.json"),
+      transcriptRoots: [],
+    });
+    proxyCol.saveConfig({ proxyUrl: "http://alice:s3cr3t@127.0.0.1:7897" });
+    const shownProxy = proxyCol.getPublicState().config.proxyUrl;
+    assert.equal(shownProxy.includes("s3cr3t"), false, "getPublicState 不得泄露代理明文密码");
+    assert.ok(shownProxy.includes("***"));
+    proxyCol.saveConfig({ proxyUrl: shownProxy });
+    assert.ok(proxyCol.config.proxyUrl.includes("s3cr3t"), "回传脱敏代理串保存时必须保留真实密码");
+
+    // 5) 更新链接白名单 & app.js fmtTime 防 XSS 验证
+    assert.equal(
+      sanitizeGithubUpdateUrl("javascript:alert(1)"),
+      "https://github.com/Curelove/agy-family-ledger/releases"
+    );
+    assert.equal(
+      sanitizeGithubUpdateUrl("https://evil.example.com/fake.zip", ""),
+      ""
+    );
+    assert.equal(
+      sanitizeGithubUpdateUrl("https://objects.githubusercontent.com/github-production-release-asset/foo.zip", ""),
+      "https://objects.githubusercontent.com/github-production-release-asset/foo.zip"
+    );
+    const appJsSrc = fs.readFileSync(path.join(PROJECT_ROOT, "local-console", "public", "app.js"), "utf8");
+    const fmtFnMatch = /function fmtTime\(iso\) \{[\s\S]*?\n\}/.exec(appJsSrc);
+    assert.ok(fmtFnMatch, "app.js 必须定义 fmtTime");
+    const fmtTimeFn = new Function(`${fmtFnMatch[0]}; return fmtTime;`)();
+    assert.equal(fmtTimeFn("<img src=x onerror=alert(1)>"), "--", "fmtTime 遇到非法 HTML 字符串必须固定返回 --");
+
+    // 6) Worker：未知路由 404 不触发 D1 ensureSchema、缺凭证头 401 在读体前拦截、超 512 KB Body 返回 413
+    let dbTouched = false;
+    const trapDb = {
+      prepare() {
+        dbTouched = true;
+        throw new Error("should not touch D1");
+      },
+      batch() {
+        dbTouched = true;
+        throw new Error("should not touch D1");
+      },
+    };
+    const w404 = await workerHandler.fetch(new Request("https://ledger.example/does-not-exist"), { DB: trapDb, ADMIN_SECRET: "sec" });
+    assert.equal(w404.status, 404);
+    assert.equal(dbTouched, false, "未知路由 404 严禁触发 D1 ensureSchema");
+
+    const w401 = await workerHandler.fetch(
+      new Request("https://ledger.example/api/admin/settings", { method: "PATCH", body: "not-even-json" }),
+      { DB: trapDb, ADMIN_SECRET: "sec" }
+    );
+    assert.equal(w401.status, 401);
+    assert.equal(dbTouched, false, "无 X-Admin-Secret 必须在读体和查库前直接 401");
+
+    const bigBody = JSON.stringify({ pad: "x".repeat(600 * 1024) });
+    const w413 = await workerHandler.fetch(
+      new Request("https://ledger.example/api/admin/settings", {
+        method: "PATCH",
+        headers: { "X-Admin-Secret": "sec", "Content-Type": "application/json" },
+        body: bigBody,
+      }),
+      { DB: trapDb, ADMIN_SECRET: "sec" }
+    );
+    assert.equal(w413.status, 413, "超过 512 KB 请求体必须返回 413");
+  });
+
+  // 50 (v1.8.0 #7). 待入组单次锚定 + 旁观组编辑队列隔离 + 切离通知零新号泄露
+  await test("pending-join:single-anchor-and-bystander-queue-isolation", async () => {
+    const colDir = path.join(tmpDir, "pj-iso-col");
+    const convDir = path.join(colDir, "brain", "conv-pj-1", ".system_generated", "logs");
+    fs.mkdirSync(convDir, { recursive: true });
+    const logPath = path.join(convDir, "transcript.jsonl");
+    fs.writeFileSync(logPath, "line1\n", "utf8");
+
+    let currentTier = "free";
+    let cloudJoinStage = "pending_join";
+    let currentEmail = "pj-user@example.com";
+    const hUser = collectorAccountHash(currentEmail);
+    const sentBodies = [];
+
+    const pjSrv = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      sentBodies.push({ url: req.url, body });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          member: {
+            name: "待入组成员",
+            role: "member",
+            joinStage: cloudJoinStage,
+            pricing: { ledgerMode: "board_only", ruleVersion: 1 },
+            accountLock: { boundAccountHash: hUser, isolationMode: "per_member_lock" },
+          },
+        })
+      );
+    });
+    await new Promise((r) => pjSrv.listen(0, "127.0.0.1", r));
+    try {
+      const pjPort = pjSrv.address().port;
+      const col = new MemberLedgerCollector({
+        configPath: path.join(colDir, "config.json"),
+        defaultConfigPath: path.join(PROJECT_ROOT, "member-plugin", "sidecars", "ledger", "config.default.json"),
+        statePath: path.join(colDir, "state.json"),
+        transcriptRoots: [path.join(colDir, "brain")],
+        fetchUserStatusImpl: async () => ({
+          ok: true,
+          loggedIn: true,
+          accountHash: collectorAccountHash(currentEmail),
+          accountMasked: maskEmailForLocalDisplay(currentEmail),
+          accountTier: currentTier,
+          modelAliasMap: {},
+        }),
+        fetchQuotaSnapshotsImpl: async () => ({ ok: true, snapshots: [], hasSeparateArgonPool: false }),
+      });
+
+      // 创建待入组档案 A
+      const inviteA = buildInviteCode({
+        serverUrl: `http://127.0.0.1:${pjPort}`,
+        memberToken: "agf_pending_group_a_token_123456",
+        joinStage: "pending_join",
+      });
+      const profA = col.addOrUpdateProfile({ inviteCode: inviteA }, { selectNew: true });
+      await col.syncOnce();
+      assert.equal(col.state.profileStates[profA.profileId].collectionState, COLLECTION_STATES.PENDING_JOIN);
+
+      // 模拟档位跃升 free -> ultra，但云端仍返回 pending_join：
+      // 1) 本地仅标记 joinCandidateReady 触发一次同步，绝不提前切到 ACTIVE_MATCH！
+      currentTier = "ultra";
+      await col.tickAccountGuard();
+      assert.equal(col.state.profileStates[profA.profileId].collectionState, COLLECTION_STATES.PENDING_JOIN, "云端未转正前本地绝不得提前改为 ACTIVE_MATCH");
+
+      // 2) 云端确认转正 joinStage = "active" -> 唯一一次锚定并进入 ACTIVE_MATCH
+      cloudJoinStage = "active";
+      await col.syncOnce();
+      assert.equal(col.state.profileStates[profA.profileId].collectionState, COLLECTION_STATES.ACTIVE_MATCH);
+
+      // 放入 1 条活跃采集组 A 的待传事件，记录当前 fileOffsets
+      col.state.pendingEvents.push({
+        id: "active_a_evt_1",
+        profileId: profA.profileId,
+        accountHash: hUser,
+        poolKey: "gemini",
+        modelName: "gemini-4-neon-xhigh",
+        uncachedInputTokens: 12000,
+        outputTokens: 1500,
+        timestampMs: Date.now(),
+      });
+      fs.appendFileSync(logPath, "unscanned-new-turn\n", "utf8");
+      const offsetBeforeBystander = col.state.fileOffsets[logPath.toLowerCase()];
+
+      // 添加、编辑并删除旁观档案 B（非当前活跃采集组） -> 严禁清空 A 的队列或推进全局游标！
+      const inviteB = buildInviteCode({
+        serverUrl: `http://127.0.0.1:${pjPort}`,
+        memberToken: "agf_bystander_group_b_token_999999",
+      });
+      const profB = col.addOrUpdateProfile({ inviteCode: inviteB }, { selectNew: true });
+      assert.equal(col.state.pendingEvents.some((e) => e.id === "active_a_evt_1"), true, "添加旁观档案严禁清空活跃组 A 的待传队列");
+      assert.equal(col.state.fileOffsets[logPath.toLowerCase()], offsetBeforeBystander, "添加旁观档案严禁快进全局游标");
+
+      col.saveConfig({ proxyUrl: "http://127.0.0.1:7897" });
+      assert.equal(col.state.pendingEvents.some((e) => e.id === "active_a_evt_1"), true, "保存旁观档案配置严禁清空活跃组 A 队列");
+
+      col.removeProfile(profB.profileId);
+      assert.equal(col.state.pendingEvents.some((e) => e.id === "active_a_evt_1"), true, "删除旁观档案严禁清空活跃组 A 队列");
+
+      // 3) 切到另一个个人账号，向旧组 A 发送切离暂停通知 -> accountHash 与 accountTier 必须为 ""（零新号泄露）
+      sentBodies.length = 0;
+      currentEmail = "secret-new-personal@example.com";
+      currentTier = "pro";
+      await col.syncOnce();
+      const transitionCall = sentBodies.find((c) => c.body?.collectionStatus === "paused_account_mismatch");
+      assert.ok(transitionCall, "切号后必须向旧组发送切离暂停通知");
+      assert.equal(transitionCall.body.accountHash, "", "切离通知严禁向旧组泄露刚切入的新账号指纹");
+      assert.equal(transitionCall.body.accountTier, "", "切离通知严禁向旧组泄露刚切入的新账号档位");
+    } finally {
+      await new Promise((r) => pjSrv.close(r));
+    }
+  });
+
+  // 51 (v1.8.0 #8). 服务端权威时钟防抖窗 + confirmedResetFloorMs 单调不退化 + 结算上界 + 显式 0 单价全链路保留
+  await test("billing:server-clock-pending-reset-event-upper-bound-and-zero-price", async () => {
+    let t = Date.parse("2026-12-02T10:00:00Z");
+    const dbClk = new DatabaseSync(":memory:");
+    const storeClk = new LedgerStore(wrapNodeSqliteAdapter(dbClk), { nowFn: () => t });
+    await storeClk.ensureSchema(SCHEMA_SQL);
+    await storeClk.updateSettings({
+      ledger_mode: "prepaid",
+      gemini_fen_per_weekly_pct: 0,
+      third_party_fen_per_weekly_pct: 0,
+    });
+
+    // 1) 显式 0 单价全链路保留
+    const s0 = await storeClk.getSettings("default");
+    assert.equal(s0.gemini_fen_per_weekly_pct, 0, "显式 0 单价必须保留，严禁被 || 改成默认正价");
+    assert.equal(s0.third_party_fen_per_weekly_pct, 0);
+    assert.ok(formatPricingRuleSummary(s0).includes("¥0.00"), "规则摘要必须忠实显示 ¥0.00");
+    const zeroInvite = buildInviteCode({
+      serverUrl: "https://zero.example",
+      memberToken: "agf_zero_price_token_1234567890",
+      ledgerMode: "prepaid",
+      geminiFenPerWeeklyPct: 0,
+      thirdPartyFenPerWeeklyPct: 0,
+    });
+    const parsedZero = parseInviteCode(zeroInvite);
+    assert.equal(parsedZero.agreedRules.geminiFenPerWeeklyPct, 0, "parseInviteCode 必须保留显式 0 单价");
+    assert.equal(parsedZero.agreedRules.thirdPartyFenPerWeeklyPct, 0);
+
+    const d0 = await storeClk.getAdminDashboard(t);
+    const owner = d0.members.find((m) => m.role === "owner");
+    const mem = await storeClk.createMember({ name: "零价成员", initialBalanceFen: 500, joinStage: "active" });
+    await storeClk.confirmMemberRules(mem.member_token);
+    const hOwner = engineAccountHash("clk-owner@example.com");
+
+    // 2) 建立基线快照后，单次心跳塞入两条间隔 8 分钟的伪造 capturedAtMs 快照 -> 服务端时钟防抖必须拦截，不能绕过 6.5m 窗
+    const baseReset = "2026-12-06T10:00:00Z";
+    const earlyReset = "2026-12-09T10:00:00Z";
+    await storeClk.ingestHeartbeat(owner.memberToken, {
+      clientVersion: "1.8.0",
+      accountHash: hOwner,
+      accountTier: "ultra",
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 80.0, resetAt: baseReset, capturedAtMs: t }],
+    });
+    t += 60_000;
+    await storeClk.ingestHeartbeat(owner.memberToken, {
+      clientVersion: "1.8.0",
+      accountHash: hOwner,
+      accountTier: "ultra",
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 98.0, resetAt: earlyReset, capturedAtMs: t - 480_000 },
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 97.0, resetAt: earlyReset, capturedAtMs: t },
+      ],
+    });
+    const dashSingleReq = await storeClk.getAdminDashboard(t);
+    assert.equal(dashSingleReq.pools.gemini.weekly.resetAt, baseReset, "单次心跳多条快照严禁绕过服务端 6.5 分钟观察窗");
+
+    // 3) 同一 confirmedOwnerHash 下 > 30 小时后，旧周期过期副本依然被单调守卫拦截（不再 24h 过期失效）
+    t += 30 * 3600 * 1000;
+    const staleOldReset = "2026-12-05T10:00:00Z";
+    const resStale = await storeClk.ingestHeartbeat(owner.memberToken, {
+      clientVersion: "1.8.0",
+      accountHash: hOwner,
+      accountTier: "ultra",
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 40.0, resetAt: staleOldReset, capturedAtMs: t }],
+    });
+    assert.equal(resStale.acceptedQuotaSnapshots, 0, "同一组长下超过 24h 后 confirmedResetFloorMs 仍须单调拦截旧周期回滚");
+
+    // 4) settleWeeklyDrop 逐事件时间上界：同 5 分钟切片内晚于 capturedAtMs + 5000 的事件不得混入上一次结算
+    const sliceBase = Math.floor(t / 300_000) * 300_000 + 300_000;
+    t = sliceBase + 30_000; // 切片内 +30s
+    await storeClk.ingestHeartbeat(mem.member_token, {
+      usageEvents: [
+        { id: "ev_before_cap", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 60000, outputTokens: 10000, timestampMs: sliceBase + 20_000 },
+        { id: "ev_after_cap", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 60000, outputTokens: 10000, timestampMs: sliceBase + 60_000 },
+      ],
+    });
+    // 快照采于 sliceBase + 30_000，ev_after_cap 在 +60_000 (> capturedAtMs + 5000)
+    await storeClk.ingestHeartbeat(owner.memberToken, {
+      clientVersion: "1.8.0",
+      accountHash: hOwner,
+      accountTier: "ultra",
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 78.0, resetAt: baseReset, capturedAtMs: sliceBase + 30_000 }],
+    });
+    const evBeforeRow = await storeClk.db.first("SELECT settled_snapshot_id FROM usage_reports WHERE id = ?", [`${mem.id}:ev_before_cap`]);
+    const evAfterRow = await storeClk.db.first("SELECT settled_snapshot_id FROM usage_reports WHERE id = ?", [`${mem.id}:ev_after_cap`]);
+    assert.ok(Number(evBeforeRow.settled_snapshot_id) > 0, "早于快照采集时刻的事件必须被结算");
+    assert.equal(evAfterRow.settled_snapshot_id, null, "同切片内晚于 capturedAtMs + 5000 的事件严禁混入前一次结算");
+
+    // 零单价扣费断言：虽然分摊了 2% 消耗，但余额保持 500 分不变
+    const selfZero = await storeClk.getMemberSelfView(mem.id, t);
+    assert.equal(selfZero.balanceFen, 500, "显式 0 单价分摊扣费必须严格为 0 分");
+  });
+
+  // 52 (v1.8.0 #9). 禁用 3P 规则生效时间界（不追判历史）与无 3P 快照时 24h 兜底窗
+  await test("billing:restrict-3p-effective-start-and-no-snapshot-24h-window", async () => {
+    let t = Date.parse("2026-12-01T10:00:00Z");
+    const db3p = new DatabaseSync(":memory:");
+    const store3p = new LedgerStore(wrapNodeSqliteAdapter(db3p), { nowFn: () => t });
+    await store3p.ensureSchema(SCHEMA_SQL);
+    const mem = await store3p.createMember({ name: "历史合法成员", joinStage: "active" });
+
+    // T0：此时尚未开启禁用 3P，成员合法调用 Claude 3P
+    await store3p.ingestHeartbeat(mem.member_token, {
+      usageEvents: [
+        { id: "pre_ban_3p", modelName: "claude-opus-5-5-high", uncachedInputTokens: 20000, outputTokens: 2000, timestampMs: t },
+      ],
+    });
+
+    // T0 + 10 分钟：组长开启禁用 3P -> 不得事后追判 10 分钟前的合法调用！
+    t += 10 * 60_000;
+    await store3p.updateSettings({ restrict_3p_for_members: true });
+    const selfAfterBan = await store3p.getMemberSelfView(mem.id, t + 1000);
+    assert.equal(selfAfterBan.usageRules.poolRestriction.thirdPartyViolated, false, "开启禁用 3P 前的历史合法调用绝不得事后追判违规");
+
+    // T0 + 20 分钟：成员再次调用 3P -> 必须立即判定违规
+    t += 10 * 60_000;
+    await store3p.ingestHeartbeat(mem.member_token, {
+      usageEvents: [
+        { id: "post_ban_3p", modelName: "claude-opus-5-5-high", uncachedInputTokens: 20000, outputTokens: 2000, timestampMs: t },
+      ],
+    });
+    const selfAfterPostBan = await store3p.getMemberSelfView(mem.id, t + 1000);
+    assert.equal(selfAfterPostBan.usageRules.poolRestriction.thirdPartyViolated, true, "开启禁用 3P 后的新调用必须精准触发违规");
+
+    // 无 3P 周快照时推进 48 小时 -> 超出 24h 兜底窗不再误报旧记录
+    t += 48 * 3600 * 1000;
+    const self48hLater = await store3p.getMemberSelfView(mem.id, t);
+    assert.equal(self48hLater.usageRules.poolRestriction.thirdPartyViolated, false, "无 3P 周快照时仅统计最近 24h，48h 前记录不得继续误报");
+  });
+
+  // 53 (v1.8.0 #10). 打包脚本安全边界（保留无关文件、拦危险路径、白名单拒符号链接）与更新器 SemVer/缓存加固
+  await test("packaging:safe-out-dir-preserves-unrelated-files-and-rejects-symlinks", async () => {
+    // 1) 危险输出路径拦截
+    assert.throws(() => validateOutDir(path.parse(PROJECT_ROOT).root, PROJECT_ROOT), /根目录/);
+    assert.throws(() => validateOutDir(PROJECT_ROOT, PROJECT_ROOT), /项目根目录/);
+    assert.throws(() => validateOutDir(path.dirname(PROJECT_ROOT), PROJECT_ROOT), /上级目录/);
+    assert.throws(() => validateOutDir(os.homedir(), PROJECT_ROOT), /用户主目录/);
+
+    // 2) 安全输出目录内的无关文件必须原样保留不被删除
+    const safeOut = path.join(tmpDir, "safe-dist-keep");
+    fs.mkdirSync(safeOut, { recursive: true });
+    const sentinelFile = path.join(safeOut, "unrelated_keep.txt");
+    fs.writeFileSync(sentinelFile, "DO_NOT_DELETE_ME", "utf8");
+    const built = buildReleasePackage({ outDir: safeOut });
+    assert.equal(fs.readFileSync(sentinelFile, "utf8"), "DO_NOT_DELETE_ME", "buildReleasePackage 绝不得删掉输出目录中的无关文件");
+    assert.ok(fs.existsSync(built.zipFilePath));
+    assert.ok(fs.existsSync(built.sumsPath));
+
+    // 3) copyCleanPlugin 白名单忽略额外敏感文件，并严拒符号链接
+    const fakePluginSrc = path.join(tmpDir, "fake-plugin-src");
+    copyCleanPlugin(path.join(PROJECT_ROOT, "member-plugin"), fakePluginSrc);
+    fs.writeFileSync(path.join(fakePluginSrc, "extra_secret.json"), '{"token":"secret"}', "utf8");
+    const cleanDst = path.join(tmpDir, "fake-plugin-clean-dst");
+    copyCleanPlugin(fakePluginSrc, cleanDst);
+    assert.equal(fs.existsSync(path.join(cleanDst, "extra_secret.json")), false, "白名单复制必须忽略非白名单额外文件");
+
+    const symTarget = path.join(tmpDir, "sym-target-dir");
+    fs.mkdirSync(symTarget, { recursive: true });
+    const symPath = path.join(fakePluginSrc, "evil_link");
+    let createdLink = false;
+    try {
+      fs.symlinkSync(symTarget, symPath, process.platform === "win32" ? "junction" : "dir");
+      createdLink = true;
+    } catch {}
+    if (createdLink) {
+      assert.throws(
+        () => copyCleanPlugin(fakePluginSrc, path.join(tmpDir, "fake-plugin-sym-dst")),
+        /符号链接/,
+        "源目录出现符号链接/junction 必须立即拦截拒绝打包"
+      );
+    }
+
+    // 4) UpdateService: SemVer 预发布数字排序 + 拒绝未来时间戳与旧仓库缓存
+    assert.equal(compareSemver("1.8.0-rc.10", "1.8.0-rc.2"), 1, "SemVer 预发布数字标识 rc.10 必须大于 rc.2");
+    assert.equal(compareSemver("1.8.0", "1.8.0-rc.10"), 1);
+
+    const updCachePath = path.join(tmpDir, "upd-hardening-cache.json");
+    let fetchCount = 0;
+    const updSvc = new UpdateService({
+      cachePath: updCachePath,
+      pluginRoot: path.join(PROJECT_ROOT, "member-plugin"),
+      fetchJsonImpl: async () => {
+        fetchCount++;
+        return {
+          tag_name: "v1.9.0",
+          name: "v1.9.0",
+          html_url: "https://evil.attacker.example/phish",
+          published_at: "2026-12-03T00:00:00Z",
+          body: "release notes",
+          assets: [{ name: "a.zip", size: 123, browser_download_url: "https://evil.attacker.example/a.zip" }],
+        };
+      },
+    });
+    // 写入未来时间戳缓存 -> checkForUpdates 必须判定失效并重新拉取
+    fs.writeFileSync(
+      updCachePath,
+      JSON.stringify({
+        ok: true,
+        latestVersion: "1.9.9",
+        repoUrl: "https://github.com/Curelove/agy-family-ledger",
+        checkedAt: Date.now() + 3600_000,
+      }),
+      "utf8"
+    );
+    const resUpd = await updSvc.checkForUpdates({ force: false });
+    assert.equal(fetchCount, 1, "未来时间戳缓存必须判定无效并重新拉取");
+    assert.equal(resUpd.releaseUrl, "https://github.com/Curelove/agy-family-ledger/releases", "非 GitHub releaseUrl 必须回退官方地址");
+    assert.equal(resUpd.zipDownloadUrl, "", "非 GitHub/objects.githubusercontent.com ZIP 下载链接必须过滤为空");
+
+    // 写入不同 repoUrl 缓存 -> getCachedResult 必须返回 null
+    fs.writeFileSync(
+      updCachePath,
+      JSON.stringify({
+        ok: true,
+        latestVersion: "2.0.0",
+        repoUrl: "https://github.com/other/repo",
+        checkedAt: Date.now() - 1000,
+      }),
+      "utf8"
+    );
+    assert.equal(updSvc.getCachedResult(), null, "不同 repoUrl 的旧缓存必须被忽略");
   });
 
   console.log(`\nALL E2E TESTS PASSED (${passed}/${passed})`);

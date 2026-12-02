@@ -1,5 +1,5 @@
 /**
- * Antigravity 家庭组共享额度看板 · 核心纯函数计算引擎 (v1.7.0)
+ * Antigravity 家庭组共享额度看板 · 核心纯函数计算引擎 (v1.8.0)
  *
  * 设计原则：
  * 1. 所有金额使用整数「分」（100 分 = 1.00 元），避免浮点精度误差。
@@ -227,23 +227,39 @@ export function resolveEffectiveMemberStatus(
 }
 
 /**
+ * 判断模型名是否明确命中第三方 3P 池特征（Claude / OpenAI / GPT / DeepSeek / Qwen / Llama / Mistral 等）
+ */
+export function isExplicit3pModel(modelName = "") {
+  const s = String(modelName || "").trim().toLowerCase();
+  if (!s) return false;
+  return /claude|opus|sonnet|haiku|anthropic|gpt[-_]?oss|gpt|openai|(?:^|[^a-z0-9])(o1|o3|o4)(?:$|[^a-z0-9])|deepseek|qwen|llama|mistral|^3p/.test(
+    s
+  );
+}
+
+/**
  * 归一化模型名称所属池子：'gemini' | '3p'
+ * - 空字符串、未解析的 MODEL_PLACEHOLDER_* 内部代号或命中 Gemini/Gemma/Neon/Carbon/Hydrogen/Argon/Flash/Orchestrator -> 'gemini'
+ * - 明确命中第三方特征（isExplicit3pModel） -> '3p'
+ * - 其他未知内部枚举默认归入 'gemini'，避免 Antigravity 新增内部代号时误触发普通成员「误用 3P」冤案
  */
 export function classifyModelPool(modelName = "") {
   const s = String(modelName || "").trim().toLowerCase();
   if (!s) return "gemini";
+  if (s.startsWith("model_placeholder_")) return "gemini";
   if (/gemini|gemma|(?:^|[^a-z0-9])(neon|carbon|hydrogen|argon|flash|orchestrator)(?:$|[^a-z0-9])/.test(s)) {
     return "gemini";
   }
-  if (
-    /claude|opus|sonnet|haiku|anthropic|gpt[-_]?oss|gpt|openai|(?:^|[^a-z0-9])(o1|o3|o4)(?:$|[^a-z0-9])|deepseek|qwen|llama|mistral|^3p/.test(
-      s
-    )
-  ) {
+  if (isExplicit3pModel(s)) {
     return "3p";
   }
-  // 未知的非 Gemini 命名模型默认归入第三方 3P 池，避免新第三方模型漏归类
-  return "3p";
+  return "gemini";
+}
+
+function nonNegNumOrDefault(val, defVal) {
+  if (val === "" || val === null || val === undefined) return defVal;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : defVal;
 }
 
 /**
@@ -471,12 +487,12 @@ export function formatPricingRuleSummary(settings = DEFAULT_SETTINGS) {
   if (s.ledger_mode !== "prepaid") {
     base = convSummary ? "纯看板模式" : "纯看板模式（仅统计用量占比，不计费用）";
   } else if (s.pricing_mode === "weighted_units") {
-    const gm = ((Number(s.gemini_fen_per_million_units) || 80) / 100).toFixed(2);
-    const pm = ((Number(s.third_party_fen_per_million_units) || 200) / 100).toFixed(2);
+    const gm = (nonNegNumOrDefault(s.gemini_fen_per_million_units, 80) / 100).toFixed(2);
+    const pm = (nonNegNumOrDefault(s.third_party_fen_per_million_units, 200) / 100).toFixed(2);
     base = `按量记账模式（按等效单位：Gemini ¥${gm}/百万，3P ¥${pm}/百万）`;
   } else {
-    const gYuan = ((Number(s.gemini_fen_per_weekly_pct) || 100) / 100).toFixed(2);
-    const pYuan = ((Number(s.third_party_fen_per_weekly_pct) || 180) / 100).toFixed(2);
+    const gYuan = (nonNegNumOrDefault(s.gemini_fen_per_weekly_pct, 100) / 100).toFixed(2);
+    const pYuan = (nonNegNumOrDefault(s.third_party_fen_per_weekly_pct, 180) / 100).toFixed(2);
     base = `按量记账模式（Gemini ¥${gYuan}/1%，Claude 3P ¥${pYuan}/1%）`;
   }
   return convSummary ? `${base}｜约定：${convSummary}` : base;
@@ -605,12 +621,12 @@ export function allocateSliceUsage({
   const totalUnits = active.reduce((sum, m) => sum + m.weightedUnits, 0);
   const unitPricePct =
     poolKey === "3p"
-      ? Number(cfg.third_party_fen_per_weekly_pct) || 180
-      : Number(cfg.gemini_fen_per_weekly_pct) || 100;
+      ? nonNegNumOrDefault(cfg.third_party_fen_per_weekly_pct, 180)
+      : nonNegNumOrDefault(cfg.gemini_fen_per_weekly_pct, 100);
   const unitPriceMillion =
     poolKey === "3p"
-      ? Number(cfg.third_party_fen_per_million_units) || 200
-      : Number(cfg.gemini_fen_per_million_units) || 80;
+      ? nonNegNumOrDefault(cfg.third_party_fen_per_million_units, 200)
+      : nonNegNumOrDefault(cfg.gemini_fen_per_million_units, 80);
   const expectedUnitsPerPct = resolveExpectedUnitsPerPct(poolKey, cfg, effectivePlanTier);
 
   if (drop > 0 && totalUnits <= 0) {

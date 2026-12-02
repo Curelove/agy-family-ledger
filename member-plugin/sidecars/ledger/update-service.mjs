@@ -56,6 +56,23 @@ function parseSemverParts(v) {
   };
 }
 
+export function sanitizeGithubUpdateUrl(rawUrl, fallbackUrl = `${DEFAULT_REPO_URL}/releases`) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return fallbackUrl;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "https:") return fallbackUrl;
+    if (u.username || u.password) return fallbackUrl;
+    const host = u.hostname.toLowerCase();
+    if (host !== "github.com" && host !== "objects.githubusercontent.com") {
+      return fallbackUrl;
+    }
+    return u.toString();
+  } catch {
+    return fallbackUrl;
+  }
+}
+
 export function compareSemver(a, b) {
   const pa = parseSemverParts(a);
   const pb = parseSemverParts(b);
@@ -66,7 +83,28 @@ export function compareSemver(a, b) {
   if (!pa.pre && pb.pre) return 1;
   if (pa.pre && !pb.pre) return -1;
   if (pa.pre === pb.pre) return 0;
-  return pa.pre > pb.pre ? 1 : -1;
+  const aParts = pa.pre.split(".");
+  const bParts = pb.pre.split(".");
+  const len = Math.max(aParts.length, bParts.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= aParts.length) return -1;
+    if (i >= bParts.length) return 1;
+    const ai = aParts[i];
+    const bi = bParts[i];
+    if (ai === bi) continue;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) {
+      const na = Number(ai);
+      const nb = Number(bi);
+      if (na !== nb) return na > nb ? 1 : -1;
+    } else if (aNum !== bNum) {
+      return aNum ? -1 : 1;
+    } else {
+      return ai > bi ? 1 : -1;
+    }
+  }
+  return 0;
 }
 
 export function decodeHtmlEntities(str) {
@@ -315,7 +353,11 @@ export async function httpsGetText(url, { proxyUrl = "", timeoutMs = 7000, heade
     }
 
     if ([301, 302, 307, 308].includes(resp.statusCode) && resp.headers?.location) {
-      curUrl = new URL(resp.headers.location, curUrl).toString();
+      const nextUrl = new URL(resp.headers.location, curUrl);
+      if (nextUrl.protocol !== "https:") {
+        throw new Error("拒绝非 HTTPS 重定向目标");
+      }
+      curUrl = nextUrl.toString();
       continue;
     }
 
@@ -344,10 +386,11 @@ function parseSingleAtomEntry(entryXml, fallbackRepoUrl) {
   const idMatch = /<id\b[^>]*>([\s\S]*?)<\/id>/i.exec(entryXml);
 
   const rawHref = linkMatch?.[1] ? decodeHtmlEntities(linkMatch[1].trim()) : "";
-  let releaseUrl = `${fallbackRepoUrl}/releases`;
+  const fallbackReleases = sanitizeGithubUpdateUrl(`${fallbackRepoUrl}/releases`);
+  let releaseUrl = fallbackReleases;
   if (rawHref) {
     try {
-      releaseUrl = new URL(rawHref, fallbackRepoUrl).toString();
+      releaseUrl = sanitizeGithubUpdateUrl(new URL(rawHref, fallbackRepoUrl).toString(), fallbackReleases);
     } catch {}
   }
 
@@ -505,15 +548,24 @@ export class UpdateService {
     const meta = this.getPluginMeta();
     const cached = this._readCacheFile();
     if (!cached || !cached.latestVersion) return null;
+    const cachedRepoUrl = String(cached.repoUrl || "").replace(/\.git$/i, "").replace(/\/+$/, "");
+    if (cachedRepoUrl && cachedRepoUrl !== meta.repoUrl) {
+      return null;
+    }
     const updateAvailable = compareSemver(cached.latestVersion, meta.version) > 0;
     const cleanSnippet = cached.bodySnippet ? decodeHtmlEntities(cached.bodySnippet) : "";
+    const safeReleasesUrl = sanitizeGithubUpdateUrl(meta.releasesUrl);
+    const safeReleaseUrl = sanitizeGithubUpdateUrl(cached.releaseUrl, safeReleasesUrl);
+    const safeZipUrl = cached.zipDownloadUrl ? sanitizeGithubUpdateUrl(cached.zipDownloadUrl, "") : "";
     return this._withNotificationState({
       ...cached,
       bodySnippet: cleanSnippet,
       currentVersion: meta.version,
       updateAvailable,
-      repoUrl: meta.repoUrl,
-      releasesUrl: meta.releasesUrl,
+      releaseUrl: safeReleaseUrl,
+      zipDownloadUrl: safeZipUrl,
+      repoUrl: cachedRepoUrl || meta.repoUrl,
+      releasesUrl: safeReleasesUrl,
       fromCache: true,
     });
   }
@@ -550,10 +602,12 @@ export class UpdateService {
     const meta = this.getPluginMeta();
     if (!force) {
       const cached = this.getCachedResult();
+      const ageMs = cached?.checkedAt ? Date.now() - Number(cached.checkedAt) : -1;
       if (
         cached &&
-        cached.checkedAt &&
-        Date.now() - Number(cached.checkedAt) < CACHE_TTL_MS &&
+        Number.isFinite(ageMs) &&
+        ageMs >= 0 &&
+        ageMs < CACHE_TTL_MS &&
         cached.repoUrl === meta.repoUrl
       ) {
         return cached;
@@ -630,11 +684,12 @@ export class UpdateService {
         .replace(/<!--[\s\S]*?-->/g, "")
         .trim()
         .slice(0, 900);
+      const safeReleasesUrl = sanitizeGithubUpdateUrl(meta.releasesUrl);
       const assets = Array.isArray(release.assets)
         ? release.assets.slice(0, 6).map((a) => ({
             name: String(a.name || ""),
             size: Number(a.size || 0),
-            downloadUrl: String(a.browser_download_url || ""),
+            downloadUrl: sanitizeGithubUpdateUrl(a.browser_download_url || "", ""),
           }))
         : [];
       const zipAsset = assets.find((a) => /\.zip$/i.test(a.name) && a.downloadUrl);
@@ -647,14 +702,14 @@ export class UpdateService {
         tagName,
         releaseName: String(release.name || tagName),
         updateAvailable: compareSemver(latestVersion, meta.version) > 0,
-        releaseUrl: String(release.html_url || meta.releasesUrl),
+        releaseUrl: sanitizeGithubUpdateUrl(release.html_url || safeReleasesUrl, safeReleasesUrl),
         zipDownloadUrl: zipAsset ? zipAsset.downloadUrl : "",
         zipAssetName: zipAsset ? zipAsset.name : "",
         publishedAt: String(release.published_at || ""),
         bodySnippet,
         assets,
         repoUrl: meta.repoUrl,
-        releasesUrl: meta.releasesUrl,
+        releasesUrl: safeReleasesUrl,
         checkedAt,
         fromCache: false,
       };

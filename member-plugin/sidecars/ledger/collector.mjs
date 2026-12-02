@@ -1,5 +1,5 @@
 /**
- * 成员端零隐私侵入数据采集器 (v1.7.0 · 多家庭组档案 / 待入组自动起算 / 全平台零依赖)
+ * 成员端零隐私侵入数据采集器 (v1.8.0 · 组长组员视角预览 / 占位符动态映射 / 多家庭组档案 / 全平台零依赖)
  *
  * 严格隐私与安全边界：
  * 1. 读取本机 Antigravity 会话日志 transcript.jsonl 时，仅读取顶层纯数字 Token 计数、模型名、步数索引与时间戳，
@@ -18,7 +18,7 @@ import http from "node:http";
 import tls from "node:tls";
 import crypto from "node:crypto";
 
-export const CLIENT_VERSION = "1.7.0";
+export const CLIENT_VERSION = "1.8.0";
 const MAX_PENDING_QUEUE = 1500;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_SCAN_BYTES_PER_POLL = 8 * 1024 * 1024;
@@ -74,6 +74,30 @@ function getTierRank(tier = "") {
   if (t === "pro") return 2;
   if (t === "ultra") return 3;
   return 0;
+}
+
+function nonNegNumOrDefault(val, defVal) {
+  if (val === "" || val === null || val === undefined) return defVal;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : defVal;
+}
+
+/**
+ * 代理 URL 密码脱敏：含 user:pass 时脱敏为 http://user:***@host:port，绝不向回环状态响应泄露明文代理密码
+ */
+export function redactProxyUrl(raw = "") {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    if (!u.username && !u.password) return s;
+    const userPart = u.username ? `${u.username}:***` : "***";
+    const hostPort = u.port ? `${u.hostname}:${u.port}` : u.hostname;
+    const pathPart = u.pathname && u.pathname !== "/" ? u.pathname : "";
+    return `${u.protocol}//${userPart}@${hostPort}${pathPart}`;
+  } catch {
+    return s.replace(/(\/\/[^:/@\s]+):[^@\s]*@/i, "$1:***@");
+  }
 }
 
 /**
@@ -148,8 +172,8 @@ export function formatAgreedRuleSummary(rules) {
   if (rules.ledgerMode !== "prepaid") {
     base = convSummary ? "纯看板模式" : "纯看板模式（仅统计用量占比，不计费用）";
   } else {
-    const g = ((Number(rules.geminiFenPerWeeklyPct) || 100) / 100).toFixed(2);
-    const p = ((Number(rules.thirdPartyFenPerWeeklyPct) || 180) / 100).toFixed(2);
+    const g = (nonNegNumOrDefault(rules.geminiFenPerWeeklyPct, 100) / 100).toFixed(2);
+    const p = (nonNegNumOrDefault(rules.thirdPartyFenPerWeeklyPct, 180) / 100).toFixed(2);
     base = `按量记账模式（Gemini ¥${g}/1%，Claude 3P ¥${p}/1%）`;
   }
   return convSummary ? `${base}｜约定：${convSummary}` : base;
@@ -178,8 +202,8 @@ export function buildInviteCode({
   const cleanToken = String(memberToken || "").trim();
   const modeShort = ledgerMode === "prepaid" ? "prepaid" : "board";
   const v = Math.max(1, Math.round(Number(ruleVersion) || 1));
-  const g = Math.max(0, Math.round(Number(geminiFenPerWeeklyPct) || 100));
-  const p = Math.max(0, Math.round(Number(thirdPartyFenPerWeeklyPct) || 180));
+  const g = Math.max(0, Math.round(nonNegNumOrDefault(geminiFenPerWeeklyPct, 100)));
+  const p = Math.max(0, Math.round(nonNegNumOrDefault(thirdPartyFenPerWeeklyPct, 180)));
   const rf = normalizePctLimit(poolReserveFloorPct, 95);
   const mc = normalizePctLimit(memberWeeklyCapPct, 100);
   const ao = applyCapToOwner === false ? 0 : 1;
@@ -254,8 +278,10 @@ export function parseInviteCode(raw = "") {
     }
     const rawV = Number(params.get("v"));
     const rawM = params.get("m");
-    const rawG = Number(params.get("g"));
-    const rawP = Number(params.get("p"));
+    const rawGStr = params.get("g");
+    const rawPStr = params.get("p");
+    const rawG = rawGStr !== null && rawGStr.trim() !== "" ? Number(rawGStr) : NaN;
+    const rawP = rawPStr !== null && rawPStr.trim() !== "" ? Number(rawPStr) : NaN;
     const rawRf = params.get("rf");
     const rawMc = params.get("mc");
     const rawAo = params.get("ao");
@@ -391,7 +417,7 @@ export function getDefaultTranscriptRoots(env = process.env) {
 
 function readJsonSafe(filePath, fallback) {
   try {
-    if (!fs.existsSync(filePath)) return fallback;
+    if (!filePath || typeof filePath !== "string" || !fs.existsSync(filePath)) return fallback;
     const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
     return raw.trim() ? JSON.parse(raw) : fallback;
   } catch {
@@ -413,20 +439,36 @@ function writeJsonAtomic(filePath, data) {
   }
 }
 
+export function isExplicit3pModel(modelName = "") {
+  const s = String(modelName || "").trim().toLowerCase();
+  if (!s) return false;
+  return /claude|opus|sonnet|haiku|anthropic|gpt[-_]?oss|gpt|openai|(?:^|[^a-z0-9])(o1|o3|o4)(?:$|[^a-z0-9])|deepseek|qwen|llama|mistral|^3p/.test(
+    s
+  );
+}
+
 export function classifyModelPool(modelName = "") {
   const s = String(modelName || "").trim().toLowerCase();
   if (!s) return "gemini";
+  if (s.startsWith("model_placeholder_")) return "gemini";
   if (/gemini|gemma|(?:^|[^a-z0-9])(neon|carbon|hydrogen|argon|flash|orchestrator)(?:$|[^a-z0-9])/.test(s)) {
     return "gemini";
   }
-  if (
-    /claude|opus|sonnet|haiku|anthropic|gpt[-_]?oss|gpt|openai|(?:^|[^a-z0-9])(o1|o3|o4)(?:$|[^a-z0-9])|deepseek|qwen|llama|mistral|^3p/.test(
-      s
-    )
-  ) {
+  if (isExplicit3pModel(s)) {
     return "3p";
   }
-  return "3p";
+  return "gemini";
+}
+
+function resolveModelNameWithAliases(rawModel = "", modelAliasMap = null) {
+  const clean = String(rawModel || "").trim().slice(0, 80);
+  if (!clean || !modelAliasMap || typeof modelAliasMap !== "object") return clean;
+  const key = clean.toLowerCase();
+  const mapped = modelAliasMap[key];
+  if (typeof mapped === "string" && mapped.trim()) {
+    return mapped.trim().slice(0, 80);
+  }
+  return clean;
 }
 
 function hashConvId(convId = "") {
@@ -438,7 +480,7 @@ export function deriveProfileId(serverUrl = "", memberToken = "") {
   return `prof_${crypto.createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 12)}`;
 }
 
-export function extractNumericUsageFromLine(line = "", convId = "", { lineOffset = 0 } = {}) {
+export function extractNumericUsageFromLine(line = "", convId = "", { lineOffset = 0, modelAliasMap = null } = {}) {
   if (!line || !line.includes('"PLANNER_RESPONSE"')) return null;
 
   let obj;
@@ -465,7 +507,8 @@ export function extractNumericUsageFromLine(line = "", convId = "", { lineOffset
     Number(rawIdx) >= 0;
   const stepIndex = hasStepIdx ? Number(rawIdx) : null;
 
-  const modelName = String(obj.model || meta.model || "").trim().slice(0, 80);
+  const rawModelName = String(obj.model || meta.model || "").trim().slice(0, 80);
+  const modelName = resolveModelNameWithAliases(rawModelName, modelAliasMap);
   const createdAt = typeof obj.created_at === "string" ? obj.created_at : "";
   const inputTokens = numVal("input_tokens");
   const cacheReadTokens = numVal("cache_read_tokens");
@@ -479,7 +522,7 @@ export function extractNumericUsageFromLine(line = "", convId = "", { lineOffset
   const tsMs = createdAt ? Date.parse(createdAt) : Date.now();
   const shortHash = hashConvId(convId);
   const safeOffset = Number.isFinite(Number(lineOffset)) && Number(lineOffset) >= 0 ? Math.floor(Number(lineOffset)) : 0;
-  const sigInput = `${createdAt}|${inputTokens}|${cacheReadTokens}|${cacheWriteTokens}|${outputTokens}|${modelName}|${hasStepIdx ? "" : safeOffset}`;
+  const sigInput = `${createdAt}|${inputTokens}|${cacheReadTokens}|${cacheWriteTokens}|${outputTokens}|${rawModelName}|${hasStepIdx ? "" : safeOffset}`;
   const sig8 = crypto.createHash("sha256").update(sigInput, "utf8").digest("hex").slice(0, 8);
   const id = hasStepIdx ? `${shortHash}:s${stepIndex}:${sig8}` : `${shortHash}:ns:${sig8}`;
 
@@ -603,7 +646,7 @@ export function fastForwardTranscriptOffsets(
 export function scanIncrementalTranscriptUsage(
   stateObj = {},
   transcriptRoots = null,
-  { nowMs = Date.now(), env = process.env } = {}
+  { nowMs = Date.now(), env = process.env, modelAliasMap = null } = {}
 ) {
   const dirs = Array.isArray(transcriptRoots) ? transcriptRoots : getDefaultTranscriptRoots(env);
 
@@ -712,7 +755,7 @@ export function scanIncrementalTranscriptUsage(
                 const segBuf = Buffer.from(chunkBuf.subarray(sliceStart, i));
                 const fullBuf = carryChunks.length ? Buffer.concat([...carryChunks, segBuf]) : segBuf;
                 const lineStr = fullBuf.toString("utf8").replace(/\r$/, "");
-                const ev = extractNumericUsageFromLine(lineStr, convId, { lineOffset: lineStartPos });
+                const ev = extractNumericUsageFromLine(lineStr, convId, { lineOffset: lineStartPos, modelAliasMap });
                 if (ev) freshEvents.push(ev);
                 carryChunks = [];
                 carryLen = 0;
@@ -906,6 +949,31 @@ function extractAccountTierFromUserStatus(us = {}) {
   return "";
 }
 
+function extractModelAliasMapFromUserStatus(us = {}, root = {}) {
+  const configs =
+    us?.cascadeModelConfigData?.clientModelConfigs ||
+    root?.cascadeModelConfigData?.clientModelConfigs ||
+    us?.clientModelConfigs ||
+    [];
+  const out = {};
+  if (!Array.isArray(configs)) return out;
+  let count = 0;
+  for (const item of configs) {
+    if (count >= 256) break;
+    if (!item || typeof item !== "object") continue;
+    const rawKey = String(item?.modelOrAlias?.model || item?.model || item?.modelOrAlias?.alias || "")
+      .trim()
+      .toLowerCase();
+    const label = String(item?.label || item?.displayName || "").trim().slice(0, 80);
+    if (!rawKey || !label) continue;
+    if (!(rawKey in out)) {
+      out[rawKey] = label;
+      count++;
+    }
+  }
+  return out;
+}
+
 export async function fetchLocalUserStatus(env = process.env) {
   const ep = parseLoopbackLsEndpoint(env);
   if (!ep.ok) {
@@ -918,6 +986,7 @@ export async function fetchLocalUserStatus(env = process.env) {
       accountHash: "",
       accountMasked: "",
       accountTier: "",
+      modelAliasMap: {},
     };
   }
   const rpc = await postLocalLsRpc(ep, "/exa.language_server_pb.LanguageServerService/GetUserStatus", {
@@ -933,6 +1002,7 @@ export async function fetchLocalUserStatus(env = process.env) {
       accountHash: "",
       accountMasked: "",
       accountTier: "",
+      modelAliasMap: {},
     };
   }
 
@@ -942,6 +1012,7 @@ export async function fetchLocalUserStatus(env = process.env) {
   const accountHash = computeAccountFingerprint(rawEmail);
   const accountMasked = maskEmailForLocalDisplay(rawEmail);
   const accountTier = extractAccountTierFromUserStatus(us);
+  const modelAliasMap = extractModelAliasMapFromUserStatus(us, root);
 
   return {
     ok: true,
@@ -952,6 +1023,7 @@ export async function fetchLocalUserStatus(env = process.env) {
     accountHash,
     accountMasked,
     accountTier,
+    modelAliasMap,
   };
 }
 
@@ -1118,6 +1190,7 @@ async function requestJson(method = "GET", endpoint = "", headers = {}, bodyObj 
     const resp = await fetch(endpoint, {
       method: upperMethod,
       headers,
+      redirect: "error",
       ...(hasBody ? { body: rawBody } : {}),
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -1144,8 +1217,10 @@ async function requestJson(method = "GET", endpoint = "", headers = {}, bodyObj 
       : "";
 
   return await new Promise((resolve, reject) => {
+    let activeTlsSock = null;
     const timer = setTimeout(() => {
       try { connectReq.destroy(); } catch {}
+      try { activeTlsSock?.destroy?.(); } catch {}
       reject(new Error("经代理连接云端超时"));
     }, timeoutMs);
 
@@ -1179,32 +1254,35 @@ async function requestJson(method = "GET", endpoint = "", headers = {}, bodyObj 
         ].join("\r\n");
         tlsSock.write(hasBody ? reqHeaderLines + rawBody : reqHeaderLines);
       });
+      activeTlsSock = tlsSock;
 
       const chunks = [];
       tlsSock.on("data", (d) => chunks.push(d));
       tlsSock.on("end", () => {
         clearTimeout(timer);
         try {
-          const full = Buffer.concat(chunks).toString("utf8");
-          const sepIdx = full.indexOf("\r\n\r\n");
-          const headPart = sepIdx >= 0 ? full.slice(0, sepIdx) : full;
-          let bodyPart = sepIdx >= 0 ? full.slice(sepIdx + 4) : "";
+          const fullBuf = Buffer.concat(chunks);
+          const sepIdx = fullBuf.indexOf("\r\n\r\n");
+          const headPart = (sepIdx >= 0 ? fullBuf.subarray(0, sepIdx) : fullBuf).toString("latin1");
+          let bodyBuf = sepIdx >= 0 ? fullBuf.subarray(sepIdx + 4) : Buffer.alloc(0);
           const statusMatch = headPart.match(/^HTTP\/\d\.\d\s+(\d+)/);
           const statusCode = statusMatch ? Number(statusMatch[1]) : 500;
           if (/transfer-encoding:\s*chunked/i.test(headPart)) {
-            let decoded = "";
+            const decodedChunks = [];
             let pos = 0;
-            while (pos < bodyPart.length) {
-              const rn = bodyPart.indexOf("\r\n", pos);
+            while (pos < bodyBuf.length) {
+              const rn = bodyBuf.indexOf("\r\n", pos);
               if (rn < 0) break;
-              const size = parseInt(bodyPart.slice(pos, rn).trim(), 16);
+              const sizeStr = bodyBuf.subarray(pos, rn).toString("ascii").split(";")[0].trim();
+              const size = parseInt(sizeStr, 16);
               if (!Number.isFinite(size) || size <= 0) break;
-              decoded += bodyPart.slice(rn + 2, rn + 2 + size);
+              decodedChunks.push(bodyBuf.subarray(rn + 2, rn + 2 + size));
               pos = rn + 2 + size + 2;
             }
-            bodyPart = decoded;
+            bodyBuf = Buffer.concat(decodedChunks);
           }
-          const data = bodyPart.trim() ? JSON.parse(bodyPart) : {};
+          const bodyText = bodyBuf.toString("utf8");
+          const data = bodyText.trim() ? JSON.parse(bodyText) : {};
           resolve({ ok: statusCode >= 200 && statusCode < 300, status: statusCode, data });
         } catch (err) {
           reject(err);
@@ -1342,6 +1420,9 @@ export class MemberLedgerCollector {
     this._lsSelfHealTriggeredThisSession = false;
     this._lastObservedAccountHash = "";
     this._activeCollectProfileId = "";
+    this._modelAliasMap = Object.create(null);
+    // 组长视角会话级预览态（仅内存驻留，绝不落盘，重启自动回到组长本人视角）
+    this._ownerInspectByProfile = new Map();
     this._currentIdentity = {
       ok: false,
       loggedIn: false,
@@ -1693,6 +1774,9 @@ export class MemberLedgerCollector {
 
   _purgeLocalQueueAndAnchor(nextState = COLLECTION_STATES.UNBOUND, profileId = null) {
     const nowMs = this.nowFn();
+    const isBystanderOnly = Boolean(
+      profileId && this._activeCollectProfileId && this._activeCollectProfileId !== profileId
+    );
     if (profileId) {
       this.state.pendingEvents = (this.state.pendingEvents || []).filter((e) => e._profileId !== profileId);
       const ps = this._ensureProfileState(profileId);
@@ -1707,10 +1791,23 @@ export class MemberLedgerCollector {
         this.state.collectionState = nextState;
       }
     }
-    this.state.collectionCursorMs = nowMs;
-    fastForwardTranscriptOffsets(this.state, this._resolveRoots(), { nowMs, env: this.env });
+    if (!isBystanderOnly) {
+      this.state.collectionCursorMs = nowMs;
+      fastForwardTranscriptOffsets(this.state, this._resolveRoots(), { nowMs, env: this.env });
+    }
     this._syncTopLevelStateMirror();
     this.saveState();
+  }
+
+  _applyProxyUrlPatch(rawProxy) {
+    const nextProxy = String(rawProxy || "").trim();
+    if (nextProxy && this.config.proxyUrl && nextProxy === redactProxyUrl(this.config.proxyUrl)) {
+      return;
+    }
+    if (nextProxy && !/^https?:\/\//i.test(nextProxy)) {
+      throw new Error("代理地址需以 http:// 或 https:// 开头（例如 http://127.0.0.1:7897）");
+    }
+    this.config.proxyUrl = nextProxy;
   }
 
   /**
@@ -1752,11 +1849,7 @@ export class MemberLedgerCollector {
     }
 
     if (patch.proxyUrl !== undefined) {
-      const nextProxy = String(patch.proxyUrl || "").trim();
-      if (nextProxy && !/^https?:\/\//i.test(nextProxy)) {
-        throw new Error("代理地址需以 http:// 或 https:// 开头（例如 http://127.0.0.1:7897）");
-      }
-      this.config.proxyUrl = nextProxy;
+      this._applyProxyUrlPatch(patch.proxyUrl);
     }
 
     const profileId = deriveProfileId(finalUrl, finalToken);
@@ -1820,9 +1913,12 @@ export class MemberLedgerCollector {
         entry.joinStageHint === "pending_join"
           ? COLLECTION_STATES.PENDING_JOIN
           : COLLECTION_STATES.UNBOUND;
-      const nowMs = this.nowFn();
-      this.state.collectionCursorMs = nowMs;
-      fastForwardTranscriptOffsets(this.state, this._resolveRoots(), { nowMs, env: this.env });
+      // 仅当当前无活跃采集档案时才锚定全局游标，防止添加旁观档案时误推进活跃组的 fileOffsets
+      if (!this._activeCollectProfileId) {
+        const nowMs = this.nowFn();
+        this.state.collectionCursorMs = nowMs;
+        fastForwardTranscriptOffsets(this.state, this._resolveRoots(), { nowMs, env: this.env });
+      }
     }
 
     this._persistConfig();
@@ -1871,11 +1967,12 @@ export class MemberLedgerCollector {
 
     this.config.profiles.splice(idx, 1);
     delete this.state.profileStates[targetId];
+    this._ownerInspectByProfile.delete(targetId);
     this.state.pendingEvents = (this.state.pendingEvents || []).filter((e) => e._profileId !== targetId);
 
     if (this._activeCollectProfileId === targetId) {
       this._activeCollectProfileId = "";
-      this.state.pendingEvents = [];
+      this.state.pendingEvents = (this.state.pendingEvents || []).filter((e) => e._profileId && e._profileId !== targetId);
       const nowMs = this.nowFn();
       this.state.collectionCursorMs = nowMs;
       fastForwardTranscriptOffsets(this.state, this._resolveRoots(), { nowMs, env: this.env });
@@ -1897,13 +1994,9 @@ export class MemberLedgerCollector {
    */
   saveConfig(patch = {}) {
     const vp = this._getViewedProfile();
-    const nextProxy =
-      patch.proxyUrl !== undefined ? String(patch.proxyUrl || "").trim() : String(this.config.proxyUrl || "").trim();
-    if (nextProxy && !/^https?:\/\//i.test(nextProxy)) {
-      throw new Error("代理地址需以 http:// 或 https:// 开头（例如 http://127.0.0.1:7897）");
+    if (patch.proxyUrl !== undefined) {
+      this._applyProxyUrlPatch(patch.proxyUrl);
     }
-
-    this.config.proxyUrl = nextProxy;
     if (patch.syncIntervalSec !== undefined) {
       this.config.syncIntervalSec = Math.max(30, Math.min(600, Number(patch.syncIntervalSec) || 90));
     }
@@ -2017,30 +2110,31 @@ export class MemberLedgerCollector {
             else this.config.profiles.push(updatedEntry);
           }
           if (endpointChanged) {
+            const wasActiveCollector = Boolean(this._activeCollectProfileId && this._activeCollectProfileId === oldId);
             delete this.state.profileStates[oldId];
+            this._ownerInspectByProfile.delete(oldId);
             this.state.profileStates[newProfileId] = createEmptyProfileState(true);
-            if (updatedEntry.joinStageHint === "pending_join") {
-              this.state.profileStates[newProfileId].collectionState = COLLECTION_STATES.PENDING_JOIN;
-            } else {
-              this.state.profileStates[newProfileId].collectionState = COLLECTION_STATES.UNBOUND;
+            const nextInitState =
+              updatedEntry.joinStageHint === "pending_join"
+                ? COLLECTION_STATES.PENDING_JOIN
+                : COLLECTION_STATES.UNBOUND;
+            this.state.profileStates[newProfileId].collectionState = nextInitState;
+            // 队列隔离：修改旁观组配置时仅清理 oldId 待传事件，绝不清空活跃采集组的 pendingEvents 或推进全局 fileOffsets
+            this.state.pendingEvents = (this.state.pendingEvents || []).filter((e) => e._profileId !== oldId);
+            if (wasActiveCollector || !this._activeCollectProfileId) {
+              if (wasActiveCollector) this._activeCollectProfileId = "";
+              this._purgeLocalQueueAndAnchor(nextInitState, newProfileId);
             }
-            if (this._activeCollectProfileId === oldId) {
-              this._activeCollectProfileId = "";
-            }
-            this._purgeLocalQueueAndAnchor(
-              updatedEntry.joinStageHint === "pending_join" ? COLLECTION_STATES.PENDING_JOIN : COLLECTION_STATES.UNBOUND
-            );
           }
         } else {
           this.config.profiles.push(updatedEntry);
           this.state.profileStates[newProfileId] = createEmptyProfileState(true);
-          this.state.profileStates[newProfileId].collectionState =
+          const nextInitState =
             updatedEntry.joinStageHint === "pending_join"
               ? COLLECTION_STATES.PENDING_JOIN
               : COLLECTION_STATES.UNBOUND;
-          this._purgeLocalQueueAndAnchor(
-            updatedEntry.joinStageHint === "pending_join" ? COLLECTION_STATES.PENDING_JOIN : COLLECTION_STATES.UNBOUND
-          );
+          this.state.profileStates[newProfileId].collectionState = nextInitState;
+          this._purgeLocalQueueAndAnchor(nextInitState, newProfileId);
         }
         this.config.selectedViewProfileId = newProfileId;
       }
@@ -2148,6 +2242,7 @@ export class MemberLedgerCollector {
     this.config.profiles = [];
     this.config.selectedViewProfileId = "";
     this._activeCollectProfileId = "";
+    this._ownerInspectByProfile.clear();
     this.state.profileStates = {};
     this.state.lsConnectionIssue = null;
     this._persistConfig();
@@ -2242,6 +2337,20 @@ export class MemberLedgerCollector {
     // 2. 查询本地 GetUserStatus（只读 127.0.0.1 回环，耗时 < 8ms）
     const ls = await this._queryLocalUserStatus();
     this._currentIdentity = ls;
+    if (ls.ok && ls.modelAliasMap && typeof ls.modelAliasMap === "object") {
+      const curKeys = Object.keys(this._modelAliasMap);
+      let curCount = curKeys.length;
+      for (const [k, v] of Object.entries(ls.modelAliasMap)) {
+        const cleanKey = String(k || "").trim().toLowerCase();
+        const cleanVal = String(v || "").trim().slice(0, 80);
+        if (!cleanKey || !cleanVal) continue;
+        if (!(cleanKey in this._modelAliasMap)) {
+          if (curCount >= 256) break;
+          curCount++;
+        }
+        this._modelAliasMap[cleanKey] = cleanVal;
+      }
+    }
 
     if (ls.ok) {
       this._consecutiveIdentityFailures = 0;
@@ -2440,8 +2549,7 @@ export class MemberLedgerCollector {
       };
     }
 
-    // 待入组快速本地探测（消除 90 秒空窗）
-    let localJoinPromoted = false;
+    // 待入组快速本地探测（仅标记候选证据并触发一次即时云端心跳，不在本地提前转正或重复快进游标）
     if (this._isProfilePendingJoin(activeProfile)) {
       const jp = activePs.joinProbe;
       jp.guardTickCount = Number(jp.guardTickCount || 0) + 1;
@@ -2479,43 +2587,50 @@ export class MemberLedgerCollector {
         }
       }
 
-      if (tierJumped || poolResetAligned) {
-        // 本地检测到已入组：立即对入组前文件做最后一次末尾锚定并切入 ACTIVE_MATCH
-        localJoinPromoted = true;
-        fastForwardTranscriptOffsets(this.state, roots, { nowMs, env: this.env });
-        this.state.collectionCursorMs = nowMs;
-        activeProfile.joinStageHint = "active";
-        this._persistConfig();
-        activePs.collectionState = COLLECTION_STATES.ACTIVE_MATCH;
-      } else {
-        // 尚未入组：严禁采集任何对话，清空该档案待传队列，持续快进 EOF
-        activePs.collectionState = COLLECTION_STATES.PENDING_JOIN;
-        this.state.pendingEvents = (this.state.pendingEvents || []).filter(
-          (e) => e._profileId && e._profileId !== activeProfile.profileId
-        );
-        this.state.lastWatchdogAtMs = nowMs;
-        fastForwardTranscriptOffsets(this.state, roots, { nowMs, env: this.env });
-        this._syncTopLevelStateMirror();
-        this.saveState();
-        return {
-          ok: true,
-          state: COLLECTION_STATES.PENDING_JOIN,
-          activeProfileId: activeProfile.profileId,
-          identityVerified,
-          accountHash: curHash,
-          accountTier: curTier,
-          joinProbe: {
-            geminiWeeklyResetAt: jp.latestResetAt || "",
-            geminiWeeklyPct: jp.latestRemainingPct,
-            accountTier: curTier || jp.latestTier || "",
-          },
-          selfHealTriggered,
-        };
+      const candidateTriggered = Boolean(tierJumped || poolResetAligned);
+      if (candidateTriggered) {
+        activePs.joinCandidateReady = true;
       }
+
+      // 服务端尚未确认转正前始终维持 PENDING_JOIN，严禁提前切 ACTIVE_MATCH 或采集对话；
+      // 且检测到候选证据后不再重复快进 EOF，等待云端返回 joinStage === 'active' 执行唯一一次锚定转正
+      activePs.collectionState = COLLECTION_STATES.PENDING_JOIN;
+      this.state.pendingEvents = (this.state.pendingEvents || []).filter(
+        (e) => e._profileId && e._profileId !== activeProfile.profileId
+      );
+      this.state.lastWatchdogAtMs = nowMs;
+      if (!activePs.joinCandidateReady) {
+        fastForwardTranscriptOffsets(this.state, roots, { nowMs, env: this.env });
+      }
+      this._syncTopLevelStateMirror();
+      this.saveState();
+
+      if (candidateTriggered && !this._inSyncRun && !activePs._joinSyncDispatched) {
+        activePs._joinSyncDispatched = true;
+        setTimeout(() => {
+          this.syncOnce().catch(() => {});
+        }, 20);
+      }
+
+      return {
+        ok: true,
+        state: COLLECTION_STATES.PENDING_JOIN,
+        activeProfileId: activeProfile.profileId,
+        joinCandidateReady: Boolean(activePs.joinCandidateReady),
+        identityVerified,
+        accountHash: curHash,
+        accountTier: curTier,
+        joinProbe: {
+          geminiWeeklyResetAt: jp.latestResetAt || "",
+          geminiWeeklyPct: jp.latestRemainingPct,
+          accountTier: curTier || jp.latestTier || "",
+        },
+        selfHealTriggered,
+      };
     }
 
     // 8. 进入 ACTIVE_MATCH：若刚切入、跨档案切换或检测到 >45s 停摆间隙，先锚定 EOF 再采集
-    if (localJoinPromoted || prevState !== COLLECTION_STATES.ACTIVE_MATCH || prevActiveId !== activeProfile.profileId) {
+    if (prevState !== COLLECTION_STATES.ACTIVE_MATCH || prevActiveId !== activeProfile.profileId) {
       fastForwardTranscriptOffsets(this.state, roots, { nowMs, env: this.env });
       this.state.collectionCursorMs = nowMs;
     } else if (hadDisabledGap) {
@@ -2532,7 +2647,11 @@ export class MemberLedgerCollector {
     this.state.lastWatchdogAtMs = nowMs;
 
     // 9. 仅在 ACTIVE_MATCH 状态下扫描增量日志并打上 _scopeKey 与 _profileId 入队
-    const fresh = scanIncrementalTranscriptUsage(this.state, roots, { nowMs, env: this.env });
+    const fresh = scanIncrementalTranscriptUsage(this.state, roots, {
+      nowMs,
+      env: this.env,
+      modelAliasMap: this._modelAliasMap,
+    });
     if (!Array.isArray(this.state.pendingEvents)) this.state.pendingEvents = [];
     if (fresh.length > 0) {
       const scopeKey = this._computeScopeKeyForProfile(activeProfile, curHash);
@@ -2555,28 +2674,14 @@ export class MemberLedgerCollector {
     this._syncTopLevelStateMirror();
     this.saveState();
 
-    // 若本次是在定时 12s 守卫中刚完成本地待入组自动转正，立刻异步触发一次心跳使云端同秒转正
-    if (localJoinPromoted && !this._inSyncRun) {
-      setTimeout(() => {
-        this.syncOnce().catch(() => {});
-      }, 20);
-    }
-
     return {
       ok: true,
       state: COLLECTION_STATES.ACTIVE_MATCH,
       activeProfileId: activeProfile.profileId,
-      localJoinPromoted,
       identityVerified,
       accountHash: curHash,
       accountTier: curTier,
-      joinProbe: localJoinPromoted
-        ? {
-            geminiWeeklyResetAt: activePs.joinProbe?.latestResetAt || "",
-            geminiWeeklyPct: activePs.joinProbe?.latestRemainingPct ?? null,
-            accountTier: curTier || activePs.joinProbe?.latestTier || "",
-          }
-        : null,
+      joinProbe: null,
       selfHealTriggered,
     };
   }
@@ -2611,6 +2716,10 @@ export class MemberLedgerCollector {
         ps.lastMemberView = data.member;
         this._syncProfileMetaFromServer(profile, data.member);
       }
+      const inspectEntry = this._ownerInspectByProfile.get(profile.profileId);
+      if (inspectEntry && inspectEntry.targetMemberId && data.member?.role === "owner") {
+        await this._fetchOwnerInspect(profile, inspectEntry.targetMemberId).catch(() => {});
+      }
       this._syncTopLevelStateMirror();
       this.saveState();
       return { ok: true, member: data.member || null };
@@ -2621,6 +2730,65 @@ export class MemberLedgerCollector {
       this.saveState();
       return { ok: false, error: rawMsg };
     }
+  }
+
+  /**
+   * 组长只读拉取指定本组成员的真实云端视图（纯只读，绝不中断或影响组长本人的后台采集与配额上报）
+   */
+  async _fetchOwnerInspect(profile, targetMemberId) {
+    const cleanTargetId = String(targetMemberId || "").trim();
+    if (!profile || !cleanTargetId) return { ok: false, error: "缺少目标成员标识" };
+    const endpoint = `${profile.serverUrl.replace(/\/+$/, "")}/api/member/owner-inspect?memberId=${encodeURIComponent(cleanTargetId)}`;
+    const { ok, status, data } = await requestJson(
+      "GET",
+      endpoint,
+      {
+        "User-Agent": `AgyFamilyLedger/${CLIENT_VERSION}`,
+        "X-Member-Token": profile.memberToken,
+      },
+      null,
+      { proxyUrl: this.config.proxyUrl, timeoutMs: 14000 }
+    );
+    if (!ok || !data?.ok || !data.member) {
+      const errMsg = data?.error || `预览组员视角失败 (HTTP ${status})`;
+      if (status === 403 || status === 404 || status === 401) {
+        this._ownerInspectByProfile.delete(profile.profileId);
+      }
+      return { ok: false, status, error: errMsg };
+    }
+    const entry = {
+      targetMemberId: cleanTargetId,
+      targetName: String(data.diagnostics?.memberName || data.member?.name || "").trim(),
+      member: data.member,
+      diagnostics: data.diagnostics || null,
+      error: "",
+      fetchedAtMs: this.nowFn(),
+    };
+    this._ownerInspectByProfile.set(profile.profileId, entry);
+    return { ok: true, entry };
+  }
+
+  /**
+   * 组长会话级视角切换：memberId 为空或 "self" 时回到组长本人视角；否则切换只读预览该本组成员
+   */
+  async inspectMember({ profileId = "", memberId = "" } = {}) {
+    this.maybeReloadConfig();
+    const profile = profileId ? this._getProfileById(profileId) : this._getViewedProfile();
+    if (!profile) throw new Error("尚未连接看板");
+    const cleanTarget = String(memberId || "").trim();
+    if (!cleanTarget || cleanTarget === "self") {
+      this._ownerInspectByProfile.delete(profile.profileId);
+      return { ok: true, state: this.getPublicState() };
+    }
+    const ps = this._ensureProfileState(profile.profileId);
+    if (ps.lastMemberView && ps.lastMemberView.role !== "owner") {
+      throw new Error("仅家庭组组长可切换预览组员视角");
+    }
+    const res = await this._fetchOwnerInspect(profile, cleanTarget);
+    if (!res.ok) {
+      throw new Error(res.error || "获取组员视角失败");
+    }
+    return { ok: true, state: this.getPublicState() };
   }
 
   _classifyProfileSyncError(ps, rawMsg) {
@@ -2707,19 +2875,7 @@ export class MemberLedgerCollector {
     this.maybeReloadConfig();
     const vp = this._getViewedProfile();
     const vpState = vp ? this._ensureProfileState(vp.profileId) : createEmptyProfileState(false);
-    const mv = vpState.lastMemberView || null;
-    const ruleMismatch = evaluateRuleMismatch(vp?.agreedRules || null, mv);
-    const targetHash = this._getEffectiveTargetAccountHash(vp);
-    const mvLock = mv?.accountLock || null;
-    const isolationMode =
-      mvLock?.isolationMode === "shared_owner_account" ? "shared_owner_account" : "per_member_lock";
-    const lockedByAdmin = Boolean(mvLock?.lockedByAdmin);
-    const canSelfRebind =
-      Boolean(vp) &&
-      isolationMode === "per_member_lock" &&
-      !lockedByAdmin &&
-      Boolean(this._currentIdentity?.ok && this._currentIdentity?.loggedIn && this._currentIdentity?.accountHash);
-
+    const ownMv = vpState.lastMemberView || null;
     const activeProfileId = this._activeCollectProfileId || "";
     const viewedProfileId = vp ? vp.profileId : "";
     const isViewingBystander = Boolean(
@@ -2729,23 +2885,159 @@ export class MemberLedgerCollector {
       (e) => !e._profileId || e._profileId === viewedProfileId
     );
 
+    const canInspect = Boolean(vp && ownMv && ownMv.role === "owner");
+    const inspectableMembers = canInspect && Array.isArray(ownMv.inspectableMembers) ? ownMv.inspectableMembers : [];
+    const inspectEntry = canInspect && vp ? this._ownerInspectByProfile.get(vp.profileId) || null : null;
+    const inspectActive = Boolean(canInspect && inspectEntry && inspectEntry.targetMemberId && inspectEntry.member);
+    const ownerInspect = {
+      canInspect,
+      active: inspectActive,
+      targetMemberId: inspectActive ? inspectEntry.targetMemberId : "",
+      targetName: inspectActive ? inspectEntry.targetName || inspectEntry.member?.name || "" : "",
+      inspectableMembers,
+      diagnostics: inspectActive ? inspectEntry.diagnostics || null : null,
+      error: inspectEntry?.error || "",
+    };
+
+    const ownTargetHash = this._getEffectiveTargetAccountHash(vp);
+    const ownMvLock = ownMv?.accountLock || null;
+    const ownIsolationMode =
+      ownMvLock?.isolationMode === "shared_owner_account" ? "shared_owner_account" : "per_member_lock";
+    const ownLockedByAdmin = Boolean(ownMvLock?.lockedByAdmin);
+    const ownCanSelfRebind =
+      Boolean(vp) &&
+      ownIsolationMode === "per_member_lock" &&
+      !ownLockedByAdmin &&
+      Boolean(this._currentIdentity?.ok && this._currentIdentity?.loggedIn && this._currentIdentity?.accountHash);
+
+    let mv = ownMv;
+    let ruleMismatch = evaluateRuleMismatch(vp?.agreedRules || null, ownMv);
+    let accountBlocked = vpState.accountBlocked || null;
+    let lastSyncAt = vpState.lastSyncAt || null;
+    let lastError = vpState.lastError || "";
+    let pendingQueueCount = pendingForViewed.length;
+    let pendingQueuePreview = pendingForViewed.slice(0, 6).map(summarizeEventForUi);
+    let lastSyncedBatch = vpState.lastSyncedBatch || null;
+    let accountGuard = {
+      collectionState: vpState.collectionState || (vp ? COLLECTION_STATES.ACTIVE_MATCH : COLLECTION_STATES.UNBOUND),
+      collectionStatus: stateToClientStatus(vpState.collectionState),
+      isolationMode: ownIsolationMode,
+      lockedByAdmin: ownLockedByAdmin,
+      canSelfRebind: ownCanSelfRebind,
+      identityAvailable: Boolean(this._currentIdentity?.ok),
+      currentLoggedIn: Boolean(this._currentIdentity?.loggedIn),
+      currentAccountHash: this._currentIdentity?.accountHash || "",
+      currentAccountMasked: this._currentIdentity?.accountMasked || "",
+      currentAccountTier: this._currentIdentity?.accountTier || "",
+      targetAccountHash: ownTargetHash,
+      boundAccountMasked: vp?.boundAccountMasked || "",
+      manualPaused: Boolean(vp?.manualPaused),
+      joinStage: ownMv?.joinStage || vp?.joinStageHint || "active",
+      joinProbe: ownMv?.joinProbe || vpState.joinProbe || null,
+      lsConnectionIssue: this.state.lsConnectionIssue || null,
+      deviceId: this.state.deviceId || "",
+    };
+
+    // 组长预览组员视角：100% 合成被预览组员的真实云端视图、暂停红框、账号守卫与规则对比卡
+    if (inspectActive) {
+      const im = inspectEntry.member;
+      mv = im;
+      lastSyncAt = im.lastSeenAt || vpState.lastSyncAt || null;
+      lastError = "";
+      pendingQueueCount = 0;
+      pendingQueuePreview = [];
+      lastSyncedBatch = null;
+
+      accountBlocked =
+        im.status === "paused"
+          ? {
+              kind: "paused",
+              title: "账号同步已被组长暂停",
+              detail: "你的成员同步状态当前处于暂停中，请先停止运行较重任务并联系组长恢复。",
+            }
+          : null;
+
+      const imLock = im.accountLock || {};
+      const imColStatus = String(imLock.collectionStatus || (im.joinStage === "pending_join" ? "pending_join" : "active"));
+      let mappedColState = COLLECTION_STATES.ACTIVE_MATCH;
+      if (im.status === "paused") {
+        mappedColState = COLLECTION_STATES.BLOCKED_BY_SERVER;
+      } else if (im.joinStage === "pending_join" || imColStatus === "pending_join") {
+        mappedColState = COLLECTION_STATES.PENDING_JOIN;
+      } else if (imColStatus === "paused_account_mismatch") {
+        mappedColState = COLLECTION_STATES.PAUSED_ACCOUNT_MISMATCH;
+      } else if (imColStatus === "paused_manual") {
+        mappedColState = COLLECTION_STATES.PAUSED_MANUAL;
+      } else if (imColStatus === "paused_identity_unavailable") {
+        mappedColState = COLLECTION_STATES.PAUSED_IDENTITY_UNAVAILABLE;
+      }
+
+      const imBoundHash = normalizeAccountHash(imLock.boundAccountHash || "");
+      const imSharedHash = normalizeAccountHash(imLock.sharedAccountHash || "");
+      const imTargetHash =
+        imLock.isolationMode === "shared_owner_account" && imSharedHash ? imSharedHash : imBoundHash;
+      const maskedFingerprintLabel = imBoundHash ? `#${imBoundHash.slice(0, 8)}` : "尚未绑定账号指纹";
+
+      accountGuard = {
+        collectionState: mappedColState,
+        collectionStatus: imColStatus,
+        isolationMode: imLock.isolationMode === "shared_owner_account" ? "shared_owner_account" : "per_member_lock",
+        lockedByAdmin: Boolean(imLock.lockedByAdmin),
+        canSelfRebind: false,
+        identityAvailable: mappedColState !== COLLECTION_STATES.PAUSED_IDENTITY_UNAVAILABLE,
+        currentLoggedIn: Boolean(imBoundHash),
+        currentAccountHash: imBoundHash,
+        currentAccountMasked: maskedFingerprintLabel,
+        currentAccountTier: String(imLock.accountTier || ""),
+        targetAccountHash: imTargetHash,
+        boundAccountMasked: maskedFingerprintLabel,
+        manualPaused: mappedColState === COLLECTION_STATES.PAUSED_MANUAL,
+        joinStage: im.joinStage || "active",
+        joinProbe: im.joinProbe || null,
+        lsConnectionIssue: null,
+        deviceId: "",
+      };
+
+      if (im.needsRuleConfirm === true && im.pricing) {
+        const accVer = Math.max(1, Number(im.acceptedRuleVersion) || 1);
+        const srvVer = Math.max(1, Number(im.pricing.ruleVersion) || 1);
+        const rcs = Array.isArray(im.recentRuleChanges) ? im.recentRuleChanges : [];
+        const exactNext = rcs.find((r) => Number(r.rule_version) === accVer + 1);
+        const oldestUnconfirmed = [...rcs].reverse().find((r) => Number(r.rule_version) > accVer);
+        const oldSummary =
+          String((exactNext || oldestUnconfirmed)?.prev_summary || "").trim() || `v${accVer} 原约定规则`;
+        const nextSummary = im.pricing.summaryText || formatAgreedRuleSummary(im.pricing);
+        ruleMismatch = {
+          mismatch: true,
+          isBoardOnlyChange: im.pricing.ledgerMode !== "prepaid",
+          agreedRuleVersion: accVer,
+          serverRuleVersion: srvVer,
+          agreedSummary: oldSummary,
+          currentSummary: nextSummary,
+        };
+      } else {
+        ruleMismatch = { mismatch: false };
+      }
+    }
+
     return {
       configured: this._isConfigured(),
       config: {
         serverUrl: vp?.serverUrl || "",
         memberName: vp?.memberName || "",
-        proxyUrl: this.config.proxyUrl || "",
+        proxyUrl: redactProxyUrl(this.config.proxyUrl || ""),
         hasToken: Boolean(vp?.memberToken),
         tokenPreview: vp?.memberToken ? `${vp.memberToken.slice(0, 8)}••••` : "",
         syncIntervalSec: this.config.syncIntervalSec || 90,
         agreedRules: vp?.agreedRules || null,
         boundAccountHash: vp?.boundAccountHash || "",
         boundAccountMasked: vp?.boundAccountMasked || "",
-        targetAccountHash: targetHash,
+        targetAccountHash: ownTargetHash,
         manualPaused: Boolean(vp?.manualPaused),
         autoCheckUpdates: this.config.autoCheckUpdates !== false,
         ignoredUpdateVersion: String(this.config.ignoredUpdateVersion || ""),
       },
+      ownerInspect,
       multiGroup: {
         profiles: this.config.profiles.map((p) => {
           const ps = this._ensureProfileState(p.profileId);
@@ -2777,33 +3069,15 @@ export class MemberLedgerCollector {
         followActiveAccount: this.config.followActiveAccount !== false,
         isViewingBystander,
       },
-      accountGuard: {
-        collectionState: vpState.collectionState || (vp ? COLLECTION_STATES.ACTIVE_MATCH : COLLECTION_STATES.UNBOUND),
-        collectionStatus: stateToClientStatus(vpState.collectionState),
-        isolationMode,
-        lockedByAdmin,
-        canSelfRebind,
-        identityAvailable: Boolean(this._currentIdentity?.ok),
-        currentLoggedIn: Boolean(this._currentIdentity?.loggedIn),
-        currentAccountHash: this._currentIdentity?.accountHash || "",
-        currentAccountMasked: this._currentIdentity?.accountMasked || "",
-        currentAccountTier: this._currentIdentity?.accountTier || "",
-        targetAccountHash: targetHash,
-        boundAccountMasked: vp?.boundAccountMasked || "",
-        manualPaused: Boolean(vp?.manualPaused),
-        joinStage: mv?.joinStage || vp?.joinStageHint || "active",
-        joinProbe: mv?.joinProbe || vpState.joinProbe || null,
-        lsConnectionIssue: this.state.lsConnectionIssue || null,
-        deviceId: this.state.deviceId || "",
-      },
+      accountGuard,
       ruleMismatch,
       syncInFlight: Boolean(this._isSyncing),
-      pendingQueueCount: pendingForViewed.length,
-      pendingQueuePreview: pendingForViewed.slice(0, 6).map(summarizeEventForUi),
-      lastSyncedBatch: vpState.lastSyncedBatch || null,
-      lastSyncAt: vpState.lastSyncAt || null,
-      lastError: vpState.lastError || "",
-      accountBlocked: vpState.accountBlocked || null,
+      pendingQueueCount,
+      pendingQueuePreview,
+      lastSyncedBatch,
+      lastSyncAt,
+      lastError,
+      accountBlocked,
       localSnapshots: vpState.lastLocalSnapshots || [],
       memberView: mv,
       clientVersion: CLIENT_VERSION,
@@ -2839,8 +3113,8 @@ export class MemberLedgerCollector {
         vp.agreedRules = {
           ruleVersion: Number(p.ruleVersion) || 1,
           ledgerMode: p.ledgerMode === "prepaid" ? "prepaid" : "board_only",
-          geminiFenPerWeeklyPct: Number(p.geminiFenPerWeeklyPct) || 100,
-          thirdPartyFenPerWeeklyPct: Number(p.thirdPartyFenPerWeeklyPct) || 180,
+          geminiFenPerWeeklyPct: Math.round(nonNegNumOrDefault(p.geminiFenPerWeeklyPct, 100)),
+          thirdPartyFenPerWeeklyPct: Math.round(nonNegNumOrDefault(p.thirdPartyFenPerWeeklyPct, 180)),
           poolReserveFloorPct: normalizePctLimit(p.poolReserveFloorPct, 95),
           memberWeeklyCapPct: normalizePctLimit(p.memberWeeklyCapPct, 100),
           applyCapToOwner: p.applyCapToOwner !== false,
@@ -2879,7 +3153,7 @@ export class MemberLedgerCollector {
     return await this._syncInFlight;
   }
 
-  async _sendSingleTransitionHeartbeat(profile, guard) {
+  async _sendSingleTransitionHeartbeat(profile) {
     const ps = this._ensureProfileState(profile.profileId);
     const endpoint = `${profile.serverUrl.replace(/\/+$/, "")}/api/member/heartbeat`;
     try {
@@ -2893,8 +3167,9 @@ export class MemberLedgerCollector {
         {
           clientVersion: CLIENT_VERSION,
           deviceId: this.state.deviceId,
-          accountHash: guard.accountHash || "",
-          accountTier: guard.accountTier || "",
+          // 切离旧组通知绝不携带刚切入的新账号指纹或档位，彻底消除跨组账号信息泄露
+          accountHash: "",
+          accountTier: "",
           collectionStatus: stateToClientStatus(ps.collectionState),
           usageEvents: [],
           quotaSnapshots: [],
@@ -2942,7 +3217,7 @@ export class MemberLedgerCollector {
       if (activeProfile && p.profileId === activeProfile.profileId) continue;
       const ps = this._ensureProfileState(p.profileId);
       if (ps.needsTransitionHeartbeat) {
-        await this._sendSingleTransitionHeartbeat(p, guard);
+        await this._sendSingleTransitionHeartbeat(p);
       }
     }
 
@@ -2964,6 +3239,13 @@ export class MemberLedgerCollector {
       if (!heartbeatTarget) {
         primaryOk = roRes.ok;
         primaryError = roRes.error || "";
+      }
+    } else if (viewedProfile) {
+      // 若组长当前正预览某组员视角，在组长本人心跳完成后顺手静默刷新一次被预览组员视图（零影响组长本机统计）
+      const inspectEntry = this._ownerInspectByProfile.get(viewedProfile.profileId);
+      const vps = this._ensureProfileState(viewedProfile.profileId);
+      if (inspectEntry && inspectEntry.targetMemberId && vps.lastMemberView?.role === "owner") {
+        await this._fetchOwnerInspect(viewedProfile, inspectEntry.targetMemberId).catch(() => {});
       }
     }
 
@@ -3032,15 +3314,17 @@ export class MemberLedgerCollector {
       const sentEventsThisRun = [];
 
       if (!isActiveMatch) {
+        const isMismatchPaused = collectionStatus === "paused_account_mismatch";
         const bodyPayload = {
           clientVersion: CLIENT_VERSION,
           deviceId: this.state.deviceId,
-          accountHash: guard.accountHash || "",
-          accountTier: guard.accountTier || "",
+          // 切号暂停态严禁向旧组泄露刚切入的新个人账号指纹或档位
+          accountHash: isMismatchPaused ? "" : guard.accountHash || "",
+          accountTier: isMismatchPaused ? "" : guard.accountTier || "",
           collectionStatus,
           usageEvents: [],
           quotaSnapshots: [],
-          ...(joinProbePayload ? { joinProbe: joinProbePayload } : {}),
+          ...(joinProbePayload && isPendingJoin ? { joinProbe: joinProbePayload } : {}),
         };
         const { ok, status, data } = await postJsonRequest(
           endpoint,
@@ -3058,20 +3342,34 @@ export class MemberLedgerCollector {
         lastData = data;
       } else {
         const curScopeKey = this._computeScopeKeyForProfile(profile, guard.accountHash || "");
-        // 发包前二次过滤：仅发送属于当前档案与当前账号上下文的记录
-        const eligibleQueue = (this.state.pendingEvents || []).filter(
-          (e) =>
-            (!e._profileId || e._profileId === profile.profileId) &&
-            (!e._scopeKey || e._scopeKey === curScopeKey)
-        );
-        const otherQueue = (this.state.pendingEvents || []).filter(
-          (e) => e._profileId && e._profileId !== profile.profileId
-        );
-        let remainingEligible = eligibleQueue;
+        const getEligibleLive = () =>
+          (this.state.pendingEvents || []).filter(
+            (e) =>
+              (!e._profileId || e._profileId === profile.profileId) &&
+              (!e._scopeKey || e._scopeKey === curScopeKey)
+          );
 
         const MAX_DRAIN_ROUNDS = 4;
         for (let round = 0; round < MAX_DRAIN_ROUNDS; round++) {
-          const rawBatch = remainingEligible.slice(0, 80);
+          if (!this.leaseCheckFn()) {
+            throw new Error("sidecar_lease_lost");
+          }
+          if (
+            guard.identityVerified &&
+            this._currentIdentity?.ok &&
+            this._currentIdentity?.accountHash &&
+            this._currentIdentity.accountHash !== guard.accountHash
+          ) {
+            break;
+          }
+          if (!this._getProfileById(profile.profileId)) {
+            break;
+          }
+
+          const eligibleNow = getEligibleLive();
+          if (round > 0 && eligibleNow.length === 0) break;
+
+          const rawBatch = eligibleNow.slice(0, 80);
           const batchIds = new Set(rawBatch.map((e) => e.id));
           const wireBatch = rawBatch.map(({ _scopeKey: _s, _profileId: _p, ...rest }) => rest);
           const sendSnapshots = round === 0 ? quotaSnapshots : [];
@@ -3110,11 +3408,14 @@ export class MemberLedgerCollector {
           if (round === 0 && ps.pendingRebindFlag) {
             ps.pendingRebindFlag = false;
           }
-          if (rawBatch.length > 0) sentEventsThisRun.push(...rawBatch);
-          remainingEligible = remainingEligible.filter((e) => !batchIds.has(e.id));
-          this.state.pendingEvents = [...otherQueue, ...remainingEligible];
+          if (rawBatch.length > 0) {
+            sentEventsThisRun.push(...rawBatch);
+            // 仅从实时最新队列中剔除本轮已成功送达的 batchIds，绝不覆盖慢网期间新入队的并发记录
+            this.state.pendingEvents = (this.state.pendingEvents || []).filter((e) => !batchIds.has(e.id));
+            this.saveState();
+          }
           lastData = data;
-          if (remainingEligible.length === 0) break;
+          if (getEligibleLive().length === 0) break;
         }
       }
 
@@ -3137,18 +3438,23 @@ export class MemberLedgerCollector {
         ps.lastMemberView = data.member;
         this._syncProfileMetaFromServer(profile, data.member);
 
-        // 若云端刚将该成员从 pending_join 自动或手动转正为 active -> 立即锚定 EOF 从此刻起算
+        // 仅在云端返回 joinStage === 'active' 时执行唯一一次 EOF 锚定转正
         if (wasPending && data.member.joinStage === "active" && !profile.manualPaused) {
           fastForwardTranscriptOffsets(this.state, this._resolveRoots(), { nowMs, env: this.env });
           this.state.collectionCursorMs = nowMs;
+          ps.joinCandidateReady = false;
+          ps._joinSyncDispatched = false;
           ps.collectionState = COLLECTION_STATES.ACTIVE_MATCH;
-        } else if (data.member.joinStage === "pending_join" && isActiveMatch) {
-          // 服务端仍为待入组态 -> 退回 PENDING_JOIN 态并清空队列防误采
-          this.state.pendingEvents = (this.state.pendingEvents || []).filter(
-            (e) => e._profileId && e._profileId !== profile.profileId
-          );
-          fastForwardTranscriptOffsets(this.state, this._resolveRoots(), { nowMs, env: this.env });
-          ps.collectionState = COLLECTION_STATES.PENDING_JOIN;
+        } else if (data.member.joinStage === "pending_join") {
+          ps._joinSyncDispatched = false;
+          if (isActiveMatch) {
+            // 服务端仍为待入组态 -> 退回 PENDING_JOIN 态并清空队列防误采
+            this.state.pendingEvents = (this.state.pendingEvents || []).filter(
+              (e) => e._profileId && e._profileId !== profile.profileId
+            );
+            fastForwardTranscriptOffsets(this.state, this._resolveRoots(), { nowMs, env: this.env });
+            ps.collectionState = COLLECTION_STATES.PENDING_JOIN;
+          }
         }
 
         // 首次规则快照与同版本绑定码自动确认对齐
@@ -3157,8 +3463,8 @@ export class MemberLedgerCollector {
           profile.agreedRules = {
             ruleVersion: Number(data.member.acceptedRuleVersion || p.ruleVersion || 1),
             ledgerMode: p.ledgerMode === "prepaid" ? "prepaid" : "board_only",
-            geminiFenPerWeeklyPct: Number(p.geminiFenPerWeeklyPct) || 100,
-            thirdPartyFenPerWeeklyPct: Number(p.thirdPartyFenPerWeeklyPct) || 180,
+            geminiFenPerWeeklyPct: Math.round(nonNegNumOrDefault(p.geminiFenPerWeeklyPct, 100)),
+            thirdPartyFenPerWeeklyPct: Math.round(nonNegNumOrDefault(p.thirdPartyFenPerWeeklyPct, 180)),
             poolReserveFloorPct: normalizePctLimit(p.poolReserveFloorPct, 95),
             memberWeeklyCapPct: normalizePctLimit(p.memberWeeklyCapPct, 100),
             applyCapToOwner: p.applyCapToOwner !== false,
