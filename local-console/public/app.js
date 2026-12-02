@@ -13,6 +13,12 @@ let activeGroupId = (() => {
 })();
 const DEFAULT_RELEASES_URL = "https://github.com/Curelove/agy-family-ledger/releases";
 let currentGroups = [];
+let currentTemplates = [];
+let templatesLoadState = "loading"; // 'loading' | 'ok' | 'error'
+let templatesLoadError = "";
+let editingTemplateId = "";
+let activeApplyState = null;
+let activeRenameGroupId = "";
 let currentDash = null;
 let currentConsoleCfg = null;
 let activeTopupTarget = null;
@@ -33,6 +39,50 @@ function nonNegNumOrDefault(val, defVal) {
   if (val === undefined || val === null || val === "") return defVal;
   const n = Number(val);
   return Number.isFinite(n) && n >= 0 ? n : defVal;
+}
+
+function normalizeThirdPartyPricingMode(raw) {
+  return String(raw || "").trim().toLowerCase() === "linked_gemini" ? "linked_gemini" : "flat";
+}
+
+function normalizeOwnerReclaimHours(val) {
+  const n = Math.round(Number(val));
+  if (!Number.isFinite(n) || n < 1) return 24;
+  return Math.min(72, n);
+}
+
+function normalizeOwnerReclaimThresholdPct(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 1) return 20;
+  return Math.round(Math.min(95, n) * 10) / 10;
+}
+
+function normalizePctLimit(val, max = 100) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.round(Math.min(max, Math.max(0, n)) * 10) / 10;
+}
+
+function fmtPctLabel(v) {
+  const n = Number(v) || 0;
+  return Number.isInteger(n) ? `${n}%` : `${n.toFixed(1)}%`;
+}
+
+function fmtFenPerPct(fen) {
+  return `¥${((Number(fen) || 0) / 100).toFixed(2)}/1%`;
+}
+
+function fmtAlertKindBadge(kind) {
+  const k = String(kind || "").trim().toLowerCase();
+  if (k === "owner_quota_reclaim") return { label: "末期余量回收", cls: "reclaim" };
+  if (k === "member_cap_reached") return { label: "单人超上限参考", cls: "warn" };
+  if (k === "pool_violation" || k === "rule_violation_3p") return { label: "3P 使用违规", cls: "danger" };
+  if (k === "blackhole_critical") return { label: "严重未统计掉量", cls: "danger" };
+  if (k === "blackhole_warn") return { label: "未统计掉量提醒", cls: "warn" };
+  if (k === "low_balance") return { label: "余额偏低", cls: "warn" };
+  if (k === "rule_change") return { label: "规则变更", cls: "info" };
+  if (k === "quota_reset") return { label: "配额重置", cls: "info" };
+  return null;
 }
 
 function sanitizeGithubUpdateUrl(rawUrl, fallbackUrl = DEFAULT_RELEASES_URL) {
@@ -331,13 +381,19 @@ function renderMemberList(members) {
       const pendCls = isPendingJoin ? "pending-join" : "";
       const archCls = isArchived ? "archived" : "";
 
+      const l3p = m.week?.linked3p?.enabled ? m.week.linked3p : null;
+      const linkedRowSubHtml =
+        prepaid && !isOwner && l3p && Number(m.week?.thirdPartyPct || 0) > 0
+          ? `<div class="balance-sub-linked">3P 补贴 ${Number(l3p.subsidizedPct || 0).toFixed(1)}% · 超出 ${Number(l3p.overPct || 0).toFixed(1)}%</div>`
+          : "";
+
       let rightMetricHtml = "";
       if (isPendingJoin) {
         rightMetricHtml = `<div class="balance-amt">待入组</div><div class="balance-cap">个人消耗不计入本组</div>`;
       } else if (prepaid) {
         rightMetricHtml = isOwner
           ? `<div class="balance-amt">Gemini ${gPct}% · 3P ${pPct}%</div><div class="balance-cap">组长免计费</div>`
-          : `<div class="balance-amt ${m.isLowBalance ? "low" : ""}">${yuan(m.balanceFen)}</div><div class="balance-cap">本周期 ${yuan(weekTotalCost)}</div>`;
+          : `<div class="balance-amt ${m.isLowBalance ? "low" : ""}">${yuan(m.balanceFen)}</div><div class="balance-cap">本周期 ${yuan(weekTotalCost)}</div>${linkedRowSubHtml}`;
       } else {
         rightMetricHtml = `<div class="balance-amt">Gemini ${gPct}% · 3P ${pPct}%</div><div class="balance-cap">本周期用量</div>`;
       }
@@ -377,7 +433,7 @@ function renderMemberList(members) {
         tags.push(`<span class="role-tag pine">${Number(m.onlineDeviceCount)} 台设备</span>`);
       }
       if (!isArchived && m.isLegacyClient) {
-        tags.push(`<span class="role-tag muted" title="升级到 v1.8.0 后支持切号防混账、自动入组探测与模型分池修复">v${escapeHtml(m.lastClientVersion)}</span>`);
+        tags.push(`<span class="role-tag muted" title="升级到 v1.9.0 后支持切号防混账、自动入组探测、模型分池修复与一键安全更新">v${escapeHtml(m.lastClientVersion)}</span>`);
       }
       if (!isArchived && m.needsRuleConfirm) tags.push('<span class="role-tag warn">待确认新规则</span>');
       if (!isArchived && m.poolViolated) tags.push('<span class="role-tag warn">误用 3P</span>');
@@ -470,6 +526,11 @@ function renderMemberList(members) {
               <div class="drawer-cell">
                 <div class="dk">本周期 Claude 3P 用量</div>
                 <div class="dv">${pPct}%${prepaid && !isOwner ? "（" + yuan(m.week?.thirdPartyChargeFen) + "）" : ""}</div>
+                ${
+                  l3p
+                    ? `<div class="dv-sub">补贴 ${Number(l3p.subsidizedPct || 0).toFixed(1)}%（${yuan(l3p.subFenPerPct)}/1%） · 超出 ${Number(l3p.overPct || 0).toFixed(1)}%（${yuan(l3p.overFenPerPct)}/1%） · 关联 Gemini ${Number(l3p.linkedGeminiPct || 0).toFixed(1)}%</div>`
+                    : ""
+                }
               </div>
               <div class="drawer-cell">
                 <div class="dk">近 5 小时活跃参考</div>
@@ -518,14 +579,27 @@ function renderActivityFeed(dash) {
     }
   }
   for (const a of (dash.recentAllocations || []).slice(0, 12)) {
-    const poolText = a.pool_key === "3p" ? "Claude 3P" : "Gemini";
-    items.push({
-      ts: a.slice_start_ms || Date.parse(a.created_at) || 0,
-      title: `${a.member_name || a.member_id} · ${poolText} ${Number(a.attributed_pct || 0).toFixed(2)}%`,
-      meta: `${fmtTime(a.created_at)} · 当次总池降 ${Number(a.pool_drop_pct || 0).toFixed(2)}%（占 ${(Number(a.member_share_ratio || 0) * 100).toFixed(0)}%）`,
-      amt: prepaid && a.charge_fen > 0 ? "-" + yuan(a.charge_fen) : Number(a.attributed_pct || 0).toFixed(2) + "%",
-      cls: "neg",
-    });
+    const chargeFen = Number(a.charge_fen || 0);
+    const isRebate = chargeFen < 0 || String(a.id || "").startsWith("3p_rebate:");
+    const pricingNote = String(a.pricing_note || "").trim();
+    if (isRebate) {
+      items.push({
+        ts: Date.parse(a.created_at) || a.slice_start_ms || 0,
+        title: `${a.member_name || a.member_id} · Claude 3P 联动补贴退差返还`,
+        meta: `${fmtTime(a.created_at)} · ${pricingNote || "补用 Gemini 触发前期 3P 补贴退差"}`,
+        amt: "+" + yuan(Math.abs(chargeFen)),
+        cls: "pos",
+      });
+    } else {
+      const poolText = a.pool_key === "3p" ? "Claude 3P" : "Gemini";
+      items.push({
+        ts: a.slice_start_ms || Date.parse(a.created_at) || 0,
+        title: `${a.member_name || a.member_id} · ${poolText} ${Number(a.attributed_pct || 0).toFixed(2)}%`,
+        meta: `${fmtTime(a.created_at)} · 当次总池降 ${Number(a.pool_drop_pct || 0).toFixed(2)}%（占 ${(Number(a.member_share_ratio || 0) * 100).toFixed(0)}%）${pricingNote ? " · " + pricingNote : ""}`,
+        amt: prepaid && chargeFen > 0 ? "-" + yuan(chargeFen) : Number(a.attributed_pct || 0).toFixed(2) + "%",
+        cls: "neg",
+      });
+    }
   }
   items.sort((a, b) => b.ts - a.ts);
 
@@ -584,6 +658,7 @@ function renderRuleChanges(list) {
       (r) => `
       <div class="rule-history-item">
         <div><strong>v${Number(r.rule_version)}</strong> · ${escapeHtml(r.next_summary)}</div>
+        ${r.note ? `<div class="rule-history-meta" style="color:var(--ink-soft);">变更说明：${escapeHtml(r.note)}</div>` : ""}
         <div class="rule-history-meta">${escapeHtml(fmtTime(r.created_at))} · 原为：${escapeHtml(r.prev_summary)}</div>
       </div>`
     )
@@ -593,27 +668,39 @@ function renderRuleChanges(list) {
 function renderAlerts(alerts) {
   const el = $("alert-list");
   if (!alerts || alerts.length === 0) {
-    el.innerHTML = '<div class="empty-box">目前全组用量记录正常，没有未匹配的异常掉量。</div>';
+    el.innerHTML = '<div class="empty-box">目前全组状态正常，没有未处理的提醒或异常记录。</div>';
     return;
   }
   el.innerHTML = alerts
-    .map(
-      (a) => `
+    .map((a) => {
+      const badge = fmtAlertKindBadge(a.kind);
+      const badgeHtml = badge
+        ? `<span class="alert-kind-tag ${escapeHtml(badge.cls)}">${escapeHtml(badge.label)}</span>`
+        : "";
+      return `
       <article class="alert-card ${escapeHtml(a.severity)} ${a.acknowledged ? "acked" : ""}">
         <div style="min-width:0;flex:1;">
-          <div class="alert-title">${escapeHtml(a.title)}</div>
+          <div class="alert-title">${badgeHtml}<span>${escapeHtml(a.title)}</span></div>
           <div class="alert-detail">${escapeHtml(a.detail)}</div>
           <div class="alert-time">${escapeHtml(fmtTime(a.created_at))}${a.acknowledged ? " · 已读" : ""}</div>
         </div>
         ${!a.acknowledged ? `<button class="btn-ghost" data-ack-alert="${escapeHtml(a.id)}">标记已读</button>` : ""}
-      </article>`
-    )
+      </article>`;
+    })
     .join("");
 }
 
 function syncSettingsFormVisibility() {
   const selectedLedgerMode = document.querySelector('input[name="ledger-mode"]:checked')?.value || "board_only";
   $("prepaid-price-box").hidden = selectedLedgerMode !== "prepaid";
+
+  const selectedTpMode = document.querySelector('input[name="tp-pricing-mode"]:checked')?.value || "flat";
+  const isLinked3p = selectedTpMode === "linked_gemini";
+  if ($("tp-flat-price-wrap")) $("tp-flat-price-wrap").hidden = isLinked3p;
+  if ($("tp-linked-price-wrap")) $("tp-linked-price-wrap").hidden = !isLinked3p;
+
+  const reclaimEnabled = Boolean($("set-owner-reclaim-enabled")?.checked);
+  if ($("owner-reclaim-fields")) $("owner-reclaim-fields").hidden = !reclaimEnabled;
 
   const selectedConsoleMode = document.querySelector('input[name="console-mode"]:checked')?.value || "local";
   $("cloud-cfg-box").hidden = selectedConsoleMode !== "cloud";
@@ -636,10 +723,19 @@ function renderSharedHashStatus() {
 }
 
 function updatePricePreview() {
-  const gemYuan = Math.max(0, Number($("set-gem-price").value) || 0);
-  const p3Yuan = Math.max(0, Number($("set-3p-price").value) || 0);
-  $("price-preview-line").textContent =
-    `按当前单价：Gemini 消耗 5% 约 ¥${(gemYuan * 5).toFixed(2)}，Claude 3P 消耗 5% 约 ¥${(p3Yuan * 5).toFixed(2)}`;
+  const gemYuan = Math.max(0, nonNegNumOrDefault($("set-gem-price").value, 1));
+  const tpMode = document.querySelector('input[name="tp-pricing-mode"]:checked')?.value || "flat";
+  if (tpMode === "linked_gemini") {
+    const subYuan = Math.max(0, nonNegNumOrDefault($("set-3p-linked-sub")?.value, 0.6));
+    const overYuan = Math.max(0, nonNegNumOrDefault($("set-3p-linked-over")?.value, 1.2));
+    const demo3pCost = 4 * subYuan + 2 * overYuan;
+    $("price-preview-line").textContent =
+      `联动示例：若成员本周期用 Gemini 4%（¥${(gemYuan * 4).toFixed(2)}）+ Claude 3P 6%，其中 4% 享补贴价 ¥${subYuan.toFixed(2)}/1%、超出 2% 按稀缺价 ¥${overYuan.toFixed(2)}/1%，3P 合计 ¥${demo3pCost.toFixed(2)}（后补 Gemini 自动退差）`;
+  } else {
+    const p3Yuan = Math.max(0, nonNegNumOrDefault($("set-3p-price").value, 1.8));
+    $("price-preview-line").textContent =
+      `按当前单价：Gemini 消耗 5% 约 ¥${(gemYuan * 5).toFixed(2)}，Claude 3P 消耗 5% 约 ¥${(p3Yuan * 5).toFixed(2)}`;
+  }
 }
 
 function updateUsageRulePreview() {
@@ -647,12 +743,15 @@ function updateUsageRulePreview() {
   const cap = Math.max(0, Math.min(100, Number($("set-member-cap").value) || 0));
   const applyOwner = $("set-apply-cap-owner").checked;
   const restrict3p = $("set-restrict-3p").checked;
+  const reclaimEnabled = Boolean($("set-owner-reclaim-enabled")?.checked);
+  const reclaimHours = normalizeOwnerReclaimHours($("set-owner-reclaim-hours")?.value);
+  const reclaimThreshold = normalizeOwnerReclaimThresholdPct($("set-owner-reclaim-threshold")?.value);
   const note = $("set-usage-note").value.trim();
-  const fmtL = (v) => (Number.isInteger(v) ? v + "%" : v.toFixed(1) + "%");
   const parts = [];
-  if (floor > 0) parts.push(`总池剩余 ${fmtL(floor)} 时暂停非紧急任务`);
-  if (cap > 0) parts.push(`单人每周期上限 ${fmtL(cap)}（${applyOwner ? "全员同等适用" : "适用于普通成员"}）`);
+  if (floor > 0) parts.push(`总池剩余 ${fmtPctLabel(floor)} 时暂停非紧急任务`);
+  if (cap > 0) parts.push(`单人每周期上限 ${fmtPctLabel(cap)}（${applyOwner ? "全员同等适用" : "适用于普通成员"}）`);
   if (restrict3p) parts.push("普通成员仅限 Gemini 池（禁用 Claude 3P）");
+  if (reclaimEnabled) parts.push(`重置前 ${reclaimHours}h 余量超 ${fmtPctLabel(reclaimThreshold)} 由组长切号回收`);
   if (note) parts.push(`补充说明：${note.length > 36 ? note.slice(0, 36) + "…" : note}`);
   $("usage-rule-preview").textContent = parts.length
     ? `成员侧边栏公示预览：${parts.join("；")}`
@@ -712,6 +811,9 @@ function applyDashboard(dash, { forceRefillForms = false } = {}) {
   if (ur.hasUsageRules) {
     $("ov-convention-ver").textContent = `v${Number(s.rule_version || 1)}`;
     $("ov-floor-reached-tag").hidden = !Boolean(ur.poolFloor?.anyReached);
+    if ($("ov-reclaim-ready-tag")) {
+      $("ov-reclaim-ready-tag").hidden = !Boolean(ur.ownerReclaim?.anyQualifies);
+    }
     $("ov-convention-text").textContent = ur.summaryText || "";
   }
 
@@ -764,11 +866,30 @@ function applyDashboard(dash, { forceRefillForms = false } = {}) {
     $("set-show-peers").checked = s.show_peer_shares_to_members !== false;
     $("set-broadcast-blackhole").checked = s.broadcast_blackhole_to_members !== false;
     $("set-gem-price").value = (nonNegNumOrDefault(s.gemini_fen_per_weekly_pct, 100) / 100).toFixed(2);
+    const tpModeVal = normalizeThirdPartyPricingMode(s.third_party_pricing_mode);
+    for (const r of document.querySelectorAll('input[name="tp-pricing-mode"]')) {
+      r.checked = r.value === tpModeVal;
+    }
     $("set-3p-price").value = (nonNegNumOrDefault(s.third_party_fen_per_weekly_pct, 180) / 100).toFixed(2);
+    if ($("set-3p-linked-sub")) {
+      $("set-3p-linked-sub").value = (nonNegNumOrDefault(s.third_party_linked_sub_fen_per_pct, 60) / 100).toFixed(2);
+    }
+    if ($("set-3p-linked-over")) {
+      $("set-3p-linked-over").value = (nonNegNumOrDefault(s.third_party_linked_over_fen_per_pct, 120) / 100).toFixed(2);
+    }
     $("set-pool-floor").value = Number(s.pool_reserve_floor_pct || 0);
     $("set-member-cap").value = Number(s.member_weekly_cap_pct || 0);
     $("set-apply-cap-owner").checked = s.apply_cap_to_owner !== false;
     $("set-restrict-3p").checked = Boolean(s.restrict_3p_for_members);
+    if ($("set-owner-reclaim-enabled")) {
+      $("set-owner-reclaim-enabled").checked = Boolean(s.owner_reclaim_enabled);
+    }
+    if ($("set-owner-reclaim-hours")) {
+      $("set-owner-reclaim-hours").value = normalizeOwnerReclaimHours(s.owner_reclaim_hours);
+    }
+    if ($("set-owner-reclaim-threshold")) {
+      $("set-owner-reclaim-threshold").value = normalizeOwnerReclaimThresholdPct(s.owner_reclaim_threshold_pct);
+    }
     $("set-usage-note").value = s.usage_rule_note || "";
     $("set-warn-pct").value = Number(s.blackhole_warn_missing_pct) || 5;
     $("set-crit-pct").value = Number(s.blackhole_critical_missing_pct) || 15;
@@ -861,6 +982,7 @@ async function refreshAll({ showLoading = false, forceRefillForms = false } = {}
     }
     applyDashboard(dash, { forceRefillForms });
     if ($("console-error-bar")) $("console-error-bar").hidden = true;
+    void loadTemplates({ silent: true });
   } catch (err) {
     if (mySeq !== dashboardReqSeq) return;
     const errBar = $("console-error-bar");
@@ -888,6 +1010,36 @@ async function switchGroup(nextGroupId) {
   await refreshAll({ showLoading: true, forceRefillForms: true });
 }
 
+function updateCreateGroupRulePreview() {
+  const sel = $("create-group-copy-from");
+  const box = $("create-group-rule-preview");
+  if (!sel || !box) return;
+  const val = String(sel.value || "");
+  if (val.startsWith("tpl:")) {
+    const tid = val.slice(4);
+    const tpl = currentTemplates.find((t) => t.id === tid);
+    if (tpl) {
+      const rec = Number(tpl.rules?.recommended_member_count || 0);
+      const recHtml =
+        rec >= 2
+          ? `<div class="tpl-prev-rec">推荐 ${rec} 人组（1 组长 + ${rec - 1} 组员）</div>`
+          : rec === 1
+            ? `<div class="tpl-prev-rec">推荐 1 人组</div>`
+            : "";
+      box.innerHTML = `${recHtml}<div>${escapeHtml(tpl.summaryText || tpl.description || "")}</div>`;
+      return;
+    }
+  } else if (val.startsWith("grp:")) {
+    const gid = val.slice(4);
+    const grp = currentGroups.find((g) => g.id === gid);
+    if (grp) {
+      box.textContent = `将复制家庭组「${grp.name}」当前的记账模式与使用约定（新组规则版本从 v1 起算，不会复制成员与账目）。`;
+      return;
+    }
+  }
+  box.textContent = "纯看板模式（仅统计用量占比，不计费用，后续可随时在「设置」中调整或套用模板）。";
+}
+
 function openCreateGroupModal() {
   $("create-group-name").value = "";
   $("create-group-owner-email").value = "";
@@ -896,15 +1048,554 @@ function openCreateGroupModal() {
   const sel = $("create-group-copy-from");
   if (sel) {
     const activeGroups = currentGroups.filter((g) => g.status !== "archived");
+    const tplOpts = currentTemplates
+      .map((t) => {
+        const rec = Number(t.rules?.recommended_member_count || 0);
+        const recSuffix = rec > 0 ? `（推荐 ${rec} 人组）` : "";
+        return `<option value="tpl:${escapeHtml(t.id)}">${escapeHtml(t.name)}${recSuffix}</option>`;
+      })
+      .join("");
+    const grpOpts = activeGroups
+      .map((g) => `<option value="grp:${escapeHtml(g.id)}">复制「${escapeHtml(g.name)}」的记账模式与规则</option>`)
+      .join("");
     sel.innerHTML =
       '<option value="">使用默认纯看板规则</option>' +
-      activeGroups
-        .map((g) => `<option value="${escapeHtml(g.id)}">复制「${escapeHtml(g.name)}」的记账模式与规则</option>`)
-        .join("");
-    sel.value = activeGroups.some((g) => g.id === activeGroupId) ? activeGroupId : "";
+      (tplOpts ? `<optgroup label="从规则模板库选用">${tplOpts}</optgroup>` : "") +
+      (grpOpts ? `<optgroup label="复制现有家庭组规则">${grpOpts}</optgroup>` : "");
+    sel.value = "";
+    updateCreateGroupRulePreview();
   }
   $("modal-create-group").hidden = false;
   $("create-group-name").focus();
+}
+
+function openRenameGroupModal() {
+  const gid = currentDash?.group?.id || activeGroupId;
+  const curName = currentDash?.group?.name || currentDash?.settings?.family_name || "";
+  activeRenameGroupId = gid;
+  if ($("rename-group-id-label")) $("rename-group-id-label").textContent = gid;
+  if ($("rename-group-input")) $("rename-group-input").value = curName;
+  if ($("rename-group-error")) {
+    $("rename-group-error").hidden = true;
+    $("rename-group-error").textContent = "";
+  }
+  $("modal-rename-group").hidden = false;
+  $("rename-group-input")?.focus();
+  $("rename-group-input")?.select();
+}
+
+async function loadTemplates({ silent = false } = {}) {
+  if (!silent) {
+    templatesLoadState = "loading";
+    templatesLoadError = "";
+    renderTemplateList();
+  }
+  try {
+    const res = await api("/api/admin/templates");
+    currentTemplates = Array.isArray(res.templates) ? res.templates : [];
+    templatesLoadState = "ok";
+    templatesLoadError = "";
+  } catch (err) {
+    templatesLoadState = "error";
+    templatesLoadError = err?.message || "读取规则模板失败";
+  }
+  renderTemplateList();
+}
+
+function renderTemplateList() {
+  const el = $("template-list");
+  if (!el) return;
+  if (templatesLoadState === "loading") {
+    el.innerHTML = '<div class="empty-box">正在加载规则模板…</div>';
+    return;
+  }
+  if (templatesLoadState === "error") {
+    el.innerHTML = `
+      <div class="modal-err-box" style="margin-top:0;">
+        <span>加载模板失败：${escapeHtml(templatesLoadError)}</span>
+        <button type="button" class="btn-soft" data-retry-templates="1">重试加载</button>
+      </div>`;
+    return;
+  }
+  if (!currentTemplates || currentTemplates.length === 0) {
+    el.innerHTML = '<div class="empty-box">尚未保存任何规则模板，点击上方「新建模板」或「当前组存为模板」即可创建。</div>';
+    return;
+  }
+  el.innerHTML = currentTemplates
+    .map((t) => {
+      const r = t.rules || {};
+      const isPrepaid = r.ledger_mode === "prepaid";
+      const isLinked = isPrepaid && normalizeThirdPartyPricingMode(r.third_party_pricing_mode) === "linked_gemini";
+      const recCount = Number(r.recommended_member_count || 0);
+      const tags = [];
+      if (t.isBuiltin) tags.push('<span class="role-tag pine">预置</span>');
+      if (recCount > 0) tags.push(`<span class="role-tag muted">推荐 ${recCount} 人组</span>`);
+      if (isLinked) tags.push('<span class="role-tag">按量 · 3P 联动</span>');
+      else if (isPrepaid) tags.push('<span class="role-tag">按量记账</span>');
+      else tags.push('<span class="role-tag muted">纯看板</span>');
+      return `
+        <article class="template-card" data-template-id="${escapeHtml(t.id)}">
+          <div class="template-card-head">
+            <div class="template-card-name">${escapeHtml(t.name)}</div>
+            <div class="template-card-tags">${tags.join("")}</div>
+          </div>
+          ${t.description ? `<div class="template-card-desc">${escapeHtml(t.description)}</div>` : ""}
+          <div class="template-card-summary">${escapeHtml(t.summaryText || "")}</div>
+          <div class="template-card-actions">
+            <button type="button" class="btn-pine-soft" data-tpl-op="apply" data-tpl-id="${escapeHtml(t.id)}">应用到当前组</button>
+            <div class="template-card-ops-right">
+              <button type="button" class="btn-soft" data-tpl-op="edit" data-tpl-id="${escapeHtml(t.id)}">编辑</button>
+              <button type="button" class="btn-danger-soft" data-tpl-op="delete" data-tpl-id="${escapeHtml(t.id)}">删除</button>
+            </div>
+          </div>
+        </article>`;
+    })
+    .join("");
+}
+
+function collectSettingsFormRules() {
+  const ledgerMode = document.querySelector('input[name="ledger-mode"]:checked')?.value === "prepaid" ? "prepaid" : "board_only";
+  const quotaAuth =
+    document.querySelector('input[name="quota-authority"]:checked')?.value || "owner_with_failover";
+  const tpMode = normalizeThirdPartyPricingMode(
+    document.querySelector('input[name="tp-pricing-mode"]:checked')?.value || "flat"
+  );
+  const gemFen = Math.round(nonNegNumOrDefault($("set-gem-price")?.value, 1) * 100);
+  const flat3pFen = Math.round(nonNegNumOrDefault($("set-3p-price")?.value, 1.8) * 100);
+  const subFen = Math.round(nonNegNumOrDefault($("set-3p-linked-sub")?.value, 0.6) * 100);
+  const overFen = Math.round(nonNegNumOrDefault($("set-3p-linked-over")?.value, 1.2) * 100);
+  const reclaimEnabled = Boolean($("set-owner-reclaim-enabled")?.checked);
+  const reclaimHours = normalizeOwnerReclaimHours($("set-owner-reclaim-hours")?.value);
+  const reclaimThreshold = normalizeOwnerReclaimThresholdPct($("set-owner-reclaim-threshold")?.value);
+
+  return {
+    ledger_mode: ledgerMode,
+    pricing_mode: "weekly_pct",
+    gemini_fen_per_weekly_pct: gemFen,
+    third_party_pricing_mode: tpMode,
+    third_party_fen_per_weekly_pct: tpMode === "linked_gemini" ? overFen : flat3pFen,
+    third_party_linked_sub_fen_per_pct: subFen,
+    third_party_linked_over_fen_per_pct: overFen,
+    default_low_balance_fen: nonNegNumOrDefault(currentDash?.settings?.default_low_balance_fen, 200),
+    pool_reserve_floor_pct: normalizePctLimit($("set-pool-floor")?.value, 95),
+    member_weekly_cap_pct: normalizePctLimit($("set-member-cap")?.value, 100),
+    apply_cap_to_owner: Boolean($("set-apply-cap-owner")?.checked),
+    restrict_3p_for_members: Boolean($("set-restrict-3p")?.checked),
+    owner_reclaim_enabled: reclaimEnabled,
+    owner_reclaim_hours: reclaimHours,
+    owner_reclaim_threshold_pct: reclaimThreshold,
+    usage_rule_note: String($("set-usage-note")?.value || "").trim().slice(0, 180),
+    quota_snapshot_authority: quotaAuth,
+    show_peer_shares_to_members: Boolean($("set-show-peers")?.checked),
+    broadcast_blackhole_to_members: Boolean($("set-broadcast-blackhole")?.checked),
+    blackhole_warn_missing_pct: Number($("set-warn-pct")?.value) || 5,
+    blackhole_critical_missing_pct: Number($("set-crit-pct")?.value) || 15,
+  };
+}
+
+function syncTemplateEditorVisibility() {
+  const mode = document.querySelector('input[name="tpl-ledger-mode"]:checked')?.value || "board_only";
+  if ($("tpl-prepaid-box")) $("tpl-prepaid-box").hidden = mode !== "prepaid";
+  const tpMode = document.querySelector('input[name="tpl-3p-mode"]:checked')?.value || "flat";
+  const isLinked = tpMode === "linked_gemini";
+  if ($("tpl-3p-flat-wrap")) $("tpl-3p-flat-wrap").hidden = isLinked;
+  if ($("tpl-3p-linked-wrap")) $("tpl-3p-linked-wrap").hidden = !isLinked;
+  if ($("tpl-reclaim-fields")) {
+    $("tpl-reclaim-fields").hidden = !Boolean($("tpl-reclaim-enabled")?.checked);
+  }
+}
+
+function openTemplateEditorModal({ mode = "create", template = null, seedRules = null, seedName = "" } = {}) {
+  editingTemplateId = mode === "edit" && template?.id ? template.id : "";
+  const titleEl = $("modal-template-editor-title");
+  if (titleEl) {
+    titleEl.textContent =
+      mode === "edit" ? "编辑规则模板" : seedRules ? "将当前组规则另存为模板" : "新建规则模板";
+  }
+  const rules = template?.rules || seedRules || {
+    ledger_mode: "board_only",
+    gemini_fen_per_weekly_pct: 90,
+    third_party_pricing_mode: "flat",
+    third_party_fen_per_weekly_pct: 180,
+    third_party_linked_sub_fen_per_pct: 60,
+    third_party_linked_over_fen_per_pct: 120,
+    default_low_balance_fen: 200,
+    pool_reserve_floor_pct: 0,
+    member_weekly_cap_pct: 0,
+    apply_cap_to_owner: true,
+    restrict_3p_for_members: false,
+    owner_reclaim_enabled: false,
+    owner_reclaim_hours: 24,
+    owner_reclaim_threshold_pct: 20,
+    usage_rule_note: "",
+    quota_snapshot_authority: "owner_with_failover",
+    show_peer_shares_to_members: true,
+    broadcast_blackhole_to_members: true,
+    blackhole_warn_missing_pct: 5,
+    blackhole_critical_missing_pct: 15,
+  };
+
+  $("tpl-edit-name").value = template?.name || seedName || "";
+  $("tpl-edit-desc").value = template?.description || "";
+  $("tpl-edit-rec-count").value = rules.recommended_member_count ? String(rules.recommended_member_count) : "";
+
+  const lMode = rules.ledger_mode === "prepaid" ? "prepaid" : "board_only";
+  for (const r of document.querySelectorAll('input[name="tpl-ledger-mode"]')) {
+    r.checked = r.value === lMode;
+  }
+  const tpMode = normalizeThirdPartyPricingMode(rules.third_party_pricing_mode);
+  for (const r of document.querySelectorAll('input[name="tpl-3p-mode"]')) {
+    r.checked = r.value === tpMode;
+  }
+  $("tpl-gem-price").value = (nonNegNumOrDefault(rules.gemini_fen_per_weekly_pct, 90) / 100).toFixed(2);
+  $("tpl-low-bal-yuan").value = (nonNegNumOrDefault(rules.default_low_balance_fen, 200) / 100).toFixed(2);
+  $("tpl-3p-flat-price").value = (nonNegNumOrDefault(rules.third_party_fen_per_weekly_pct, 180) / 100).toFixed(2);
+  $("tpl-3p-sub-price").value = (nonNegNumOrDefault(rules.third_party_linked_sub_fen_per_pct, 60) / 100).toFixed(2);
+  $("tpl-3p-over-price").value = (nonNegNumOrDefault(rules.third_party_linked_over_fen_per_pct, 120) / 100).toFixed(2);
+  $("tpl-pool-floor").value = normalizePctLimit(rules.pool_reserve_floor_pct, 95);
+  $("tpl-member-cap").value = normalizePctLimit(rules.member_weekly_cap_pct, 100);
+  $("tpl-apply-cap-owner").checked = rules.apply_cap_to_owner !== false;
+  $("tpl-restrict-3p").checked = Boolean(rules.restrict_3p_for_members);
+  $("tpl-reclaim-enabled").checked = Boolean(rules.owner_reclaim_enabled);
+  $("tpl-reclaim-hours").value = normalizeOwnerReclaimHours(rules.owner_reclaim_hours);
+  $("tpl-reclaim-threshold").value = normalizeOwnerReclaimThresholdPct(rules.owner_reclaim_threshold_pct);
+  $("tpl-usage-note").value = String(rules.usage_rule_note || "");
+  $("tpl-quota-authority").value =
+    rules.quota_snapshot_authority === "owner_only" || rules.quota_snapshot_authority === "all_members"
+      ? rules.quota_snapshot_authority
+      : "owner_with_failover";
+  $("tpl-show-peers").checked = rules.show_peer_shares_to_members !== false;
+  $("tpl-broadcast-blackhole").checked = rules.broadcast_blackhole_to_members !== false;
+  $("tpl-warn-pct").value = Number(rules.blackhole_warn_missing_pct) || 5;
+  $("tpl-crit-pct").value = Number(rules.blackhole_critical_missing_pct) || 15;
+
+  $("tpl-editor-error").hidden = true;
+  $("tpl-editor-error").textContent = "";
+  syncTemplateEditorVisibility();
+  $("modal-template-editor").hidden = false;
+  $("tpl-edit-name").focus();
+}
+
+function computeTemplateDiff(curSettings, tplRules) {
+  const s = curSettings || {};
+  const r = tplRules || {};
+  const diffs = [];
+  const patch = {};
+
+  const curLedger = s.ledger_mode === "prepaid" ? "prepaid" : "board_only";
+  const tplLedger = r.ledger_mode === "prepaid" ? "prepaid" : "board_only";
+  patch.ledger_mode = tplLedger;
+  if (curLedger !== tplLedger) {
+    diffs.push({
+      label: "记账模式",
+      oldVal: curLedger === "prepaid" ? "按量记账模式" : "纯看板模式",
+      newVal: tplLedger === "prepaid" ? "按量记账模式" : "纯看板模式",
+      bumpsVersion: true,
+    });
+  }
+
+  const curTpMode = normalizeThirdPartyPricingMode(s.third_party_pricing_mode);
+  const tplTpMode = normalizeThirdPartyPricingMode(r.third_party_pricing_mode);
+  const curGem = nonNegNumOrDefault(s.gemini_fen_per_weekly_pct, 100);
+  const tplGem = nonNegNumOrDefault(r.gemini_fen_per_weekly_pct, 100);
+  const curFlat = nonNegNumOrDefault(s.third_party_fen_per_weekly_pct, 180);
+  const tplFlat = nonNegNumOrDefault(r.third_party_fen_per_weekly_pct, 180);
+  const curSub = nonNegNumOrDefault(s.third_party_linked_sub_fen_per_pct, 60);
+  const tplSub = nonNegNumOrDefault(r.third_party_linked_sub_fen_per_pct, 60);
+  const curOver = nonNegNumOrDefault(s.third_party_linked_over_fen_per_pct, 120);
+  const tplOver = nonNegNumOrDefault(r.third_party_linked_over_fen_per_pct, 120);
+
+  if (tplLedger === "prepaid") {
+    patch.gemini_fen_per_weekly_pct = tplGem;
+    if (curLedger !== "prepaid" || curGem !== tplGem) {
+      diffs.push({
+        label: "Gemini 周池单价",
+        oldVal: curLedger === "prepaid" ? fmtFenPerPct(curGem) : "未计费",
+        newVal: fmtFenPerPct(tplGem),
+        bumpsVersion: true,
+      });
+    }
+
+    patch.third_party_pricing_mode = tplTpMode;
+    if (tplTpMode === "linked_gemini") {
+      patch.third_party_linked_sub_fen_per_pct = tplSub;
+      patch.third_party_linked_over_fen_per_pct = tplOver;
+      patch.third_party_fen_per_weekly_pct = tplOver;
+    } else {
+      patch.third_party_fen_per_weekly_pct = tplFlat;
+    }
+
+    const fmt3p = (ledger, mode, flat, sub, over) => {
+      if (ledger !== "prepaid") return "未计费";
+      if (mode === "linked_gemini") {
+        return `联动分段（≤Gemini ${fmtFenPerPct(sub)} · 超出 ${fmtFenPerPct(over)}）`;
+      }
+      return `固定单价 ${fmtFenPerPct(flat)}`;
+    };
+    const tpChanged =
+      curLedger !== "prepaid" ||
+      curTpMode !== tplTpMode ||
+      (tplTpMode === "linked_gemini" ? curSub !== tplSub || curOver !== tplOver : curFlat !== tplFlat);
+    if (tpChanged) {
+      diffs.push({
+        label: "Claude 3P 计费方式与单价",
+        oldVal: fmt3p(curLedger, curTpMode, curFlat, curSub, curOver),
+        newVal: fmt3p(tplLedger, tplTpMode, tplFlat, tplSub, tplOver),
+        bumpsVersion: true,
+      });
+    }
+
+    const curLow = nonNegNumOrDefault(s.default_low_balance_fen, 200);
+    const tplLow = nonNegNumOrDefault(r.default_low_balance_fen, 200);
+    patch.default_low_balance_fen = tplLow;
+    if (curLow !== tplLow) {
+      diffs.push({
+        label: "默认低余额提醒线",
+        oldVal: yuan(curLow),
+        newVal: yuan(tplLow),
+        bumpsVersion: false,
+      });
+    }
+  }
+
+  const curFloor = normalizePctLimit(s.pool_reserve_floor_pct, 95);
+  const tplFloor = normalizePctLimit(r.pool_reserve_floor_pct, 95);
+  patch.pool_reserve_floor_pct = tplFloor;
+  if (curFloor !== tplFloor) {
+    diffs.push({
+      label: "总池保留底线",
+      oldVal: curFloor > 0 ? fmtPctLabel(curFloor) : "不限",
+      newVal: tplFloor > 0 ? fmtPctLabel(tplFloor) : "不限",
+      bumpsVersion: true,
+    });
+  }
+
+  const curCap = normalizePctLimit(s.member_weekly_cap_pct, 100);
+  const tplCap = normalizePctLimit(r.member_weekly_cap_pct, 100);
+  patch.member_weekly_cap_pct = tplCap;
+  if (curCap !== tplCap) {
+    diffs.push({
+      label: "单人周期参考上限",
+      oldVal: curCap > 0 ? fmtPctLabel(curCap) : "不限",
+      newVal: tplCap > 0 ? fmtPctLabel(tplCap) : "不限",
+      bumpsVersion: true,
+    });
+  }
+
+  const curApplyOwner = s.apply_cap_to_owner !== false;
+  const tplApplyOwner = r.apply_cap_to_owner !== false;
+  patch.apply_cap_to_owner = tplApplyOwner;
+  if (curApplyOwner !== tplApplyOwner) {
+    diffs.push({
+      label: "上限适用范围",
+      oldVal: curApplyOwner ? "全员同等适用" : "仅适用于普通成员",
+      newVal: tplApplyOwner ? "全员同等适用" : "仅适用于普通成员",
+      bumpsVersion: true,
+    });
+  }
+
+  const curRestrict3p = Boolean(s.restrict_3p_for_members);
+  const tplRestrict3p = Boolean(r.restrict_3p_for_members);
+  patch.restrict_3p_for_members = tplRestrict3p;
+  if (curRestrict3p !== tplRestrict3p) {
+    diffs.push({
+      label: "普通成员禁用 Claude 3P",
+      oldVal: curRestrict3p ? "已开启（禁用 3P）" : "不限制",
+      newVal: tplRestrict3p ? "已开启（禁用 3P）" : "不限制",
+      bumpsVersion: true,
+    });
+  }
+
+  const curRec = Boolean(s.owner_reclaim_enabled);
+  const tplRec = Boolean(r.owner_reclaim_enabled);
+  const curRecH = normalizeOwnerReclaimHours(s.owner_reclaim_hours);
+  const tplRecH = normalizeOwnerReclaimHours(r.owner_reclaim_hours);
+  const curRecT = normalizeOwnerReclaimThresholdPct(s.owner_reclaim_threshold_pct);
+  const tplRecT = normalizeOwnerReclaimThresholdPct(r.owner_reclaim_threshold_pct);
+  patch.owner_reclaim_enabled = tplRec;
+  if (tplRec) {
+    patch.owner_reclaim_hours = tplRecH;
+    patch.owner_reclaim_threshold_pct = tplRecT;
+  }
+  const recChanged = curRec !== tplRec || (tplRec && (curRecH !== tplRecH || curRecT !== tplRecT));
+  if (recChanged) {
+    diffs.push({
+      label: "组长末期余量回收约定",
+      oldVal: curRec ? `重置前 ${curRecH}h 余量超 ${fmtPctLabel(curRecT)} 回收` : "未开启",
+      newVal: tplRec ? `重置前 ${tplRecH}h 余量超 ${fmtPctLabel(tplRecT)} 回收` : "未开启",
+      bumpsVersion: true,
+    });
+  }
+
+  const curNote = String(s.usage_rule_note || "").trim();
+  const tplNote = String(r.usage_rule_note || "").trim();
+  patch.usage_rule_note = tplNote;
+  if (curNote !== tplNote) {
+    diffs.push({
+      label: "文字补充说明",
+      oldVal: curNote || "（无）",
+      newVal: tplNote || "（无）",
+      bumpsVersion: true,
+    });
+  }
+
+  const curAuth =
+    s.quota_snapshot_authority === "owner_only" || s.quota_snapshot_authority === "all_members"
+      ? s.quota_snapshot_authority
+      : "owner_with_failover";
+  const tplAuth =
+    r.quota_snapshot_authority === "owner_only" || r.quota_snapshot_authority === "all_members"
+      ? r.quota_snapshot_authority
+      : "owner_with_failover";
+  patch.quota_snapshot_authority = tplAuth;
+  if (curAuth !== tplAuth) {
+    diffs.push({
+      label: "水位同步权限",
+      oldVal: fmtQuotaAuthorityLabel(curAuth),
+      newVal: fmtQuotaAuthorityLabel(tplAuth),
+      bumpsVersion: false,
+    });
+  }
+
+  const curPeers = s.show_peer_shares_to_members !== false;
+  const tplPeers = r.show_peer_shares_to_members !== false;
+  patch.show_peer_shares_to_members = tplPeers;
+  if (curPeers !== tplPeers) {
+    diffs.push({
+      label: "向成员公开各人用量",
+      oldVal: curPeers ? "公开" : "隐藏",
+      newVal: tplPeers ? "公开" : "隐藏",
+      bumpsVersion: false,
+    });
+  }
+
+  const curBc = s.broadcast_blackhole_to_members !== false;
+  const tplBc = r.broadcast_blackhole_to_members !== false;
+  patch.broadcast_blackhole_to_members = tplBc;
+  if (curBc !== tplBc) {
+    diffs.push({
+      label: "向成员公示黑洞异常",
+      oldVal: curBc ? "开启" : "关闭",
+      newVal: tplBc ? "开启" : "关闭",
+      bumpsVersion: false,
+    });
+  }
+
+  const curWarn = Number(s.blackhole_warn_missing_pct) || 5;
+  const tplWarn = Number(r.blackhole_warn_missing_pct) || 5;
+  const curCrit = Number(s.blackhole_critical_missing_pct) || 15;
+  const tplCrit = Number(r.blackhole_critical_missing_pct) || 15;
+  patch.blackhole_warn_missing_pct = tplWarn;
+  patch.blackhole_critical_missing_pct = tplCrit;
+  if (curWarn !== tplWarn || curCrit !== tplCrit) {
+    diffs.push({
+      label: "未统计掉量提醒阈值",
+      oldVal: `普通 ${fmtPctLabel(curWarn)} / 严重 ${fmtPctLabel(curCrit)}`,
+      newVal: `普通 ${fmtPctLabel(tplWarn)} / 严重 ${fmtPctLabel(tplCrit)}`,
+      bumpsVersion: false,
+    });
+  }
+
+  const willBumpRuleVersion = diffs.some((d) => d.bumpsVersion);
+  return { diffs, patch, willBumpRuleVersion };
+}
+
+function setApplyTemplateModalUiState(mode, { errorText = "", showRetryLoad = false } = {}) {
+  $("apply-tpl-loading").hidden = mode !== "loading";
+  $("apply-tpl-identical").hidden = mode !== "identical";
+  $("apply-tpl-diff-wrap").hidden = mode !== "diff";
+  const errBox = $("apply-tpl-error");
+  if (errBox) {
+    errBox.hidden = !errorText;
+    if ($("apply-tpl-error-text")) $("apply-tpl-error-text").textContent = errorText;
+    if ($("btn-retry-apply-tpl-load")) $("btn-retry-apply-tpl-load").hidden = !showRetryLoad;
+  }
+  const confirmBtn = $("btn-confirm-apply-template");
+  const cancelBtn = $("btn-cancel-apply-template");
+  if (mode === "diff") {
+    confirmBtn.hidden = false;
+    confirmBtn.disabled = false;
+    cancelBtn.textContent = "取消";
+  } else {
+    confirmBtn.hidden = true;
+    confirmBtn.disabled = true;
+    cancelBtn.textContent = "关闭";
+  }
+}
+
+async function openApplyTemplateModal(tplId) {
+  const tpl = currentTemplates.find((t) => t.id === tplId);
+  if (!tpl) return showToast("未找到该规则模板");
+  const targetGroupId = currentDash?.group?.id || activeGroupId;
+  const targetGroupName = currentDash?.group?.name || currentDash?.settings?.family_name || targetGroupId;
+
+  activeApplyState = {
+    groupId: targetGroupId,
+    groupName: targetGroupName,
+    template: tpl,
+    freshSettings: null,
+    patch: null,
+    diffs: [],
+    willBumpRuleVersion: false,
+  };
+
+  $("apply-tpl-group-name").textContent = targetGroupName;
+  $("apply-tpl-name").textContent = tpl.name;
+  $("apply-tpl-change-note").value = "";
+  setApplyTemplateModalUiState("loading");
+  $("modal-apply-template").hidden = false;
+
+  try {
+    const freshDash = await api(withGroupQuery("/api/admin/dashboard", targetGroupId));
+    if (!activeApplyState || activeApplyState.template.id !== tplId || activeApplyState.groupId !== targetGroupId) {
+      return;
+    }
+    const freshSettings = freshDash.settings || {};
+    const freshGroupName = freshDash.group?.name || freshSettings.family_name || targetGroupName;
+    $("apply-tpl-group-name").textContent = freshGroupName;
+
+    const { diffs, patch, willBumpRuleVersion } = computeTemplateDiff(freshSettings, tpl.rules || {});
+    activeApplyState.groupName = freshGroupName;
+    activeApplyState.freshSettings = freshSettings;
+    activeApplyState.patch = patch;
+    activeApplyState.diffs = diffs;
+    activeApplyState.willBumpRuleVersion = willBumpRuleVersion;
+
+    if (diffs.length === 0) {
+      setApplyTemplateModalUiState("identical");
+      return;
+    }
+
+    const curVer = Math.max(1, Number(freshSettings.rule_version) || 1);
+    const noticeEl = $("apply-tpl-ver-notice");
+    if (willBumpRuleVersion) {
+      noticeEl.textContent = `确认应用后，当前家庭组规则版本将从 v${curVer} 升至 v${curVer + 1}，普通成员需在侧边栏核对确认新约定（不会修改当前家庭组名称「${freshGroupName}」）。`;
+      $("btn-confirm-apply-template").textContent = "确认覆盖并通知成员";
+      $("apply-tpl-note-wrap").hidden = false;
+    } else {
+      noticeEl.textContent = `本次变更仅涉及显示与检测阈值，不会递增规则版本号（当前保持 v${curVer}），也不会修改家庭组名称。`;
+      $("btn-confirm-apply-template").textContent = "确认覆盖配置";
+      $("apply-tpl-note-wrap").hidden = true;
+    }
+
+    $("apply-tpl-diff-body").innerHTML = diffs
+      .map(
+        (d) => `
+        <tr>
+          <td class="diff-field-name">${escapeHtml(d.label)}</td>
+          <td class="diff-old">${escapeHtml(d.oldVal)}</td>
+          <td class="diff-new">${escapeHtml(d.newVal)}</td>
+        </tr>`
+      )
+      .join("");
+
+    setApplyTemplateModalUiState("diff");
+  } catch (err) {
+    setApplyTemplateModalUiState("error", {
+      errorText: "获取最新规则失败：" + (err?.message || "请检查网络连接"),
+      showRetryLoad: true,
+    });
+  }
 }
 
 async function openInviteModal(memberId) {
@@ -974,9 +1665,21 @@ document.querySelectorAll(".index-tab").forEach((btn) => {
   });
 });
 
-document.querySelectorAll('input[name="ledger-mode"], input[name="console-mode"], input[name="account-isolation-mode"]').forEach((el) => {
-  el.addEventListener("change", syncSettingsFormVisibility);
+document.querySelectorAll('input[name="ledger-mode"], input[name="tp-pricing-mode"], input[name="console-mode"], input[name="account-isolation-mode"]').forEach((el) => {
+  el.addEventListener("change", () => {
+    syncSettingsFormVisibility();
+    updatePricePreview();
+  });
 });
+$("set-owner-reclaim-enabled")?.addEventListener("change", () => {
+  syncSettingsFormVisibility();
+  updateUsageRulePreview();
+});
+document.querySelectorAll('input[name="tpl-ledger-mode"], input[name="tpl-3p-mode"]').forEach((el) => {
+  el.addEventListener("change", syncTemplateEditorVisibility);
+});
+$("tpl-reclaim-enabled")?.addEventListener("change", syncTemplateEditorVisibility);
+$("create-group-copy-from")?.addEventListener("change", updateCreateGroupRulePreview);
 
 document.querySelectorAll("[data-close-modal]").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -985,6 +1688,40 @@ document.querySelectorAll("[data-close-modal]").forEach((btn) => {
 });
 
 document.addEventListener("click", async (e) => {
+  const retryTplBtn = e.target.closest("[data-retry-templates]");
+  if (retryTplBtn) {
+    void loadTemplates();
+    return;
+  }
+
+  const tplOpBtn = e.target.closest("[data-tpl-op]");
+  if (tplOpBtn) {
+    const op = tplOpBtn.dataset.tplOp;
+    const tid = tplOpBtn.dataset.tplId;
+    const tpl = currentTemplates.find((t) => t.id === tid);
+    if (op === "apply") {
+      await openApplyTemplateModal(tid);
+    } else if (op === "edit" && tpl) {
+      openTemplateEditorModal({ mode: "edit", template: tpl });
+    } else if (op === "delete" && tpl) {
+      const warnMsg = tpl.isBuiltin
+        ? `删除预置模板「${tpl.name}」后重启不会自动恢复，确认删除吗？`
+        : `确认删除规则模板「${tpl.name}」吗？（不会影响已套用该模板的家庭组）`;
+      if (!confirm(warnMsg)) return;
+      tplOpBtn.disabled = true;
+      try {
+        await api(`/api/admin/templates/${encodeURIComponent(tid)}`, { method: "DELETE" });
+        showToast(`已删除模板「${tpl.name}」`);
+        await loadTemplates({ silent: true });
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        tplOpBtn.disabled = false;
+      }
+    }
+    return;
+  }
+
   const grpBtn = e.target.closest("[data-select-group]");
   if (grpBtn) {
     await switchGroup(grpBtn.dataset.selectGroup);
@@ -1145,7 +1882,9 @@ document.querySelectorAll("[data-rule-preset]").forEach((chip) => {
       $("set-pool-floor").value = "0";
       $("set-member-cap").value = "0";
       $("set-restrict-3p").checked = false;
+      if ($("set-owner-reclaim-enabled")) $("set-owner-reclaim-enabled").checked = false;
       $("set-usage-note").value = "";
+      syncSettingsFormVisibility();
     } else if (preset === "floor20") {
       $("set-pool-floor").value = "20";
     } else if (preset === "cap50") {
@@ -1167,6 +1906,193 @@ $("btn-jump-rules").addEventListener("click", () => {
 
 $("btn-open-create-group")?.addEventListener("click", openCreateGroupModal);
 $("btn-open-create-group-settings")?.addEventListener("click", openCreateGroupModal);
+$("btn-rename-group")?.addEventListener("click", openRenameGroupModal);
+$("btn-rename-current-group-settings")?.addEventListener("click", openRenameGroupModal);
+$("btn-open-create-template")?.addEventListener("click", () => openTemplateEditorModal({ mode: "create" }));
+$("btn-save-current-as-template")?.addEventListener("click", () => {
+  const curName = currentDash?.group?.name || currentDash?.settings?.family_name || "当前家庭组";
+  openTemplateEditorModal({
+    mode: "create",
+    seedRules: collectSettingsFormRules(),
+    seedName: `${curName} 规则模板`,
+  });
+});
+$("btn-retry-apply-tpl-load")?.addEventListener("click", () => {
+  if (activeApplyState?.template?.id) {
+    void openApplyTemplateModal(activeApplyState.template.id);
+  }
+});
+$("rename-group-input")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    $("btn-confirm-rename-group")?.click();
+  }
+});
+$("btn-confirm-rename-group")?.addEventListener("click", async () => {
+  const btn = $("btn-confirm-rename-group");
+  const errEl = $("rename-group-error");
+  const gid = activeRenameGroupId || currentDash?.group?.id || activeGroupId;
+  const nextName = $("rename-group-input").value.trim().slice(0, 60);
+  if (!nextName) {
+    if (errEl) {
+      errEl.textContent = "家庭组名称不能为空";
+      errEl.hidden = false;
+    }
+    return;
+  }
+  if (errEl) errEl.hidden = true;
+  btn.disabled = true;
+  const prevText = btn.textContent;
+  btn.textContent = "保存中…";
+  try {
+    await api(`/api/admin/groups/${encodeURIComponent(gid)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: nextName }),
+    });
+    $("modal-rename-group").hidden = true;
+    $("hdr-family-name").textContent = nextName;
+    if (!settingsFormDirty && $("set-family-name")) {
+      $("set-family-name").value = nextName;
+    }
+    showToast(`已将家庭组重命名为「${nextName}」`);
+    await refreshAll();
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err?.message || "重命名失败";
+      errEl.hidden = false;
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevText;
+  }
+});
+$("btn-confirm-save-template")?.addEventListener("click", async () => {
+  const btn = $("btn-confirm-save-template");
+  const errEl = $("tpl-editor-error");
+  const name = $("tpl-edit-name").value.trim().slice(0, 80);
+  if (!name) {
+    errEl.textContent = "请先填写模板名称";
+    errEl.hidden = false;
+    $("tpl-edit-name").focus();
+    return;
+  }
+  const description = $("tpl-edit-desc").value.trim().slice(0, 300);
+  const rawRec = $("tpl-edit-rec-count").value.trim();
+  const recCount = rawRec ? Math.round(Number(rawRec)) : 0;
+  if (rawRec && (!Number.isFinite(recCount) || recCount < 1 || recCount > 99)) {
+    errEl.textContent = "推荐人数需为 1–99 的整数或留空";
+    errEl.hidden = false;
+    return;
+  }
+  const ledgerMode = document.querySelector('input[name="tpl-ledger-mode"]:checked')?.value === "prepaid" ? "prepaid" : "board_only";
+  const tpMode = normalizeThirdPartyPricingMode(
+    document.querySelector('input[name="tpl-3p-mode"]:checked')?.value || "flat"
+  );
+  const gemFen = Math.round(nonNegNumOrDefault($("tpl-gem-price").value, 0.9) * 100);
+  const flat3pFen = Math.round(nonNegNumOrDefault($("tpl-3p-flat-price").value, 1.8) * 100);
+  const subFen = Math.round(nonNegNumOrDefault($("tpl-3p-sub-price").value, 0.6) * 100);
+  const overFen = Math.round(nonNegNumOrDefault($("tpl-3p-over-price").value, 1.2) * 100);
+  const lowBalFen = Math.round(nonNegNumOrDefault($("tpl-low-bal-yuan").value, 2) * 100);
+
+  const rules = {
+    ...(recCount >= 1 ? { recommended_member_count: recCount } : {}),
+    ledger_mode: ledgerMode,
+    pricing_mode: "weekly_pct",
+    gemini_fen_per_weekly_pct: gemFen,
+    third_party_pricing_mode: tpMode,
+    third_party_fen_per_weekly_pct: tpMode === "linked_gemini" ? overFen : flat3pFen,
+    third_party_linked_sub_fen_per_pct: subFen,
+    third_party_linked_over_fen_per_pct: overFen,
+    default_low_balance_fen: lowBalFen,
+    pool_reserve_floor_pct: normalizePctLimit($("tpl-pool-floor").value, 95),
+    member_weekly_cap_pct: normalizePctLimit($("tpl-member-cap").value, 100),
+    apply_cap_to_owner: Boolean($("tpl-apply-cap-owner").checked),
+    restrict_3p_for_members: Boolean($("tpl-restrict-3p").checked),
+    owner_reclaim_enabled: Boolean($("tpl-reclaim-enabled").checked),
+    owner_reclaim_hours: normalizeOwnerReclaimHours($("tpl-reclaim-hours").value),
+    owner_reclaim_threshold_pct: normalizeOwnerReclaimThresholdPct($("tpl-reclaim-threshold").value),
+    usage_rule_note: $("tpl-usage-note").value.trim().slice(0, 180),
+    quota_snapshot_authority: $("tpl-quota-authority").value || "owner_with_failover",
+    show_peer_shares_to_members: Boolean($("tpl-show-peers").checked),
+    broadcast_blackhole_to_members: Boolean($("tpl-broadcast-blackhole").checked),
+    blackhole_warn_missing_pct: Number($("tpl-warn-pct").value) || 5,
+    blackhole_critical_missing_pct: Number($("tpl-crit-pct").value) || 15,
+  };
+
+  errEl.hidden = true;
+  btn.disabled = true;
+  const prevText = btn.textContent;
+  btn.textContent = "保存中…";
+  try {
+    if (editingTemplateId) {
+      await api(`/api/admin/templates/${encodeURIComponent(editingTemplateId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name, description, rules }),
+      });
+      showToast(`已更新模板「${name}」`);
+    } else {
+      await api("/api/admin/templates", {
+        method: "POST",
+        body: JSON.stringify({ name, description, rules }),
+      });
+      showToast(`已保存新模板「${name}」`);
+    }
+    $("modal-template-editor").hidden = true;
+    editingTemplateId = "";
+    await loadTemplates({ silent: true });
+  } catch (err) {
+    errEl.textContent = err?.message || "保存模板失败";
+    errEl.hidden = false;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevText;
+  }
+});
+$("btn-confirm-apply-template")?.addEventListener("click", async () => {
+  if (!activeApplyState || !activeApplyState.patch || activeApplyState.diffs.length === 0) return;
+  const state = activeApplyState;
+  const btn = $("btn-confirm-apply-template");
+  const errBox = $("apply-tpl-error");
+  const errText = $("apply-tpl-error-text");
+  const retryLoadBtn = $("btn-retry-apply-tpl-load");
+  const changeNote = $("apply-tpl-change-note")?.value.trim().slice(0, 160) || "";
+
+  if (errBox) errBox.hidden = true;
+  if (retryLoadBtn) retryLoadBtn.hidden = true;
+  btn.disabled = true;
+  const prevText = btn.textContent;
+  btn.textContent = "正在应用…";
+  try {
+    const payload = {
+      ...state.patch,
+      ...(changeNote && state.willBumpRuleVersion ? { change_note: changeNote } : {}),
+    };
+    const res = await api(withGroupQuery("/api/admin/settings", state.groupId), {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+    const nextVer = Number(res?.settings?.rule_version || 1);
+    settingsFormDirty = false;
+    $("modal-apply-template").hidden = true;
+    activeApplyState = null;
+    showToast(
+      state.willBumpRuleVersion
+        ? `已将模板「${state.template.name}」应用到「${state.groupName}」（规则版本 v${nextVer}）`
+        : `已将模板「${state.template.name}」配置应用到「${state.groupName}」`
+    );
+    await refreshAll({ forceRefillForms: true });
+  } catch (err) {
+    if (errBox && errText) {
+      errText.textContent = "覆盖应用失败：" + (err?.message || "请重试");
+      errBox.hidden = false;
+    }
+    btn.disabled = false;
+    btn.textContent = "重试覆盖";
+    return;
+  }
+  btn.disabled = false;
+  btn.textContent = prevText;
+});
 $("btn-sync-all-owners")?.addEventListener("click", () => handleInstallOwner($("btn-sync-all-owners")));
 $("btn-retry-load")?.addEventListener("click", () => refreshAll({ showLoading: true }));
 
@@ -1237,13 +2163,19 @@ $("btn-confirm-create-group")?.addEventListener("click", async () => {
     ownerAccountHash = await computeAccountFingerprintLocal(rawEmail);
     if (!ownerAccountHash) return showToast("预锁组长邮箱格式不正确，需包含 @ 或留空");
   }
-  const copyFromGroupId = $("create-group-copy-from").value || "";
+  const rawSeed = $("create-group-copy-from").value || "";
+  let templateId;
+  let copyFromGroupId;
+  if (rawSeed.startsWith("tpl:")) templateId = rawSeed.slice(4);
+  else if (rawSeed.startsWith("grp:")) copyFromGroupId = rawSeed.slice(4);
+  else if (rawSeed) copyFromGroupId = rawSeed;
   btn.disabled = true;
   try {
     const out = await api("/api/admin/groups", {
       method: "POST",
       body: JSON.stringify({
         name,
+        templateId: templateId || undefined,
         copyFromGroupId: copyFromGroupId || undefined,
         ownerAccountHash: ownerAccountHash || undefined,
       }),
@@ -1485,8 +2417,12 @@ for (const id of [
   "set-family-name",
   "set-gem-price",
   "set-3p-price",
+  "set-3p-linked-sub",
+  "set-3p-linked-over",
   "set-pool-floor",
   "set-member-cap",
+  "set-owner-reclaim-hours",
+  "set-owner-reclaim-threshold",
   "set-usage-note",
   "set-warn-pct",
   "set-crit-pct",
@@ -1495,12 +2431,18 @@ for (const id of [
     settingsFormDirty = true;
   });
 }
-for (const id of ["set-show-peers", "set-broadcast-blackhole", "set-apply-cap-owner", "set-restrict-3p"]) {
+for (const id of [
+  "set-show-peers",
+  "set-broadcast-blackhole",
+  "set-apply-cap-owner",
+  "set-restrict-3p",
+  "set-owner-reclaim-enabled",
+]) {
   $(id)?.addEventListener("change", () => {
     settingsFormDirty = true;
   });
 }
-document.querySelectorAll('input[name="ledger-mode"], input[name="quota-authority"]').forEach((el) => {
+document.querySelectorAll('input[name="ledger-mode"], input[name="tp-pricing-mode"], input[name="quota-authority"]').forEach((el) => {
   el.addEventListener("change", () => {
     settingsFormDirty = true;
   });
@@ -1527,37 +2469,45 @@ $("cfg-worker-url")?.addEventListener("input", () => {
 
 $("set-gem-price").addEventListener("input", updatePricePreview);
 $("set-3p-price").addEventListener("input", updatePricePreview);
+$("set-3p-linked-sub")?.addEventListener("input", updatePricePreview);
+$("set-3p-linked-over")?.addEventListener("input", updatePricePreview);
 $("set-pool-floor").addEventListener("input", updateUsageRulePreview);
 $("set-member-cap").addEventListener("input", updateUsageRulePreview);
 $("set-apply-cap-owner").addEventListener("change", updateUsageRulePreview);
 $("set-restrict-3p").addEventListener("change", updateUsageRulePreview);
+$("set-owner-reclaim-hours")?.addEventListener("input", updateUsageRulePreview);
+$("set-owner-reclaim-threshold")?.addEventListener("input", updateUsageRulePreview);
 $("set-usage-note").addEventListener("input", updateUsageRulePreview);
 
 $("btn-save-settings").addEventListener("click", async () => {
   const btn = $("btn-save-settings");
   const targetGroupId = currentDash?.group?.id || activeGroupId;
-  const ledgerMode = document.querySelector('input[name="ledger-mode"]:checked')?.value || "board_only";
-  const quotaAuth =
-    document.querySelector('input[name="quota-authority"]:checked')?.value || "owner_with_failover";
+  const rules = collectSettingsFormRules();
   btn.disabled = true;
   try {
     await api(withGroupQuery("/api/admin/settings", targetGroupId), {
       method: "PATCH",
       body: JSON.stringify({
         family_name: $("set-family-name").value.trim() || "家庭组共享额度看板",
-        ledger_mode: ledgerMode,
-        quota_snapshot_authority: quotaAuth,
-        show_peer_shares_to_members: $("set-show-peers").checked,
-        broadcast_blackhole_to_members: $("set-broadcast-blackhole").checked,
-        gemini_fen_per_weekly_pct: Math.round(nonNegNumOrDefault($("set-gem-price").value, 1) * 100),
-        third_party_fen_per_weekly_pct: Math.round(nonNegNumOrDefault($("set-3p-price").value, 1.8) * 100),
-        pool_reserve_floor_pct: Math.max(0, Math.min(95, Number($("set-pool-floor").value) || 0)),
-        member_weekly_cap_pct: Math.max(0, Math.min(100, Number($("set-member-cap").value) || 0)),
-        apply_cap_to_owner: $("set-apply-cap-owner").checked,
-        restrict_3p_for_members: $("set-restrict-3p").checked,
-        usage_rule_note: $("set-usage-note").value.trim().slice(0, 180),
-        blackhole_warn_missing_pct: Number($("set-warn-pct").value) || 5,
-        blackhole_critical_missing_pct: Number($("set-crit-pct").value) || 15,
+        ledger_mode: rules.ledger_mode,
+        quota_snapshot_authority: rules.quota_snapshot_authority,
+        show_peer_shares_to_members: rules.show_peer_shares_to_members,
+        broadcast_blackhole_to_members: rules.broadcast_blackhole_to_members,
+        gemini_fen_per_weekly_pct: rules.gemini_fen_per_weekly_pct,
+        third_party_pricing_mode: rules.third_party_pricing_mode,
+        third_party_fen_per_weekly_pct: rules.third_party_fen_per_weekly_pct,
+        third_party_linked_sub_fen_per_pct: rules.third_party_linked_sub_fen_per_pct,
+        third_party_linked_over_fen_per_pct: rules.third_party_linked_over_fen_per_pct,
+        pool_reserve_floor_pct: rules.pool_reserve_floor_pct,
+        member_weekly_cap_pct: rules.member_weekly_cap_pct,
+        apply_cap_to_owner: rules.apply_cap_to_owner,
+        restrict_3p_for_members: rules.restrict_3p_for_members,
+        owner_reclaim_enabled: rules.owner_reclaim_enabled,
+        owner_reclaim_hours: rules.owner_reclaim_hours,
+        owner_reclaim_threshold_pct: rules.owner_reclaim_threshold_pct,
+        usage_rule_note: rules.usage_rule_note,
+        blackhole_warn_missing_pct: rules.blackhole_warn_missing_pct,
+        blackhole_critical_missing_pct: rules.blackhole_critical_missing_pct,
       }),
     });
     settingsFormDirty = false;
@@ -1627,7 +2577,7 @@ $("btn-demo-seed").addEventListener("click", async () => {
 });
 
 function renderConsoleUpdateUi() {
-  const curVer = String(currentUpdateMeta?.version || "1.8.0");
+  const curVer = String(currentUpdateMeta?.version || "1.9.0");
   const fallbackRel = sanitizeGithubUpdateUrl(currentUpdateMeta?.releasesUrl, DEFAULT_RELEASES_URL);
   $("console-cur-ver-badge").textContent = "v" + curVer;
   $("console-releases-link").href = sanitizeGithubUpdateUrl(currentUpdateInfo?.releasesUrl, fallbackRel);
@@ -1732,7 +2682,7 @@ async function checkConsoleUpdates(force = false) {
       if (force) {
         if (!res.ok) showToast(res.error || "更新检查未连通");
         else if (res.updateAvailable) showToast("发现新版本 v" + res.latestVersion);
-        else showToast("当前已是最新版本 v" + (res.currentVersion || currentUpdateMeta?.version || "1.8.0"));
+        else showToast("当前已是最新版本 v" + (res.currentVersion || currentUpdateMeta?.version || "1.9.0"));
       }
     }
   } catch (err) {

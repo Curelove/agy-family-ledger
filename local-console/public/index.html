@@ -19,7 +19,12 @@
           </svg>
         </div>
         <div class="brand-text">
-          <h1 id="hdr-family-name">家庭组共享额度看板</h1>
+          <div class="brand-title-row">
+            <h1 id="hdr-family-name">家庭组共享额度看板</h1>
+            <button type="button" class="icon-btn-rename" id="btn-rename-group" title="重命名当前家庭组（不递增规则版本）" aria-label="重命名当前家庭组">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            </button>
+          </div>
           <div class="brand-meta">
             <span class="status-stamp" id="hdr-storage-badge">本机离线存储</span>
             <span class="status-stamp prepaid" id="hdr-prepaid-badge" hidden>按量记账已开启</span>
@@ -151,6 +156,7 @@
               <span class="convention-strip-title">全组使用约定</span>
               <span class="status-stamp" id="ov-convention-ver">v1</span>
               <span class="role-tag warn" id="ov-floor-reached-tag" hidden>已触及保留底线</span>
+              <span class="role-tag" id="ov-reclaim-ready-tag" hidden>已进入末期回收窗口</span>
             </div>
             <div class="convention-strip-text" id="ov-convention-text">--</div>
           </div>
@@ -264,16 +270,47 @@
             </div>
 
             <div class="sub-box" id="prepaid-price-box" hidden>
-              <div class="field-pair">
-                <div class="form-field" style="margin-bottom:8px;">
-                  <label for="set-gem-price">Gemini 周池单价（元 / 1%）</label>
-                  <input id="set-gem-price" type="number" step="0.1" min="0"/>
-                </div>
-                <div class="form-field" style="margin-bottom:8px;">
-                  <label for="set-3p-price">Claude 3P 单价（元 / 1%）</label>
-                  <input id="set-3p-price" type="number" step="0.1" min="0"/>
+              <div class="form-field" style="margin-bottom:10px;">
+                <label for="set-gem-price">Gemini 周池单价（元 / 1%）</label>
+                <input id="set-gem-price" type="number" step="0.05" min="0"/>
+              </div>
+
+              <div class="form-field" style="margin-bottom:10px;">
+                <label>Claude 3P 计费方式</label>
+                <div class="choice-rail" role="radiogroup" aria-label="Claude 3P 计费方式">
+                  <label class="choice-item">
+                    <input type="radio" name="tp-pricing-mode" value="flat" checked/>
+                    <div>
+                      <div class="choice-title">固定单价</div>
+                      <div class="choice-sub">Claude 3P 统一按固定单价折算扣费。</div>
+                    </div>
+                  </label>
+                  <label class="choice-item">
+                    <input type="radio" name="tp-pricing-mode" value="linked_gemini"/>
+                    <div>
+                      <div class="choice-title">按本人周期 Gemini 用量联动分段</div>
+                      <div class="choice-sub">不超过本人当期 Gemini 用量的 3P 享补贴价，超出部分按稀缺价；先用 Claude 后补 Gemini 时自动退差返还余额。</div>
+                    </div>
+                  </label>
                 </div>
               </div>
+
+              <div class="form-field" id="tp-flat-price-wrap" style="margin-bottom:8px;">
+                <label for="set-3p-price">Claude 3P 固定单价（元 / 1%）</label>
+                <input id="set-3p-price" type="number" step="0.05" min="0"/>
+              </div>
+
+              <div class="field-pair" id="tp-linked-price-wrap" style="margin-bottom:4px;" hidden>
+                <div class="form-field" style="margin-bottom:6px;">
+                  <label for="set-3p-linked-sub">补贴段单价（≤ 本人 Gemini，元/1%）</label>
+                  <input id="set-3p-linked-sub" type="number" step="0.05" min="0" value="0.60"/>
+                </div>
+                <div class="form-field" style="margin-bottom:6px;">
+                  <label for="set-3p-linked-over">超出段单价（&gt; 本人 Gemini，元/1%）</label>
+                  <input id="set-3p-linked-over" type="number" step="0.05" min="0" value="1.20"/>
+                </div>
+              </div>
+
               <div class="price-hint-line" id="price-preview-line">按当前单价：Gemini 消耗 5% 约 ¥5.00，Claude 3P 消耗 5% 约 ¥9.00</div>
             </div>
 
@@ -310,6 +347,23 @@
                   <div class="toggle-sub">开启后一旦检测到普通成员产生 Claude 3P 调用，其侧边栏顶部立即弹出红色强警示并写入组长异常记录。</div>
                 </div>
                 <input type="checkbox" id="set-restrict-3p" class="switch"/>
+              </div>
+              <div class="toggle-row nested">
+                <div>
+                  <div class="toggle-title">开启组长末期余量回收约定与双端提醒</div>
+                  <div class="toggle-sub">距周重置不足设定时间且周池剩余超阈值时，向组长发出回收提醒并向全体成员透明公示。</div>
+                </div>
+                <input type="checkbox" id="set-owner-reclaim-enabled" class="switch"/>
+              </div>
+              <div class="field-pair nested-sub-pair" id="owner-reclaim-fields" hidden>
+                <div class="form-field" style="margin-bottom:10px;">
+                  <label for="set-owner-reclaim-hours">重置前窗口（小时，1–72）</label>
+                  <input id="set-owner-reclaim-hours" type="number" step="1" min="1" max="72" value="24"/>
+                </div>
+                <div class="form-field" style="margin-bottom:10px;">
+                  <label for="set-owner-reclaim-threshold">剩余额度阈值（%，1–95）</label>
+                  <input id="set-owner-reclaim-threshold" type="number" step="1" min="1" max="95" value="20"/>
+                </div>
               </div>
               <div class="form-field" style="margin-bottom:8px;">
                 <label for="set-usage-note">补充约定说明（选填，最多 180 字）</label>
@@ -376,6 +430,22 @@
           </div>
 
           <div class="settings-stack">
+            <div class="settings-panel" id="rule-templates-panel">
+              <div class="template-panel-head">
+                <h2 style="margin:0;">规则模板库</h2>
+                <div class="template-head-actions">
+                  <button type="button" class="btn-ghost btn-compact" id="btn-save-current-as-template">当前组存为模板</button>
+                  <button type="button" class="btn-ink btn-compact" id="btn-open-create-template">新建模板</button>
+                </div>
+              </div>
+              <p class="price-hint-line" style="margin:8px 0 12px;">
+                保存常用分摊与使用约定方案，可随时重新编辑；应用到当前家庭组前会逐项展示差异并确认，建组时也可直接套用。
+              </p>
+              <div class="template-list" id="template-list">
+                <div class="empty-box">正在加载规则模板…</div>
+              </div>
+            </div>
+
             <div class="settings-panel" id="account-isolation-panel">
               <h2>多账号防串号与套餐档位</h2>
               <div class="form-field">
@@ -463,13 +533,14 @@
 
             <div class="settings-panel" id="group-manage-panel">
               <div class="update-panel-head">
-                <h2 style="margin:0;">家庭组归档与恢复</h2>
+                <h2 style="margin:0;">家庭组管理</h2>
                 <span class="status-stamp" id="grp-manage-id-badge">default</span>
               </div>
               <p class="price-hint-line" id="grp-manage-desc" style="margin:10px 0 12px;">
-                支持在同一套云端数据库中管理多个家庭组。已发生过余额或账务的家庭组仅支持软归档，历史账目永久保留且可随时恢复。
+                支持在同一套云端数据库中管理多个家庭组。可随时重命名（不递增规则版本）；已发生过余额或账务的家庭组仅支持软归档，历史账目永久保留且可随时恢复。
               </p>
               <div class="btn-pair">
+                <button type="button" class="btn-ghost" id="btn-rename-current-group-settings">重命名当前组</button>
                 <button type="button" class="btn-ghost" id="btn-open-create-group-settings">新建家庭组</button>
                 <button type="button" class="btn-danger-soft" id="btn-archive-current-group" hidden>归档当前家庭组</button>
               </div>
@@ -482,7 +553,7 @@
             <div class="settings-panel" id="console-update-panel">
               <div class="update-panel-head">
                 <h2 style="margin:0;">版本与 GitHub 更新</h2>
-                <span class="status-stamp" id="console-cur-ver-badge">v1.8.0</span>
+                <span class="status-stamp" id="console-cur-ver-badge">v1.9.0</span>
               </div>
               <div class="toggle-row" style="margin-top:12px;">
                 <div>
@@ -529,6 +600,9 @@
           <select id="create-group-copy-from">
             <option value="">使用默认纯看板规则</option>
           </select>
+          <div class="template-preview-box" id="create-group-rule-preview">
+            纯看板模式（仅统计用量占比，不计费用，后续可随时在「设置」中调整或套用模板）。
+          </div>
         </div>
         <div class="form-field" style="margin-bottom:0;">
           <label for="create-group-owner-email">预锁该组组长邮箱（选填，仅浏览器本地算 20 位短指纹，明文不上传）</label>
@@ -704,6 +778,269 @@
         <button class="btn-danger-soft" id="btn-clear-member-lock" style="margin-right:auto;">清除锁定（允许重绑）</button>
         <button class="btn-ghost" data-close-modal="modal-account-lock">取消</button>
         <button class="btn-ink" id="btn-save-member-lock">保存预锁</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：重命名当前家庭组 -->
+  <div class="modal-backdrop" id="modal-rename-group" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-rename-group-title">
+      <div class="modal-head">
+        <h3 id="modal-rename-group-title">重命名家庭组</h3>
+        <button class="icon-close" data-close-modal="modal-rename-group" aria-label="关闭">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-target-line">当前组 ID：<strong id="rename-group-id-label">--</strong></div>
+        <div class="form-field" style="margin-bottom:8px;">
+          <label for="rename-group-input">新的家庭组名称</label>
+          <input id="rename-group-input" type="text" maxlength="60" placeholder="例如：五人协作家庭组"/>
+        </div>
+        <div class="price-hint-line">仅同步更新看板标题、切组标签与本机插件档案名，不会递增规则版本号，成员无需重新确认。</div>
+        <div class="modal-err-box" id="rename-group-error" role="alert" hidden></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn-ghost" data-close-modal="modal-rename-group">取消</button>
+        <button class="btn-ink" id="btn-confirm-rename-group">保存名称</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：新建 / 编辑规则模板 -->
+  <div class="modal-backdrop" id="modal-template-editor" hidden>
+    <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="modal-template-editor-title">
+      <div class="modal-head">
+        <h3 id="modal-template-editor-title">新建规则模板</h3>
+        <button class="icon-close" data-close-modal="modal-template-editor" aria-label="关闭">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body modal-body-scroll">
+        <div class="field-pair">
+          <div class="form-field">
+            <label for="tpl-edit-name">模板名称</label>
+            <input id="tpl-edit-name" type="text" maxlength="80" placeholder="例如：5人组 · 联动补贴按量模板"/>
+          </div>
+          <div class="form-field">
+            <label for="tpl-edit-rec-count">推荐人数（选填，1–99）</label>
+            <input id="tpl-edit-rec-count" type="number" step="1" min="1" max="99" placeholder="例如：5"/>
+          </div>
+        </div>
+        <div class="form-field">
+          <label for="tpl-edit-desc">适用说明（选填，最多 300 字）</label>
+          <input id="tpl-edit-desc" type="text" maxlength="300" placeholder="简述该模板适合的组规模与核心约定"/>
+        </div>
+
+        <div class="form-field">
+          <label>记账模式</label>
+          <div class="choice-rail" role="radiogroup" aria-label="模板记账模式">
+            <label class="choice-item">
+              <input type="radio" name="tpl-ledger-mode" value="board_only" checked/>
+              <div>
+                <div class="choice-title">纯看板模式</div>
+                <div class="choice-sub">只展示剩余额度与成员用量占比，不计费。</div>
+              </div>
+            </label>
+            <label class="choice-item">
+              <input type="radio" name="tpl-ledger-mode" value="prepaid"/>
+              <div>
+                <div class="choice-title">按量记账模式</div>
+                <div class="choice-sub">启用预存余额、按消耗比例扣费与透明对账。</div>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <div class="sub-box" id="tpl-prepaid-box" hidden>
+          <div class="field-pair">
+            <div class="form-field" style="margin-bottom:8px;">
+              <label for="tpl-gem-price">Gemini 周池单价（元 / 1%）</label>
+              <input id="tpl-gem-price" type="number" step="0.05" min="0" value="0.90"/>
+            </div>
+            <div class="form-field" style="margin-bottom:8px;">
+              <label for="tpl-low-bal-yuan">默认低余额提醒线（元）</label>
+              <input id="tpl-low-bal-yuan" type="number" step="0.5" min="0" value="2.00"/>
+            </div>
+          </div>
+          <div class="form-field" style="margin-bottom:8px;">
+            <label>Claude 3P 计费方式</label>
+            <div class="choice-rail" role="radiogroup" aria-label="模板 Claude 3P 计费方式">
+              <label class="choice-item">
+                <input type="radio" name="tpl-3p-mode" value="flat" checked/>
+                <div>
+                  <div class="choice-title">固定单价</div>
+                  <div class="choice-sub">统一按固定单价计费。</div>
+                </div>
+              </label>
+              <label class="choice-item">
+                <input type="radio" name="tpl-3p-mode" value="linked_gemini"/>
+                <div>
+                  <div class="choice-title">按本人周期 Gemini 用量联动分段</div>
+                  <div class="choice-sub">≤ 本人 Gemini 部分享补贴价，超出按稀缺价，后补 Gemini 自动退差。</div>
+                </div>
+              </label>
+            </div>
+          </div>
+          <div class="form-field" id="tpl-3p-flat-wrap" style="margin-bottom:0;">
+            <label for="tpl-3p-flat-price">Claude 3P 固定单价（元 / 1%）</label>
+            <input id="tpl-3p-flat-price" type="number" step="0.05" min="0" value="1.80"/>
+          </div>
+          <div class="field-pair" id="tpl-3p-linked-wrap" hidden>
+            <div class="form-field" style="margin-bottom:0;">
+              <label for="tpl-3p-sub-price">联动补贴段（≤本人 Gemini，元 / 1%）</label>
+              <input id="tpl-3p-sub-price" type="number" step="0.05" min="0" value="0.60"/>
+            </div>
+            <div class="form-field" style="margin-bottom:0;">
+              <label for="tpl-3p-over-price">超出稀缺段（&gt;本人 Gemini，元 / 1%）</label>
+              <input id="tpl-3p-over-price" type="number" step="0.05" min="0" value="1.20"/>
+            </div>
+          </div>
+        </div>
+
+        <div class="sub-box">
+          <div class="sub-box-title">全组使用约定</div>
+          <div class="field-pair" style="margin-top:6px;">
+            <div class="form-field" style="margin-bottom:8px;">
+              <label for="tpl-pool-floor">总池保留底线（%，0 为不限）</label>
+              <input id="tpl-pool-floor" type="number" step="1" min="0" max="95" value="0"/>
+            </div>
+            <div class="form-field" style="margin-bottom:8px;">
+              <label for="tpl-member-cap">单人周期参考上限（%，0 为不限）</label>
+              <input id="tpl-member-cap" type="number" step="1" min="0" max="100" value="0"/>
+            </div>
+          </div>
+          <div class="toggle-row nested">
+            <div>
+              <div class="toggle-title">单人上限对组长本人同样生效</div>
+            </div>
+            <input type="checkbox" id="tpl-apply-cap-owner" class="switch" checked/>
+          </div>
+          <div class="toggle-row nested">
+            <div>
+              <div class="toggle-title">普通成员仅限 Gemini 池（禁用 Claude 3P）</div>
+            </div>
+            <input type="checkbox" id="tpl-restrict-3p" class="switch"/>
+          </div>
+          <div class="toggle-row nested">
+            <div>
+              <div class="toggle-title">开启组长末期余量回收约定与提醒</div>
+            </div>
+            <input type="checkbox" id="tpl-reclaim-enabled" class="switch"/>
+          </div>
+          <div class="field-pair" id="tpl-reclaim-fields" hidden>
+            <div class="form-field" style="margin-bottom:8px;">
+              <label for="tpl-reclaim-hours">重置前窗口（小时，1–72）</label>
+              <input id="tpl-reclaim-hours" type="number" step="1" min="1" max="72" value="24"/>
+            </div>
+            <div class="form-field" style="margin-bottom:8px;">
+              <label for="tpl-reclaim-threshold">剩余额度阈值（%，1–95）</label>
+              <input id="tpl-reclaim-threshold" type="number" step="1" min="1" max="95" value="20"/>
+            </div>
+          </div>
+          <div class="form-field" style="margin-bottom:0;">
+            <label for="tpl-usage-note">补充约定说明（选填，最多 180 字）</label>
+            <input id="tpl-usage-note" type="text" maxlength="180" placeholder="可留空"/>
+          </div>
+        </div>
+
+        <details class="tpl-adv-details">
+          <summary>高级同步权限与异常检测阈值（默认推荐）</summary>
+          <div class="tpl-adv-body">
+            <div class="form-field">
+              <label for="tpl-quota-authority">官方总剩余额度同步权限</label>
+              <select id="tpl-quota-authority">
+                <option value="owner_with_failover">组长为主，离线自动由单名验真成员接管（推荐）</option>
+                <option value="owner_only">仅由组长设备同步总剩余额度</option>
+                <option value="all_members">全员均可上报总剩余额度</option>
+              </select>
+            </div>
+            <div class="toggle-row nested">
+              <div><div class="toggle-title">向组内成员公开各人本周期与近 5 小时用量</div></div>
+              <input type="checkbox" id="tpl-show-peers" class="switch" checked/>
+            </div>
+            <div class="toggle-row nested">
+              <div><div class="toggle-title">向全体成员侧边栏公示未统计消耗（黑洞）异常</div></div>
+              <input type="checkbox" id="tpl-broadcast-blackhole" class="switch" checked/>
+            </div>
+            <div class="field-pair">
+              <div class="form-field" style="margin-bottom:0;">
+                <label for="tpl-warn-pct">普通提醒阈值（%）</label>
+                <input id="tpl-warn-pct" type="number" step="0.5" min="2" max="50" value="5"/>
+              </div>
+              <div class="form-field" style="margin-bottom:0;">
+                <label for="tpl-crit-pct">严重提醒阈值（%）</label>
+                <input id="tpl-crit-pct" type="number" step="1" min="5" max="80" value="15"/>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <div class="modal-err-box" id="tpl-editor-error" role="alert" hidden></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn-ghost" data-close-modal="modal-template-editor">取消</button>
+        <button class="btn-ink" id="btn-confirm-save-template">保存模板</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：应用规则模板前差异对比确认（四态：加载 / 无差异 / 有差异 / 报错） -->
+  <div class="modal-backdrop" id="modal-apply-template" hidden>
+    <div class="modal-card modal-wide" role="dialog" aria-modal="true" aria-labelledby="modal-apply-template-title">
+      <div class="modal-head">
+        <h3 id="modal-apply-template-title">应用模板到当前家庭组</h3>
+        <button class="icon-close" data-close-modal="modal-apply-template" aria-label="关闭">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body modal-body-scroll">
+        <div class="apply-tpl-meta" id="apply-tpl-meta">
+          <span>目标家庭组：<strong id="apply-tpl-group-name">--</strong></span>
+          <span>所选模板：<strong id="apply-tpl-name">--</strong></span>
+        </div>
+
+        <!-- 状态 1：加载中 -->
+        <div class="apply-state-box" id="apply-tpl-loading">
+          <span>正在获取当前家庭组最新规则并逐项比对差异…</span>
+        </div>
+
+        <!-- 状态 2：完全一致（无差异） -->
+        <div class="apply-state-box is-identical" id="apply-tpl-identical" hidden>
+          <div class="apply-state-title">当前家庭组规则已与该模板完全一致</div>
+          <p>无需重复覆盖（不会递增规则版本号，也不会向成员发送多余确认提示）。</p>
+        </div>
+
+        <!-- 状态 3：有差异（逐项对比） -->
+        <div id="apply-tpl-diff-wrap" hidden>
+          <div class="local-warn-box" id="apply-tpl-ver-notice"></div>
+          <div class="diff-table-wrap">
+            <table class="diff-table">
+              <thead>
+                <tr>
+                  <th>规则项</th>
+                  <th>当前原值</th>
+                  <th>模板新值</th>
+                </tr>
+              </thead>
+              <tbody id="apply-tpl-diff-body"></tbody>
+            </table>
+          </div>
+          <div class="form-field" style="margin-top:12px;margin-bottom:0;" id="apply-tpl-note-wrap">
+            <label for="apply-tpl-change-note">本次规则变更说明（选填，将随新版本向全体成员展示）</label>
+            <input id="apply-tpl-change-note" type="text" maxlength="160" placeholder="例如：套用 5 人联动补贴模板，补充 24h 末期回收约定"/>
+          </div>
+        </div>
+
+        <!-- 状态 4：错误提示 -->
+        <div class="modal-err-box" id="apply-tpl-error" role="alert" hidden>
+          <span id="apply-tpl-error-text">读取或提交失败</span>
+          <button type="button" class="btn-soft" id="btn-retry-apply-tpl-load" hidden>重新比对</button>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn-ghost" id="btn-cancel-apply-template" data-close-modal="modal-apply-template">关闭</button>
+        <button class="btn-ink" id="btn-confirm-apply-template" hidden>确认覆盖并通知成员</button>
       </div>
     </div>
   </div>
