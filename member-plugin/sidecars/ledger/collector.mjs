@@ -1,5 +1,5 @@
 /**
- * 成员端零隐私侵入数据采集器 (v1.8.0 · 组长组员视角预览 / 占位符动态映射 / 多家庭组档案 / 全平台零依赖)
+ * 成员端零隐私侵入数据采集器 (v1.9.0 · 联动分段计费 / 24h 余量回收 / 跨组低频告警感知 / 组长预览 / 全平台零依赖)
  *
  * 严格隐私与安全边界：
  * 1. 读取本机 Antigravity 会话日志 transcript.jsonl 时，仅读取顶层纯数字 Token 计数、模型名、步数索引与时间戳，
@@ -9,7 +9,7 @@
  * 3. 读取官方配额水位时，仅调用宿主 127.0.0.1 本地接口（RetrieveUserQuotaSummary），且仅在账号校验通过时上报。
  * 4. 零外部子进程调用，永不扫描本机进程、端口、注册表、凭据库、代理配置或任何工作区文件。
  * 5. 多家庭组档案防抢绑与只读旁观铁律：已被任一档案锁定的账号指纹严禁被其他未锁号档案抢绑；
- *    切看非活跃家庭组时仅调用只读 GET /api/member/me，绝不污染服务端 last_seen_at。
+ *    切看或低频轮询非活跃家庭组时仅调用只读 GET /api/member/me，绝不污染服务端 last_seen_at。
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -18,7 +18,7 @@ import http from "node:http";
 import tls from "node:tls";
 import crypto from "node:crypto";
 
-export const CLIENT_VERSION = "1.8.0";
+export const CLIENT_VERSION = "1.9.0";
 const MAX_PENDING_QUEUE = 1500;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_SCAN_BYTES_PER_POLL = 8 * 1024 * 1024;
@@ -26,6 +26,8 @@ const MAX_TRACKED_FILES = 2000;
 const DISABLED_GAP_MS = 45_000;
 const BOOT_GRACE_MS = 15_000;
 const LS_SELF_HEAL_COOLDOWN_MS = 10 * 60 * 1000;
+const BG_PROFILE_POLL_INTERVAL_MS = 5 * 60 * 1000;
+const MAX_BG_PROFILES_PER_TICK = 2;
 
 export const COLLECTION_STATES = {
   UNBOUND: "UNBOUND",
@@ -151,12 +153,60 @@ function fmtPctLabel(n) {
   return Number.isInteger(v) ? `${v}%` : `${v.toFixed(1)}%`;
 }
 
+function normalizeThirdPartyPricingMode(raw = "") {
+  const s = String(raw || "").trim().toLowerCase();
+  return s === "linked_gemini" || s === "lg" ? "linked_gemini" : "flat";
+}
+
+function normalizeReclaimHours(val) {
+  const n = Math.round(Number(val));
+  if (!Number.isFinite(n) || n < 1) return 24;
+  return Math.min(72, n);
+}
+
+function normalizeReclaimThresholdPct(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 1) return 20;
+  return Math.round(Math.min(95, n) * 10) / 10;
+}
+
+function buildAgreedRulesFromServerPricing(p = {}, { ruleVersion = null, agreedAt = "", source = "first_sync_snapshot" } = {}) {
+  const tpMode = normalizeThirdPartyPricingMode(p.thirdPartyPricingMode);
+  const flatP = Math.round(nonNegNumOrDefault(p.thirdPartyFenPerWeeklyPct, 180));
+  const linkedSub = Math.round(nonNegNumOrDefault(p.thirdPartyLinkedSubFenPerPct, 60));
+  const linkedOver = Math.round(nonNegNumOrDefault(p.thirdPartyLinkedOverFenPerPct, tpMode === "linked_gemini" ? flatP : 120));
+  const reclaimEnabled = Boolean(p.ownerReclaimEnabled);
+  return {
+    ruleVersion: Math.max(1, Math.round(Number(ruleVersion ?? p.ruleVersion) || 1)),
+    ledgerMode: p.ledgerMode === "prepaid" ? "prepaid" : "board_only",
+    geminiFenPerWeeklyPct: Math.round(nonNegNumOrDefault(p.geminiFenPerWeeklyPct, 100)),
+    thirdPartyPricingMode: tpMode,
+    thirdPartyFenPerWeeklyPct: tpMode === "linked_gemini" ? linkedOver : flatP,
+    thirdPartyLinkedSubFenPerPct: linkedSub,
+    thirdPartyLinkedOverFenPerPct: linkedOver,
+    poolReserveFloorPct: normalizePctLimit(p.poolReserveFloorPct, 95),
+    memberWeeklyCapPct: normalizePctLimit(p.memberWeeklyCapPct, 100),
+    applyCapToOwner: p.applyCapToOwner !== false,
+    restrict3pForMembers: Boolean(p.restrict3pForMembers),
+    ownerReclaimEnabled: reclaimEnabled,
+    ownerReclaimHours: normalizeReclaimHours(p.ownerReclaimHours),
+    ownerReclaimThresholdPct: normalizeReclaimThresholdPct(p.ownerReclaimThresholdPct),
+    usageRuleNote: sanitizeUsageRuleNote(p.usageRuleNote || ""),
+    usageRuleNoteHash: String(p.usageRuleNoteHash || "") || computeRuleNoteHash(p.usageRuleNote || ""),
+    agreedAt: agreedAt || new Date().toISOString(),
+    source,
+  };
+}
+
 export function formatAgreedRuleSummary(rules) {
   if (!rules || typeof rules !== "object") return "未记录初始约定";
   const floor = normalizePctLimit(rules.poolReserveFloorPct, 95);
   const cap = normalizePctLimit(rules.memberWeeklyCapPct, 100);
   const applyOwner = rules.applyCapToOwner !== false;
   const restrict3p = Boolean(rules.restrict3pForMembers);
+  const reclaimEnabled = Boolean(rules.ownerReclaimEnabled);
+  const reclaimHours = normalizeReclaimHours(rules.ownerReclaimHours);
+  const reclaimThreshold = normalizeReclaimThresholdPct(rules.ownerReclaimThresholdPct);
   const note = sanitizeUsageRuleNote(rules.usageRuleNote);
   const noteHash = String(rules.usageRuleNoteHash || "").trim();
 
@@ -164,6 +214,9 @@ export function formatAgreedRuleSummary(rules) {
   if (floor > 0) convParts.push(`总池剩余 ${fmtPctLabel(floor)} 时暂停非紧急任务`);
   if (cap > 0) convParts.push(`单人每周期上限 ${fmtPctLabel(cap)}（${applyOwner ? "全员同等适用" : "适用于普通成员"}）`);
   if (restrict3p) convParts.push("普通成员仅限 Gemini 池（禁用 Claude 3P）");
+  if (reclaimEnabled) {
+    convParts.push(`重置前 ${reclaimHours}h 余量超 ${fmtPctLabel(reclaimThreshold)} 由组长切号回收`);
+  }
   if (note) convParts.push(`补充说明：${note.length > 40 ? note.slice(0, 40) + "…" : note}`);
   else if (noteHash) convParts.push("含文字补充约定");
   const convSummary = convParts.join("；");
@@ -171,6 +224,18 @@ export function formatAgreedRuleSummary(rules) {
   let base = "";
   if (rules.ledgerMode !== "prepaid") {
     base = convSummary ? "纯看板模式" : "纯看板模式（仅统计用量占比，不计费用）";
+  } else if (normalizeThirdPartyPricingMode(rules.thirdPartyPricingMode) === "linked_gemini") {
+    const g = (nonNegNumOrDefault(rules.geminiFenPerWeeklyPct, 100) / 100).toFixed(2);
+    const sub = (nonNegNumOrDefault(rules.thirdPartyLinkedSubFenPerPct, 60) / 100).toFixed(2);
+    const over = (
+      nonNegNumOrDefault(
+        rules.thirdPartyLinkedOverFenPerPct !== undefined
+          ? rules.thirdPartyLinkedOverFenPerPct
+          : rules.thirdPartyFenPerWeeklyPct,
+        120
+      ) / 100
+    ).toFixed(2);
+    base = `按量记账模式（Gemini ¥${g}/1%，Claude 3P 联动分段：≤本人Gemini ¥${sub}/1%、超出 ¥${over}/1%）`;
   } else {
     const g = (nonNegNumOrDefault(rules.geminiFenPerWeeklyPct, 100) / 100).toFixed(2);
     const p = (nonNegNumOrDefault(rules.thirdPartyFenPerWeeklyPct, 180) / 100).toFixed(2);
@@ -180,8 +245,8 @@ export function formatAgreedRuleSummary(rules) {
 }
 
 /**
- * 构造含初始规则、全组使用约定、可选账号锁指纹与待入组标记的纯文本绑定码：
- * https://<domain>#<token>&v=<ruleVersion>&m=<board|prepaid>&g=<gemFen>&p=<3pFen>[&rf=...][&ah=<20hex>][&js=pending]
+ * 构造含初始规则、联动分段单价、全组使用约定（含 24h 组长回收）、可选账号锁指纹与待入组标记的纯文本绑定码：
+ * https://<domain>#<token>&v=<ruleVersion>&m=<board|prepaid>&g=<gemFen>&p=<3pFen>[&pm=lg&ps=<subFen>&po=<overFen>][&rf=...][&or=1&orh=24&ort=20][&ah=<20hex>][&js=pending]
  */
 export function buildInviteCode({
   serverUrl = "",
@@ -189,11 +254,17 @@ export function buildInviteCode({
   ruleVersion = 1,
   ledgerMode = "board_only",
   geminiFenPerWeeklyPct = 100,
+  thirdPartyPricingMode = "flat",
   thirdPartyFenPerWeeklyPct = 180,
+  thirdPartyLinkedSubFenPerPct = 60,
+  thirdPartyLinkedOverFenPerPct = 120,
   poolReserveFloorPct = 0,
   memberWeeklyCapPct = 0,
   applyCapToOwner = true,
   restrict3pForMembers = false,
+  ownerReclaimEnabled = false,
+  ownerReclaimHours = 24,
+  ownerReclaimThresholdPct = 20,
   usageRuleNote = "",
   targetAccountHash = "",
   joinStage = "active",
@@ -203,20 +274,33 @@ export function buildInviteCode({
   const modeShort = ledgerMode === "prepaid" ? "prepaid" : "board";
   const v = Math.max(1, Math.round(Number(ruleVersion) || 1));
   const g = Math.max(0, Math.round(nonNegNumOrDefault(geminiFenPerWeeklyPct, 100)));
-  const p = Math.max(0, Math.round(nonNegNumOrDefault(thirdPartyFenPerWeeklyPct, 180)));
+  const tpMode = normalizeThirdPartyPricingMode(thirdPartyPricingMode);
+  const isLinked3p = modeShort === "prepaid" && tpMode === "linked_gemini";
+  const ps = Math.max(0, Math.round(nonNegNumOrDefault(thirdPartyLinkedSubFenPerPct, 60)));
+  const po = Math.max(0, Math.round(nonNegNumOrDefault(thirdPartyLinkedOverFenPerPct, 120)));
+  const p = isLinked3p ? po : Math.max(0, Math.round(nonNegNumOrDefault(thirdPartyFenPerWeeklyPct, 180)));
   const rf = normalizePctLimit(poolReserveFloorPct, 95);
   const mc = normalizePctLimit(memberWeeklyCapPct, 100);
   const ao = applyCapToOwner === false ? 0 : 1;
   const r3p = restrict3pForMembers ? 1 : 0;
+  const orEnabled = Boolean(ownerReclaimEnabled);
+  const orh = normalizeReclaimHours(ownerReclaimHours);
+  const ort = normalizeReclaimThresholdPct(ownerReclaimThresholdPct);
   const nh = computeRuleNoteHash(usageRuleNote);
   const ah = normalizeAccountHash(targetAccountHash);
   const isPendingJoin = String(joinStage || "").trim().toLowerCase() === "pending_join";
 
   let frag = `${cleanToken}&v=${v}&m=${modeShort}&g=${g}&p=${p}`;
+  if (isLinked3p) {
+    frag += `&pm=lg&ps=${ps}&po=${po}`;
+  }
   if (rf > 0 || mc > 0 || ao === 0 || r3p === 1 || nh) {
     frag += `&rf=${rf}&mc=${mc}&ao=${ao}`;
     if (r3p === 1) frag += `&r3p=1`;
     if (nh) frag += `&nh=${nh}`;
+  }
+  if (orEnabled) {
+    frag += `&or=1&orh=${orh}&ort=${ort}`;
   }
   if (ah) {
     frag += `&ah=${ah}`;
@@ -228,7 +312,7 @@ export function buildInviteCode({
 }
 
 /**
- * 解析单行纯文本绑定码（兼容旧版、v1.6 &ah= 账号指纹锁与 v1.7 &js=pending 待入组标记）
+ * 解析单行纯文本绑定码（兼容旧版、v1.6 &ah= 账号指纹锁、v1.7 &js=pending 待入组与 v1.9 &pm=lg / &or=1 联动与回收参数）
  */
 export function parseInviteCode(raw = "") {
   const text = String(raw || "").trim();
@@ -282,21 +366,40 @@ export function parseInviteCode(raw = "") {
     const rawPStr = params.get("p");
     const rawG = rawGStr !== null && rawGStr.trim() !== "" ? Number(rawGStr) : NaN;
     const rawP = rawPStr !== null && rawPStr.trim() !== "" ? Number(rawPStr) : NaN;
+    const rawPm = String(params.get("pm") || "").trim().toLowerCase();
+    const isLinked3p = rawM === "prepaid" && (rawPm === "lg" || rawPm === "linked_gemini");
+    const rawPsStr = params.get("ps");
+    const rawPoStr = params.get("po");
+    const rawPs = rawPsStr !== null && rawPsStr.trim() !== "" ? Number(rawPsStr) : NaN;
+    const rawPo = rawPoStr !== null && rawPoStr.trim() !== "" ? Number(rawPoStr) : NaN;
     const rawRf = params.get("rf");
     const rawMc = params.get("mc");
     const rawAo = params.get("ao");
     const rawR3p = params.get("r3p");
+    const rawOr = String(params.get("or") || "").trim().toLowerCase();
+    const ownerReclaimEnabled = rawOr === "1" || rawOr === "true";
+    const ownerReclaimHours = ownerReclaimEnabled ? normalizeReclaimHours(params.get("orh")) : 24;
+    const ownerReclaimThresholdPct = ownerReclaimEnabled ? normalizeReclaimThresholdPct(params.get("ort")) : 20;
     const rawNh = String(params.get("nh") || "").trim().toLowerCase();
     if (Number.isFinite(rawV) && rawV >= 1 && (rawM === "board" || rawM === "prepaid")) {
+      const parsedP = Number.isFinite(rawP) && rawP >= 0 ? Math.round(rawP) : 180;
+      const parsedSub = Number.isFinite(rawPs) && rawPs >= 0 ? Math.round(rawPs) : 60;
+      const parsedOver = Number.isFinite(rawPo) && rawPo >= 0 ? Math.round(rawPo) : isLinked3p ? parsedP : 120;
       agreedRules = {
         ruleVersion: Math.round(rawV),
         ledgerMode: rawM === "prepaid" ? "prepaid" : "board_only",
         geminiFenPerWeeklyPct: Number.isFinite(rawG) && rawG >= 0 ? Math.round(rawG) : 100,
-        thirdPartyFenPerWeeklyPct: Number.isFinite(rawP) && rawP >= 0 ? Math.round(rawP) : 180,
+        thirdPartyPricingMode: isLinked3p ? "linked_gemini" : "flat",
+        thirdPartyFenPerWeeklyPct: isLinked3p ? parsedOver : parsedP,
+        thirdPartyLinkedSubFenPerPct: parsedSub,
+        thirdPartyLinkedOverFenPerPct: parsedOver,
         poolReserveFloorPct: rawRf !== null ? normalizePctLimit(rawRf, 95) : 0,
         memberWeeklyCapPct: rawMc !== null ? normalizePctLimit(rawMc, 100) : 0,
         applyCapToOwner: rawAo === "0" ? false : true,
         restrict3pForMembers: rawR3p === "1",
+        ownerReclaimEnabled,
+        ownerReclaimHours,
+        ownerReclaimThresholdPct,
         usageRuleNote: "",
         usageRuleNoteHash: /^[0-9a-f]{8}$/.test(rawNh) ? rawNh : "",
         agreedAt: new Date().toISOString(),
@@ -341,10 +444,37 @@ export function evaluateRuleMismatch(agreedRules, memberView) {
 
   const localVer = Math.max(1, Number(agreedRules.ruleVersion) || 1);
   const modeDiff = agreedRules.ledgerMode !== serverPricing.ledgerMode;
-  const priceDiff =
-    serverPricing.ledgerMode === "prepaid" &&
-    (Number(agreedRules.geminiFenPerWeeklyPct) !== Number(serverPricing.geminiFenPerWeeklyPct) ||
-      Number(agreedRules.thirdPartyFenPerWeeklyPct) !== Number(serverPricing.thirdPartyFenPerWeeklyPct));
+
+  let priceDiff = false;
+  if (serverPricing.ledgerMode === "prepaid") {
+    const localTpMode = normalizeThirdPartyPricingMode(agreedRules.thirdPartyPricingMode);
+    const serverTpMode = normalizeThirdPartyPricingMode(serverPricing.thirdPartyPricingMode);
+    if (Number(agreedRules.geminiFenPerWeeklyPct) !== Number(serverPricing.geminiFenPerWeeklyPct)) {
+      priceDiff = true;
+    } else if (localTpMode !== serverTpMode) {
+      priceDiff = true;
+    } else if (serverTpMode === "linked_gemini") {
+      const localSub = nonNegNumOrDefault(agreedRules.thirdPartyLinkedSubFenPerPct, 60);
+      const serverSub = nonNegNumOrDefault(serverPricing.thirdPartyLinkedSubFenPerPct, 60);
+      const localOver = nonNegNumOrDefault(
+        agreedRules.thirdPartyLinkedOverFenPerPct !== undefined
+          ? agreedRules.thirdPartyLinkedOverFenPerPct
+          : agreedRules.thirdPartyFenPerWeeklyPct,
+        120
+      );
+      const serverOver = nonNegNumOrDefault(
+        serverPricing.thirdPartyLinkedOverFenPerPct !== undefined
+          ? serverPricing.thirdPartyLinkedOverFenPerPct
+          : serverPricing.thirdPartyFenPerWeeklyPct,
+        120
+      );
+      if (localSub !== serverSub || localOver !== serverOver) {
+        priceDiff = true;
+      }
+    } else if (Number(agreedRules.thirdPartyFenPerWeeklyPct) !== Number(serverPricing.thirdPartyFenPerWeeklyPct)) {
+      priceDiff = true;
+    }
+  }
 
   const localFloor = normalizePctLimit(agreedRules.poolReserveFloorPct, 95);
   const serverFloor = normalizePctLimit(serverPricing.poolReserveFloorPct, 95);
@@ -354,6 +484,28 @@ export function evaluateRuleMismatch(agreedRules, memberView) {
   const serverApplyOwner = serverPricing.applyCapToOwner !== false;
   const localRestrict3p = Boolean(agreedRules.restrict3pForMembers);
   const serverRestrict3p = Boolean(serverPricing.restrict3pForMembers);
+  const localReclaim = Boolean(agreedRules.ownerReclaimEnabled);
+  const serverReclaim = Boolean(
+    serverPricing.ownerReclaimEnabled !== undefined
+      ? serverPricing.ownerReclaimEnabled
+      : memberView.usageRules?.ownerReclaim?.enabled
+  );
+  const localReclaimHours = normalizeReclaimHours(agreedRules.ownerReclaimHours);
+  const serverReclaimHours = normalizeReclaimHours(
+    serverPricing.ownerReclaimHours !== undefined
+      ? serverPricing.ownerReclaimHours
+      : memberView.usageRules?.ownerReclaim?.hours
+  );
+  const localReclaimThreshold = normalizeReclaimThresholdPct(agreedRules.ownerReclaimThresholdPct);
+  const serverReclaimThreshold = normalizeReclaimThresholdPct(
+    serverPricing.ownerReclaimThresholdPct !== undefined
+      ? serverPricing.ownerReclaimThresholdPct
+      : memberView.usageRules?.ownerReclaim?.thresholdPct
+  );
+  const reclaimDiff =
+    localReclaim !== serverReclaim ||
+    (serverReclaim && (localReclaimHours !== serverReclaimHours || localReclaimThreshold !== serverReclaimThreshold));
+
   const localNoteHash =
     String(agreedRules.usageRuleNoteHash || "").trim() || computeRuleNoteHash(agreedRules.usageRuleNote || "");
   const serverNoteHash =
@@ -364,6 +516,7 @@ export function evaluateRuleMismatch(agreedRules, memberView) {
     localCap !== serverCap ||
     (serverCap > 0 && localApplyOwner !== serverApplyOwner) ||
     localRestrict3p !== serverRestrict3p ||
+    reclaimDiff ||
     localNoteHash !== serverNoteHash;
 
   if (serverNeedsConfirm || modeDiff || priceDiff || conventionDiff || serverVersion > localVer) {
@@ -1366,6 +1519,7 @@ function createEmptyProfileState(configured = true) {
   return {
     lastMemberView: null,
     lastSyncAt: null,
+    lastBgPollMs: 0,
     lastError: "",
     accountBlocked: null,
     lastSyncedBatch: null,
@@ -2694,6 +2848,8 @@ export class MemberLedgerCollector {
     if (!profile) return { ok: false, error: "未找到对应档案" };
     const ps = this._ensureProfileState(profile.profileId);
     const endpoint = `${profile.serverUrl.replace(/\/+$/, "")}/api/member/me`;
+    const nowMs = this.nowFn();
+    ps.lastBgPollMs = nowMs;
     try {
       const { ok, status, data } = await requestJson(
         "GET",
@@ -2708,8 +2864,10 @@ export class MemberLedgerCollector {
       if (!ok || !data?.ok) {
         throw new Error(data?.error || `只读拉取失败 (HTTP ${status})`);
       }
-      const syncedAtIso = new Date(this.nowFn()).toISOString();
+      const syncedNowMs = this.nowFn();
+      const syncedAtIso = new Date(syncedNowMs).toISOString();
       ps.lastSyncAt = syncedAtIso;
+      ps.lastBgPollMs = syncedNowMs;
       ps.lastError = "";
       ps.accountBlocked = null;
       if (data.member) {
@@ -2789,6 +2947,64 @@ export class MemberLedgerCollector {
       throw new Error(res.error || "获取组员视角失败");
     }
     return { ok: true, state: this.getPublicState() };
+  }
+
+  /**
+   * 组长一键将本组侧边栏告警标为已读（仅组长本人视角可用，组员预览态严格拦截）
+   */
+  async ackOwnerAlert(alertId = "") {
+    this.maybeReloadConfig();
+    const vp = this._getViewedProfile();
+    if (!vp) throw new Error("尚未连接看板");
+    const ps = this._ensureProfileState(vp.profileId);
+    const inspectEntry = this._ownerInspectByProfile.get(vp.profileId);
+    if (inspectEntry && inspectEntry.targetMemberId && inspectEntry.member) {
+      throw new Error("组长预览组员视角期间不可标记告警已读，请先切回组长本人视角");
+    }
+    if (ps.lastMemberView && ps.lastMemberView.role !== "owner") {
+      throw new Error("仅家庭组组长可标记组长告警已读");
+    }
+    const cleanAlertId = String(alertId || "").trim();
+    if (!cleanAlertId) {
+      throw new Error("缺少告警标识");
+    }
+    const endpoint = `${vp.serverUrl.replace(/\/+$/, "")}/api/member/ack-alert`;
+    const { ok, status, data } = await postJsonRequest(
+      endpoint,
+      {
+        "User-Agent": `AgyFamilyLedger/${CLIENT_VERSION}`,
+        "Content-Type": "application/json",
+        "X-Member-Token": vp.memberToken,
+      },
+      { alertId: cleanAlertId },
+      { proxyUrl: this.config.proxyUrl, timeoutMs: 12000 }
+    );
+    if (!ok || !data?.ok) {
+      throw new Error(data?.error || `标记告警已读失败 (HTTP ${status})`);
+    }
+    if (data.member) {
+      ps.lastMemberView = data.member;
+      this._syncProfileMetaFromServer(vp, data.member);
+    } else {
+      if (ps.lastMemberView) {
+        if (Array.isArray(ps.lastMemberView.ownerAlerts)) {
+          ps.lastMemberView = {
+            ...ps.lastMemberView,
+            ownerAlerts: ps.lastMemberView.ownerAlerts.filter((a) => String(a?.id || "") !== cleanAlertId),
+          };
+        }
+        if (Array.isArray(ps.lastMemberView.groupAlerts)) {
+          ps.lastMemberView = {
+            ...ps.lastMemberView,
+            groupAlerts: ps.lastMemberView.groupAlerts.filter((a) => String(a?.id || "") !== cleanAlertId),
+          };
+        }
+      }
+      await this.fetchProfileReadonly(vp.profileId).catch(() => {});
+    }
+    this._syncTopLevelStateMirror();
+    this.saveState();
+    return { ok: true, id: cleanAlertId, state: this.getPublicState() };
   }
 
   _classifyProfileSyncError(ps, rawMsg) {
@@ -3020,6 +3236,59 @@ export class MemberLedgerCollector {
       }
     }
 
+    const otherGroupAlerts = [];
+    const profileSummaries = this.config.profiles.map((p) => {
+      const ps = this._ensureProfileState(p.profileId);
+      const pmv = ps.lastMemberView || null;
+      const label = p.label || pmv?.pricing?.familyName || p.memberName || "家庭组";
+      const ownerAlertsList = Array.isArray(pmv?.ownerAlerts) ? pmv.ownerAlerts : [];
+      const groupAlertsList = Array.isArray(pmv?.groupAlerts) ? pmv.groupAlerts : [];
+      const seenIds = new Set();
+      const combinedAlerts = [];
+      for (const a of [...ownerAlertsList, ...groupAlertsList]) {
+        if (!a || typeof a !== "object") continue;
+        const aid = String(a.id || `${a.kind || ""}:${a.title || ""}`);
+        if (seenIds.has(aid)) continue;
+        seenIds.add(aid);
+        combinedAlerts.push(a);
+      }
+      if (p.profileId !== viewedProfileId && combinedAlerts.length > 0) {
+        const hasReclaim = combinedAlerts.some((a) => a.kind === "owner_quota_reclaim");
+        const topAlert =
+          combinedAlerts.find((a) => a.kind === "owner_quota_reclaim") ||
+          combinedAlerts.find((a) => a.severity === "critical") ||
+          combinedAlerts[0];
+        otherGroupAlerts.push({
+          profileId: p.profileId,
+          label,
+          count: combinedAlerts.length,
+          hasReclaim,
+          topTitle: String(topAlert?.title || "存在未读异常提醒"),
+        });
+      }
+      return {
+        profileId: p.profileId,
+        label,
+        memberName: p.memberName || pmv?.name || "",
+        role: pmv?.role || "",
+        serverUrl: p.serverUrl,
+        tokenPreview: p.memberToken ? `${p.memberToken.slice(0, 8)}••••` : "",
+        boundAccountHash: p.boundAccountHash || "",
+        boundAccountMasked: p.boundAccountMasked || "",
+        targetAccountHash: this._getEffectiveTargetAccountHash(p),
+        joinStage: pmv?.joinStage || p.joinStageHint || "active",
+        manualPaused: Boolean(p.manualPaused),
+        isActiveCollector: p.profileId === activeProfileId,
+        isViewed: p.profileId === viewedProfileId,
+        collectionState: ps.collectionState || COLLECTION_STATES.UNBOUND,
+        geminiWeeklyPct: pmv?.pools?.gemini?.weekly?.remainingPct ?? null,
+        thirdPartyWeeklyPct: pmv?.pools?.["3p"]?.weekly?.remainingPct ?? null,
+        quotaSource: pmv?.quotaSource || null,
+        hasAlert: Boolean(combinedAlerts.length > 0 || ps.lastError || ps.accountBlocked),
+        lastSyncAt: ps.lastSyncAt || null,
+      };
+    });
+
     return {
       configured: this._isConfigured(),
       config: {
@@ -3039,31 +3308,8 @@ export class MemberLedgerCollector {
       },
       ownerInspect,
       multiGroup: {
-        profiles: this.config.profiles.map((p) => {
-          const ps = this._ensureProfileState(p.profileId);
-          const pmv = ps.lastMemberView || null;
-          return {
-            profileId: p.profileId,
-            label: p.label || pmv?.pricing?.familyName || p.memberName || "家庭组",
-            memberName: p.memberName || pmv?.name || "",
-            role: pmv?.role || "",
-            serverUrl: p.serverUrl,
-            tokenPreview: p.memberToken ? `${p.memberToken.slice(0, 8)}••••` : "",
-            boundAccountHash: p.boundAccountHash || "",
-            boundAccountMasked: p.boundAccountMasked || "",
-            targetAccountHash: this._getEffectiveTargetAccountHash(p),
-            joinStage: pmv?.joinStage || p.joinStageHint || "active",
-            manualPaused: Boolean(p.manualPaused),
-            isActiveCollector: p.profileId === activeProfileId,
-            isViewed: p.profileId === viewedProfileId,
-            collectionState: ps.collectionState || COLLECTION_STATES.UNBOUND,
-            geminiWeeklyPct: pmv?.pools?.gemini?.weekly?.remainingPct ?? null,
-            thirdPartyWeeklyPct: pmv?.pools?.["3p"]?.weekly?.remainingPct ?? null,
-            quotaSource: pmv?.quotaSource || null,
-            hasAlert: Boolean((pmv?.groupAlerts?.length || 0) > 0 || ps.lastError || ps.accountBlocked),
-            lastSyncAt: ps.lastSyncAt || null,
-          };
-        }),
+        profiles: profileSummaries,
+        otherGroupAlerts,
         activeCollectProfileId: activeProfileId,
         viewedProfileId,
         followActiveAccount: this.config.followActiveAccount !== false,
@@ -3110,20 +3356,11 @@ export class MemberLedgerCollector {
       ps.lastMemberView = data.member;
       const p = data.member.pricing;
       if (p) {
-        vp.agreedRules = {
+        vp.agreedRules = buildAgreedRulesFromServerPricing(p, {
           ruleVersion: Number(p.ruleVersion) || 1,
-          ledgerMode: p.ledgerMode === "prepaid" ? "prepaid" : "board_only",
-          geminiFenPerWeeklyPct: Math.round(nonNegNumOrDefault(p.geminiFenPerWeeklyPct, 100)),
-          thirdPartyFenPerWeeklyPct: Math.round(nonNegNumOrDefault(p.thirdPartyFenPerWeeklyPct, 180)),
-          poolReserveFloorPct: normalizePctLimit(p.poolReserveFloorPct, 95),
-          memberWeeklyCapPct: normalizePctLimit(p.memberWeeklyCapPct, 100),
-          applyCapToOwner: p.applyCapToOwner !== false,
-          restrict3pForMembers: Boolean(p.restrict3pForMembers),
-          usageRuleNote: sanitizeUsageRuleNote(p.usageRuleNote || ""),
-          usageRuleNoteHash: String(p.usageRuleNoteHash || "") || computeRuleNoteHash(p.usageRuleNote || ""),
           agreedAt: new Date(this.nowFn()).toISOString(),
           source: "member_confirmed",
-        };
+        });
         this._persistConfig();
       }
       this._syncTopLevelStateMirror();
@@ -3246,6 +3483,28 @@ export class MemberLedgerCollector {
       const vps = this._ensureProfileState(viewedProfile.profileId);
       if (inspectEntry && inspectEntry.targetMemberId && vps.lastMemberView?.role === "owner") {
         await this._fetchOwnerInspect(viewedProfile, inspectEntry.targetMemberId).catch(() => {});
+      }
+    }
+
+    // 4. 多家庭组后台低频只读感知（>= 5 分钟刷新非当前活跃且非当前查看档案，每次最多 2 个，零写库、不污染 last_seen_at）
+    if (this.config.profiles.length > 1) {
+      const bgNowMs = this.nowFn();
+      const bgCandidates = this.config.profiles
+        .filter((p) => {
+          if (heartbeatTarget && p.profileId === heartbeatTarget.profileId) return false;
+          if (viewedProfile && p.profileId === viewedProfile.profileId) return false;
+          const ps = this._ensureProfileState(p.profileId);
+          return bgNowMs - Number(ps.lastBgPollMs || 0) >= BG_PROFILE_POLL_INTERVAL_MS;
+        })
+        .sort((a, b) => {
+          const pa = Number(this._ensureProfileState(a.profileId).lastBgPollMs || 0);
+          const pb = Number(this._ensureProfileState(b.profileId).lastBgPollMs || 0);
+          return pa - pb;
+        })
+        .slice(0, MAX_BG_PROFILES_PER_TICK);
+      for (const bgProfile of bgCandidates) {
+        if (!this.leaseCheckFn()) break;
+        await this.fetchProfileReadonly(bgProfile.profileId).catch(() => {});
       }
     }
 
@@ -3423,6 +3682,7 @@ export class MemberLedgerCollector {
       const nowMs = this.nowFn();
       const syncedAtIso = new Date(nowMs).toISOString();
       ps.lastSyncAt = syncedAtIso;
+      ps.lastBgPollMs = nowMs;
       if (sentEventsThisRun.length > 0) {
         ps.lastSyncedBatch = {
           count: sentEventsThisRun.length,
@@ -3460,20 +3720,11 @@ export class MemberLedgerCollector {
         // 首次规则快照与同版本绑定码自动确认对齐
         if (!profile.agreedRules && data.member.pricing && data.member.role !== "owner") {
           const p = data.member.pricing;
-          profile.agreedRules = {
+          profile.agreedRules = buildAgreedRulesFromServerPricing(p, {
             ruleVersion: Number(data.member.acceptedRuleVersion || p.ruleVersion || 1),
-            ledgerMode: p.ledgerMode === "prepaid" ? "prepaid" : "board_only",
-            geminiFenPerWeeklyPct: Math.round(nonNegNumOrDefault(p.geminiFenPerWeeklyPct, 100)),
-            thirdPartyFenPerWeeklyPct: Math.round(nonNegNumOrDefault(p.thirdPartyFenPerWeeklyPct, 180)),
-            poolReserveFloorPct: normalizePctLimit(p.poolReserveFloorPct, 95),
-            memberWeeklyCapPct: normalizePctLimit(p.memberWeeklyCapPct, 100),
-            applyCapToOwner: p.applyCapToOwner !== false,
-            restrict3pForMembers: Boolean(p.restrict3pForMembers),
-            usageRuleNote: sanitizeUsageRuleNote(p.usageRuleNote || ""),
-            usageRuleNoteHash: String(p.usageRuleNoteHash || "") || computeRuleNoteHash(p.usageRuleNote || ""),
             agreedAt: syncedAtIso,
             source: "first_sync_snapshot",
-          };
+          });
           this._persistConfig();
         } else if (profile.agreedRules && data.member.pricing && data.member.role !== "owner") {
           const p = data.member.pricing;

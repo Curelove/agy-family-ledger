@@ -120,6 +120,56 @@
     color: #1F4E47;
   }
   .bystander-text { min-width: 0; flex: 1; line-height: 1.45; }
+  .other-group-alert-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: #FBF2E4;
+    border: 1px solid #E3C191;
+    border-left: 4px solid var(--amber);
+    border-radius: 10px;
+    padding: 8px 10px;
+    margin-bottom: 11px;
+    font-size: 12px;
+    color: #5C3812;
+  }
+  .other-group-alert-left {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+    line-height: 1.45;
+  }
+  .other-group-alert-ico {
+    color: var(--amber);
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    margin-top: 1px;
+  }
+  .other-group-alert-text {
+    min-width: 0;
+    word-break: break-word;
+  }
+  .other-group-switch-btn {
+    appearance: none !important;
+    -webkit-appearance: none !important;
+    background: var(--card) !important;
+    border: 1px solid #DCB987 !important;
+    color: #5C3812 !important;
+    border-radius: 8px;
+    padding: 4px 9px;
+    font-size: 12px;
+    font-weight: 700;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .other-group-switch-btn:hover:not(:disabled) {
+    background: #F4E4CB !important;
+    border-color: var(--amber) !important;
+  }
   .quota-source-line {
     font-size: 12px;
     color: var(--muted);
@@ -652,6 +702,37 @@
     font-size: 12.5px;
     line-height: 1.55;
     padding-left: 24px;
+    word-break: break-word;
+  }
+  .alert-callout-foot {
+    padding-left: 24px;
+    margin-top: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .alert-callout-time {
+    font-size: 12px;
+    opacity: 0.78;
+    font-variant-numeric: tabular-nums;
+  }
+  .alert-ack-btn {
+    appearance: none !important;
+    -webkit-appearance: none !important;
+    background: rgba(255, 253, 249, 0.92) !important;
+    border: 1px solid rgba(35, 31, 28, 0.2) !important;
+    color: var(--ink) !important;
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .alert-ack-btn:hover:not(:disabled) {
+    background: #FFFFFF !important;
+    border-color: rgba(35, 31, 28, 0.36) !important;
   }
 
   .rule-alert-card {
@@ -733,7 +814,7 @@
   .stat-cell.danger { background: #FDF0ED; border-color: #E8B1A6; }
   .stat-cell .k { font-size: 12px; color: var(--muted); }
   .stat-cell .v { font-size: 17px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
-  .stat-cell .s { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .stat-cell .s { font-size: 12px; color: var(--muted); margin-top: 2px; line-height: 1.45; word-break: break-word; }
   .stat-cell .s.warn { color: #9E5612; font-weight: 700; }
   .stat-cell .s.danger { color: #B43020; font-weight: 700; }
   .peer-tag.warn { background: var(--amber-soft); color: #7C4B1F; font-weight: 700; }
@@ -792,6 +873,8 @@
   .tx-row:last-child { border-bottom: none; }
   .tx-pos { color: var(--ok); font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .tx-neg { color: var(--vermilion); font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tx-zero { color: var(--muted); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tx-note { font-size: 12px; color: var(--muted); margin-top: 2px; line-height: 1.4; word-break: break-word; }
   .sub-list-title { font-size: 12px; color: var(--muted); font-weight: 700; margin: 10px 0 4px; }
   .sub-list-title:first-child { margin-top: 0; }
 
@@ -834,6 +917,20 @@
     font-size: 12px;
     color: #1F4E47;
   }
+  .update-alert-card.is-applied {
+    background: #EAF5EE;
+    border-color: #B4DCC1;
+    color: #1D4F34;
+  }
+  .update-alert-card.is-applied .update-alert-title { color: #164029; }
+  .update-alert-card.is-applied .update-ver-tag { color: var(--ok); border-color: #B4DCC1; }
+  .update-alert-card.is-err {
+    background: #FDF0ED;
+    border-color: #E8B1A6;
+    color: #7C1B10;
+  }
+  .update-alert-card.is-err .update-alert-title { color: #7C1B10; }
+  .update-alert-card.is-err .update-ver-tag { color: var(--vermilion); border-color: #E8B1A6; }
   .update-alert-head {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     margin-bottom: 5px;
@@ -843,22 +940,62 @@
     display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   }
   .update-ver-tag {
-    font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 99px;
+    font-size: 12px; font-weight: 700; padding: 1px 7px; border-radius: 99px;
     background: #FFFFFF; color: var(--pine); border: 1px solid #BDD9D3;
   }
   .update-alert-close {
-    padding: 2px 6px; border-radius: 6px; background: transparent;
-    border-color: transparent; color: #2D6A62; font-size: 13px; line-height: 1;
+    padding: 2px 6px; border-radius: 6px; background: transparent !important;
+    border-color: transparent !important; color: currentColor; font-size: 14px; line-height: 1;
   }
-  .update-alert-close:hover { background: rgba(45, 106, 98, 0.12); border-color: transparent; }
+  .update-alert-close:hover { background: rgba(45, 106, 98, 0.12) !important; border-color: transparent !important; }
   .update-alert-snippet {
-    line-height: 1.5; color: #26564F; margin-bottom: 9px;
-    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    line-height: 1.5; color: inherit; margin-bottom: 9px; word-break: break-word;
   }
-  .update-alert-actions { display: flex; gap: 7px; flex-wrap: wrap; }
+  .update-alert-actions { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
   .update-alert-actions button { padding: 5px 10px; }
-  .update-alert-actions button.primary { width: auto; flex: 1; min-width: 90px; background: var(--pine); border-color: var(--pine); }
-  .update-alert-actions button.primary:hover { background: #23544E; }
+  .update-alert-actions button.primary { width: auto; flex: 1; min-width: 140px; background: var(--pine) !important; border-color: var(--pine) !important; color: #FAF7F2 !important; }
+  .update-alert-actions button.primary:hover:not(:disabled) { background: #23544E !important; }
+  .update-btn-apply {
+    appearance: none !important;
+    -webkit-appearance: none !important;
+    background: var(--pine) !important;
+    color: #FAF7F2 !important;
+    border: 1px solid var(--pine) !important;
+    border-radius: 8px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .update-btn-apply:hover:not(:disabled) { background: #23544E !important; border-color: #23544E !important; }
+  .update-apply-banner {
+    border-radius: 8px;
+    padding: 9px 10px;
+    margin: 7px 0;
+    font-size: 12px;
+    line-height: 1.55;
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    word-break: break-word;
+  }
+  .update-apply-banner svg { flex-shrink: 0; margin-top: 2px; }
+  .update-apply-banner.is-loading {
+    background: var(--pine-soft);
+    border: 1px solid #BDD9D3;
+    color: #1F4E47;
+  }
+  .update-apply-banner.is-applied {
+    background: #EAF5EE;
+    border: 1px solid #B4DCC1;
+    color: #1D4F34;
+    font-weight: 600;
+  }
+  .update-apply-banner.is-err {
+    background: #FDF0ED;
+    border: 1px solid #E8B1A6;
+    color: #7C1B10;
+  }
+  .update-summary-badge.is-applied { color: var(--ok) !important; font-weight: 700 !important; }
 
   .update-meta-row {
     display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
@@ -1112,6 +1249,9 @@
   <!-- 多家庭组切换条（仅配置 >=2 个家庭组档案时显示，单组用户自动隐藏） -->
   <nav class="profile-rail" id="profile-rail" aria-label="家庭组切换" hidden></nav>
 
+  <!-- 跨家庭组未读提醒条（后台低频感知到其他组余量回收/异常告警时显示） -->
+  <div class="other-group-alert-bar" id="other-group-alert-bar" hidden></div>
+
   <!-- 旁观预览提示条（切看非当前登录号所属家庭组时显示，严格只读零写库） -->
   <div class="bystander-bar" id="bystander-bar" hidden>
     <span class="bystander-text" id="bystander-text">旁观预览中</span>
@@ -1175,21 +1315,21 @@
     </div>
   </section>
 
-  <!-- GitHub Releases 新版本温和提醒卡片（可忽略此版本，下个更高版本发布时恢复提醒） -->
+  <!-- GitHub Releases 新版本温和提醒与显式一键安全更新卡片 -->
   <section class="update-alert-card" id="update-alert-card" hidden>
     <div class="update-alert-head">
-      <div class="update-alert-title">
+      <div class="update-alert-title" id="update-alert-title">
         <span class="update-pill-dot"></span>
-        <span>发现新版本</span>
+        <span id="update-alert-heading">发现新版本</span>
         <span class="update-ver-tag" id="update-alert-ver">v--</span>
       </div>
       <button class="update-alert-close" id="btn-update-alert-later-x" title="本次会话稍后提醒" aria-label="稍后提醒">×</button>
     </div>
-    <div class="update-alert-snippet" id="update-alert-snippet">可从 GitHub Releases 下载官方构建包覆盖升级，原有绑定配置自动保留。</div>
-    <div class="update-alert-actions">
-      <button class="primary" id="btn-update-alert-view">查看更新</button>
-      <button id="btn-update-alert-ignore">忽略此版本</button>
-      <button id="btn-update-alert-later">稍后</button>
+    <div class="update-alert-snippet" id="update-alert-snippet">点击一键安全更新将校验官方 SHA-256 并完整保留绑定配置。</div>
+    <div class="update-alert-actions" id="update-alert-actions">
+      <button class="primary" id="btn-update-alert-apply" data-upd-action="apply">一键安全更新</button>
+      <button id="btn-update-alert-view" data-upd-action="view">详情</button>
+      <button id="btn-update-alert-ignore" data-upd-action="ignore">忽略此版本</button>
     </div>
   </section>
 
@@ -1459,15 +1599,19 @@ const pctText = (v) => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(
 const panelToken = document.querySelector('meta[name="panel-token"]')?.content || "";
 const DEFAULT_RELEASES_URL = "https://github.com/Curelove/agy-family-ledger/releases";
 const OWNER_INSPECT_LOCK_TITLE = "组长只读预览中，此操作需由组员本人在其设备上执行";
+const OWNER_INSPECT_UPDATE_LOCK_TITLE = "组长只读预览中，请先切回组长本人视角再更新插件";
 let latestStateCache = null;
 let latestUpdateInfo = null;
 let sessionDismissedUpdateVer = "";
+let sessionDismissedAppliedVer = "";
 let startupUpdateChecked = false;
 let syncDrawerOpen = false;
 let fastFollowupTimer = null;
 let stateRenderSeq = 0;
 let ownerInspectBusy = false;
 let onboardTab = "member";
+let updateApplyState = { phase: "idle", targetVersion: "", error: "", message: "" };
+let ackingAlertIds = new Set();
 
 function apiHeaders(isPost = false) {
   const h = {};
@@ -1488,7 +1632,13 @@ function sanitizeGithubUpdateUrl(rawUrl, fallbackUrl = DEFAULT_RELEASES_URL) {
     if (u.protocol !== "https:") return fallbackUrl;
     if (u.username || u.password) return fallbackUrl;
     const host = u.hostname.toLowerCase();
-    if (host !== "github.com" && host !== "objects.githubusercontent.com") return fallbackUrl;
+    if (
+      host !== "github.com" &&
+      host !== "objects.githubusercontent.com" &&
+      host !== "release-assets.githubusercontent.com"
+    ) {
+      return fallbackUrl;
+    }
     return u.toString();
   } catch {
     return fallbackUrl;
@@ -1515,9 +1665,10 @@ function compareSemverClient(a, b) {
 
 function renderUpdateUi(state) {
   const meta = state?.pluginMeta || {};
-  const curVer = String(meta.version || state?.clientVersion || "1.8.0");
+  const curVer = String(meta.version || state?.clientVersion || "1.9.0");
   const fallbackReleasesUrl = sanitizeGithubUpdateUrl(meta.releasesUrl, DEFAULT_RELEASES_URL);
   const autoCheck = state?.config?.autoCheckUpdates !== false;
+  const isOwnerInspecting = Boolean(state?.configured && state?.ownerInspect?.active);
 
   if (state?.update && typeof state.update === "object") {
     const prevAt = Number(latestUpdateInfo?.checkedAt || 0);
@@ -1527,13 +1678,33 @@ function renderUpdateUi(state) {
     }
   }
   const upd = latestUpdateInfo;
+  const serverApplied = state?.appliedUpdate || state?.update?.appliedUpdate || upd?.appliedUpdate || null;
+  if (serverApplied && serverApplied.version && updateApplyState.phase !== "applying") {
+    updateApplyState = {
+      phase: "applied",
+      targetVersion: String(serverApplied.version),
+      error: "",
+      message:
+        "已安全更新至 v" +
+        String(serverApplied.version) +
+        "（绑定配置已完整保留），请在扩展页开关一次插件或重启 Antigravity 生效",
+    };
+  }
+
+  const applyPhase = updateApplyState.phase;
+  const appliedVer = applyPhase === "applied" ? String(updateApplyState.targetVersion || curVer) : "";
+  const isApplied = applyPhase === "applied" && Boolean(appliedVer);
+  const isApplying = applyPhase === "applying";
+  const isApplyErr = applyPhase === "error";
 
   $("update-cur-ver").textContent = "v" + curVer;
   $("update-releases-link").href = sanitizeGithubUpdateUrl(upd?.releasesUrl, fallbackReleasesUrl);
   $("chk-auto-update").checked = autoCheck;
 
-  const shouldNotify = Boolean(upd && upd.ok && upd.shouldNotify && upd.latestVersion);
-  const updateAvail = Boolean(upd && upd.ok && upd.updateAvailable && upd.latestVersion);
+  const shouldNotify = Boolean(!isApplied && upd && upd.ok && upd.shouldNotify && upd.latestVersion);
+  const updateAvail = Boolean(!isApplied && upd && upd.ok && upd.updateAvailable && upd.latestVersion);
+  const relUrl = sanitizeGithubUpdateUrl(upd?.releaseUrl || upd?.releasesUrl, fallbackReleasesUrl);
+  const targetVer = String(upd?.latestVersion || updateApplyState.targetVersion || "");
 
   $("btn-update-pill").hidden = !shouldNotify;
   if (shouldNotify) {
@@ -1541,38 +1712,106 @@ function renderUpdateUi(state) {
   }
 
   const summaryBadge = $("update-summary-badge");
-  if (shouldNotify) {
+  summaryBadge.classList.remove("has-new", "is-applied");
+  if (isApplied) {
+    summaryBadge.textContent = "已更新至 v" + appliedVer + " 待重载";
+    summaryBadge.classList.add("is-applied");
+  } else if (shouldNotify) {
     summaryBadge.textContent = "发现新版 v" + upd.latestVersion;
     summaryBadge.classList.add("has-new");
   } else {
     summaryBadge.textContent = "v" + curVer;
-    summaryBadge.classList.remove("has-new");
   }
 
-  const showAlertCard = Boolean(
-    shouldNotify &&
-    upd.latestVersion !== sessionDismissedUpdateVer &&
-    !$("update-details").open
-  );
-  $("update-alert-card").hidden = !showAlertCard;
-  if (showAlertCard) {
-    $("update-alert-ver").textContent = "v" + upd.latestVersion;
-    const rawSnippet = String(upd.bodySnippet || "").replace(/\s+/g, " ").trim().slice(0, 140);
-    $("update-alert-snippet").textContent =
-      rawSnippet || "当前 v" + curVer + " → 最新 v" + upd.latestVersion + "，下载官方构建包覆盖安装即可，绑定配置自动保留。";
+  const alertCard = $("update-alert-card");
+  const alertTitle = $("update-alert-title");
+  const alertSnippet = $("update-alert-snippet");
+  const alertActions = $("update-alert-actions");
+  const alertCloseBtn = $("btn-update-alert-later-x");
+  const lockAttr = isOwnerInspecting ? ' disabled title="' + esc(OWNER_INSPECT_UPDATE_LOCK_TITLE) + '"' : "";
+
+  if (isApplied && appliedVer !== sessionDismissedAppliedVer) {
+    alertCard.hidden = false;
+    alertCard.className = "update-alert-card is-applied";
+    alertTitle.innerHTML =
+      '<span class="alert-callout-ico" style="color:var(--ok);">' + ALERT_ICONS.checkCircle + "</span>" +
+      "<span>插件已安全更新</span>" +
+      '<span class="update-ver-tag">v' + esc(appliedVer) + "</span>";
+    alertSnippet.textContent =
+      "已安全更新至 v" + appliedVer + "（绑定配置已完整保留），请在扩展页开关一次插件或重启 Antigravity 生效。";
+    alertActions.innerHTML = "";
+    alertActions.hidden = true;
+    alertCloseBtn.hidden = false;
+  } else if ((isApplying || isApplyErr) && !$("update-details").open && targetVer) {
+    alertCard.hidden = false;
+    if (isApplying) {
+      alertCard.className = "update-alert-card";
+      alertTitle.innerHTML =
+        '<span class="update-pill-dot"></span><span>正在安全更新</span><span class="update-ver-tag">v' + esc(targetVer) + "</span>";
+      alertSnippet.textContent = "正在下载官方构建包并校验 SHA-256 签名，自动备份原有插件并保留绑定配置，请勿关闭窗口…";
+      alertActions.hidden = false;
+      alertActions.innerHTML =
+        '<button type="button" class="primary" disabled>正在下载并校验 SHA-256…</button>';
+      alertCloseBtn.hidden = true;
+    } else {
+      alertCard.className = "update-alert-card is-err";
+      alertTitle.innerHTML =
+        '<span class="alert-callout-ico" style="color:var(--vermilion);">' + ALERT_ICONS.octagon + "</span>" +
+        "<span>一键更新未完成（原插件完好未变）</span>" +
+        '<span class="update-ver-tag">v' + esc(targetVer) + "</span>";
+      alertSnippet.textContent = updateApplyState.error || "更新未能完成，原插件文件与绑定配置均保持原样。";
+      alertActions.hidden = false;
+      alertActions.innerHTML =
+        '<button type="button" class="primary" data-upd-action="apply" data-upd-ver="' + esc(targetVer) + '"' + lockAttr + ">重试一键更新</button>" +
+        '<a class="btn-link-soft" href="' + esc(relUrl) + '" target="_blank" rel="noopener">前往 GitHub Releases 手动下载 ↗</a>';
+      alertCloseBtn.hidden = false;
+    }
+  } else {
+    const showAlertCard = Boolean(
+      shouldNotify &&
+      upd.latestVersion !== sessionDismissedUpdateVer &&
+      !$("update-details").open
+    );
+    alertCard.hidden = !showAlertCard;
+    if (showAlertCard) {
+      alertCard.className = "update-alert-card";
+      alertTitle.innerHTML =
+        '<span class="update-pill-dot"></span><span>发现新版本</span><span class="update-ver-tag">v' + esc(upd.latestVersion) + "</span>";
+      const rawSnippet = String(upd.bodySnippet || "").replace(/\s+/g, " ").trim().slice(0, 140);
+      alertSnippet.textContent =
+        rawSnippet || "当前 v" + curVer + " → 最新 v" + upd.latestVersion + "，将校验官方 SHA-256 签名并完整保留绑定配置。";
+      alertActions.hidden = false;
+      alertActions.innerHTML =
+        '<button type="button" class="primary" data-upd-action="apply" data-upd-ver="' + esc(upd.latestVersion) + '"' + lockAttr + ">一键安全更新至 v" + esc(upd.latestVersion) + "</button>" +
+        '<button type="button" data-upd-action="view">详情</button>' +
+        '<button type="button" data-upd-action="ignore" data-upd-ver="' + esc(upd.latestVersion) + '">忽略此版本</button>';
+      alertCloseBtn.hidden = false;
+    }
   }
 
   const box = $("update-status-box");
-  if (!upd) {
-    box.innerHTML = '<div>点击下方按钮即可从 GitHub Releases 检查最新版本。</div>';
+  if (isApplied) {
+    box.innerHTML =
+      '<div class="update-apply-banner is-applied">' +
+      ALERT_ICONS.checkCircle +
+      '<div>已安全更新至 v' + esc(appliedVer) + "（绑定配置已完整保留），请在扩展页开关一次插件或重启 Antigravity 生效</div>" +
+      "</div>" +
+      '<div class="update-box-actions">' +
+      '<a class="btn-link-soft" href="' + esc(relUrl) + '" target="_blank" rel="noopener">查看更新日志 ↗</a>' +
+      "</div>";
     return;
   }
-  const relUrl = sanitizeGithubUpdateUrl(upd.releaseUrl || upd.releasesUrl, fallbackReleasesUrl);
+
+  if (!upd) {
+    box.innerHTML = "<div>点击下方按钮即可从 GitHub Releases 检查最新版本。</div>";
+    return;
+  }
+
   const safeZipUrl = upd.zipDownloadUrl ? sanitizeGithubUpdateUrl(upd.zipDownloadUrl, "") : "";
   if (!upd.ok) {
     box.innerHTML =
       '<div class="update-box-title is-err">检查更新暂未连通</div>' +
-      '<div>' + esc(upd.error || "更新检查暂不可用") + "</div>" +
+      "<div>" + esc(upd.error || "更新检查暂不可用") + "</div>" +
       '<div class="update-box-actions">' +
       '<a class="btn-link-soft" href="' + esc(relUrl) + '" target="_blank" rel="noopener">打开 Releases 页 ↗</a>' +
       '<button type="button" data-copy-url="' + esc(relUrl) + '">复制链接</button>' +
@@ -1596,13 +1835,42 @@ function renderUpdateUi(state) {
     const ignoreBtn = upd.isIgnored
       ? '<button type="button" data-upd-action="unignore">取消忽略</button>'
       : '<button type="button" data-upd-action="ignore" data-upd-ver="' + esc(upd.latestVersion) + '">忽略此版本</button>';
+
+    if (isApplying) {
+      box.innerHTML =
+        '<div class="update-box-title has-new">正在更新至 v' + esc(upd.latestVersion) + "</div>" +
+        '<div class="update-apply-banner is-loading">' +
+        ALERT_ICONS.clock +
+        "<div>正在下载官方构建包并校验 SHA-256 签名，自动备份原有插件并完整保留绑定配置，请稍候…</div>" +
+        "</div>" +
+        '<div class="update-box-actions">' +
+        '<button type="button" class="update-btn-apply" disabled>正在下载并校验 SHA-256…</button>' +
+        "</div>";
+      return;
+    }
+
+    if (isApplyErr) {
+      box.innerHTML =
+        '<div class="update-box-title is-err">更新至 v' + esc(upd.latestVersion) + " 失败</div>" +
+        '<div class="update-apply-banner is-err">' +
+        ALERT_ICONS.octagon +
+        "<div>" + esc(updateApplyState.error || "更新失败") + "（原插件与绑定配置完好未变）</div>" +
+        "</div>" +
+        '<div class="update-box-actions">' +
+        '<button type="button" class="update-btn-apply" data-upd-action="apply" data-upd-ver="' + esc(upd.latestVersion) + '"' + lockAttr + ">重试一键更新</button>" +
+        '<a class="btn-link-soft" href="' + esc(relUrl) + '" target="_blank" rel="noopener">前往 GitHub Releases 手动下载 ↗</a>' +
+        "</div>";
+      return;
+    }
+
     box.innerHTML =
       '<div class="update-box-title has-new">发现新版本 v' + esc(upd.latestVersion) + ignoredTag + "</div>" +
       '<div style="color:var(--muted);">当前 v' + esc(curVer) + (dateStr ? " · 发布于 " + esc(dateStr) : "") + srcNote + "</div>" +
       notesHtml +
-      '<div class="update-upgrade-tip">下载官方构建包解压后运行安装脚本即可覆盖升级，原有绑定配置自动保留。</div>' +
+      '<div class="update-upgrade-tip">点击一键更新将先校验官方 SHA-256 签名并自动备份原插件，绑定配置与账号锁完整保留；若中途异常自动回滚。</div>' +
       '<div class="update-box-actions">' +
-      '<a class="btn-link-primary" href="' + esc(relUrl) + '" target="_blank" rel="noopener">前往下载 v' + esc(upd.latestVersion) + " ↗</a>" +
+      '<button type="button" class="update-btn-apply" data-upd-action="apply" data-upd-ver="' + esc(upd.latestVersion) + '"' + lockAttr + ">一键安全更新至 v" + esc(upd.latestVersion) + "</button>" +
+      '<a class="btn-link-soft" href="' + esc(relUrl) + '" target="_blank" rel="noopener">手动下载页 ↗</a>' +
       zipBtn +
       '<button type="button" data-copy-url="' + esc(relUrl) + '">复制链接</button>' +
       ignoreBtn +
@@ -1646,13 +1914,19 @@ function fmtShortTime(iso) {
 
 const ALERT_ICONS = {
   octagon:
-    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
+    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
   triangle:
-    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
   shield:
-    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
+    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
   wifiOff:
-    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="2" y1="2" x2="22" y2="22"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M2 8.82a15 15 0 0 1 4.17-2.65"/><path d="M10.66 5c4.01-.36 8.14.9 11.34 3.76"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>',
+    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="2" y1="2" x2="22" y2="22"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M2 8.82a15 15 0 0 1 4.17-2.65"/><path d="M10.66 5c4.01-.36 8.14.9 11.34 3.76"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>',
+  clock:
+    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>',
+  checkCircle:
+    '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>',
+  bell:
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>',
 };
 
 function renderAlertStack(cards) {
@@ -1666,8 +1940,24 @@ function renderAlertStack(cards) {
   const sorted = [...cards].sort((a, b) => rank(a.level) - rank(b.level));
   stack.hidden = false;
   stack.innerHTML = sorted
-    .map(
-      (c) =>
+    .map((c) => {
+      const ackId = c.ackAlertId ? String(c.ackAlertId) : "";
+      const isAcking = Boolean(ackId && ackingAlertIds.has(ackId));
+      const timeTxt = c.createdAt ? fmtShortTime(c.createdAt) : "";
+      const footParts = [];
+      if (ackId) {
+        footParts.push(
+          '<div class="alert-callout-foot">' +
+          '<span class="alert-callout-time">' + esc(timeTxt || "组长专属提醒") + "</span>" +
+          '<button type="button" class="alert-ack-btn" data-ack-alert="' + esc(ackId) + '"' + (isAcking ? " disabled" : "") + ">" +
+          (isAcking ? "处理中…" : "已知晓") +
+          "</button>" +
+          "</div>"
+        );
+      } else if (c.retryAction) {
+        footParts.push('<div style="padding-left:24px;margin-top:4px;"><button type="button" data-alert-retry="1">立即重试</button></div>');
+      }
+      return (
         '<article class="alert-callout ' + (c.level === "critical" ? "critical" : "warning") + '" role="alert">' +
         '<div class="alert-callout-head">' +
         '<div class="alert-callout-left">' +
@@ -1677,9 +1967,10 @@ function renderAlertStack(cards) {
         (c.badge ? '<span class="alert-callout-badge">' + esc(c.badge) + "</span>" : "") +
         "</div>" +
         '<div class="alert-callout-body">' + esc(c.body) + "</div>" +
-        (c.retryAction ? '<div style="padding-left:24px;margin-top:4px;"><button type="button" data-alert-retry="1">立即重试</button></div>' : "") +
+        footParts.join("") +
         "</article>"
-    )
+      );
+    })
     .join("");
 }
 
@@ -1772,8 +2063,9 @@ function parseInviteCodePreview(raw) {
     return { valid: false, error: "绑定码 # 后须以 agf_ 成员凭证开头" };
   }
   const params = new URLSearchParams(ampIdx >= 0 ? fragPart.slice(ampIdx + 1) : "");
-  const mode = params.get("mode") === "prepaid" ? "prepaid" : "board_only";
-  const rvRaw = Number(params.get("rv"));
+  const rawMode = String(params.get("m") ?? params.get("mode") ?? "").trim().toLowerCase();
+  const mode = rawMode === "prepaid" ? "prepaid" : "board_only";
+  const rvRaw = Number(params.get("v") ?? params.get("rv"));
   const ruleVersion = Number.isFinite(rvRaw) && rvRaw >= 1 ? Math.floor(rvRaw) : 1;
   const parseNonNeg = (key, defVal) => {
     const v = params.get(key);
@@ -1781,20 +2073,31 @@ function parseInviteCodePreview(raw) {
     const n = Number(v);
     return Number.isFinite(n) && n >= 0 ? n : defVal;
   };
-  const pricingMode = params.get("pm") === "weighted_units" ? "weighted_units" : "per_pct";
-  const gp = parseNonNeg("gp", 40);
-  const pp = parseNonNeg("pp", 80);
+  const rawPm = String(params.get("pm") || "").trim().toLowerCase();
+  const isLinked3p = mode === "prepaid" && (rawPm === "lg" || rawPm === "linked_gemini");
+  const isWeighted = mode === "prepaid" && rawPm === "weighted_units";
+  const gp = parseNonNeg(params.has("g") ? "g" : "gp", 100);
+  const pp = parseNonNeg(params.has("p") ? "p" : "pp", 180);
+  const ps = parseNonNeg("ps", 60);
+  const po = parseNonNeg("po", pp);
   const gu = parseNonNeg("gu", 400);
   const pu = parseNonNeg("pu", 200);
   const rf = parseNonNeg("rf", 0);
-  const cap = parseNonNeg("cap", 0);
+  const cap = parseNonNeg(params.has("mc") ? "mc" : "cap", 0);
   const r3p = params.get("r3p") === "1";
-  const pendingJoin = params.get("js") === "pending";
+  const orEnabled = params.get("or") === "1" || params.get("or") === "true";
+  const orh = parseNonNeg("orh", 24) || 24;
+  const ort = parseNonNeg("ort", 20) || 20;
+  const pendingJoin = params.get("js") === "pending" || params.get("js") === "pending_join";
 
   const details = [];
   if (mode === "prepaid") {
-    if (pricingMode === "weighted_units") {
+    if (isWeighted) {
       details.push("加权点数计费（Gemini ¥" + (gu / 100).toFixed(2) + " / 3P ¥" + (pu / 100).toFixed(2) + "）");
+    } else if (isLinked3p) {
+      details.push(
+        "Gemini ¥" + (gp / 100).toFixed(2) + "/1% · 3P 联动分段（≤Gemini ¥" + (ps / 100).toFixed(2) + " / 超出 ¥" + (po / 100).toFixed(2) + "）"
+      );
     } else {
       details.push("按比例单价 Gemini ¥" + (gp / 100).toFixed(2) + "/1% · 3P ¥" + (pp / 100).toFixed(2) + "/1%");
     }
@@ -1804,6 +2107,7 @@ function parseInviteCodePreview(raw) {
   if (rf > 0) details.push("保留底线 " + rf + "%");
   if (cap > 0) details.push("单人上限 " + cap + "%");
   if (r3p) details.push("普通成员禁用 3P 池");
+  if (orEnabled) details.push("重置前 " + orh + "h 余量超 " + ort + "% 组长回收");
 
   return {
     valid: true,
@@ -1910,7 +2214,7 @@ function renderOwnerInspectUi(state) {
 
   if (oi.active) {
     const diag = oi.diagnostics || {};
-    const curVer = String(state?.pluginMeta?.version || state?.clientVersion || "1.8.0");
+    const curVer = String(state?.pluginMeta?.version || state?.clientVersion || "1.9.0");
     const mVer = String(diag.lastClientVersion || "").trim();
     const isOutdated = Boolean(mVer && compareSemverClient(mVer, curVer) < 0);
     const verHtml = mVer
@@ -1933,6 +2237,7 @@ function renderOwnerInspectUi(state) {
 
 function renderMultiGroupUi(state) {
   const rail = $("profile-rail");
+  const otherAlertBar = $("other-group-alert-bar");
   const bystanderBar = $("bystander-bar");
   const mg = state?.multiGroup || null;
   const profiles = Array.isArray(mg?.profiles) ? mg.profiles : [];
@@ -1940,6 +2245,8 @@ function renderMultiGroupUi(state) {
   if (profiles.length <= 1) {
     rail.hidden = true;
     rail.innerHTML = "";
+    otherAlertBar.hidden = true;
+    otherAlertBar.innerHTML = "";
     bystanderBar.hidden = true;
     $("btn-unbind-cfg").textContent = "断开";
     return;
@@ -1952,7 +2259,7 @@ function renderMultiGroupUi(state) {
       .map((p) => {
         const dotCls = p.isActiveCollector ? "dot ok" : "dot";
         const pctStr = typeof p.geminiWeeklyPct === "number" ? p.geminiWeeklyPct.toFixed(0) + "%" : "--";
-        const alertDot = p.hasAlert ? '<span class="profile-tab-alert" title="有未读异常或同步提示"></span>' : "";
+        const alertDot = p.hasAlert ? '<span class="profile-tab-alert" title="有未读提醒或同步异常"></span>' : "";
         return (
           '<button type="button" class="profile-tab' + (p.isViewed ? " is-viewed" : "") + '"' +
           ' data-select-profile="' + esc(p.profileId) + '"' +
@@ -1967,6 +2274,23 @@ function renderMultiGroupUi(state) {
       })
       .join("") +
     '<button type="button" class="profile-tab profile-tab-add" id="btn-rail-add-profile" title="添加更多家庭组">+</button>';
+
+  const otherAlerts = Array.isArray(mg?.otherGroupAlerts) ? mg.otherGroupAlerts : [];
+  if (otherAlerts.length > 0) {
+    const primary = otherAlerts.find((a) => a.hasReclaim) || otherAlerts[0];
+    const extraGroups = otherAlerts.length > 1 ? "（另有 " + (otherAlerts.length - 1) + " 个组有未读提醒）" : primary.count > 1 ? "（共 " + primary.count + " 条提醒）" : "";
+    const ico = primary.hasReclaim ? ALERT_ICONS.clock : ALERT_ICONS.bell;
+    otherAlertBar.hidden = false;
+    otherAlertBar.innerHTML =
+      '<div class="other-group-alert-left">' +
+      '<span class="other-group-alert-ico">' + ico + "</span>" +
+      '<span class="other-group-alert-text">「<strong>' + esc(primary.label || "其他家庭组") + "</strong>」" + esc(primary.topTitle || "存在未读提醒") + esc(extraGroups) + "</span>" +
+      "</div>" +
+      '<button type="button" class="other-group-switch-btn" data-select-profile="' + esc(primary.profileId) + '"' + (profileSwitchBusy ? " disabled" : "") + ">点击切看</button>";
+  } else {
+    otherAlertBar.hidden = true;
+    otherAlertBar.innerHTML = "";
+  }
 
   const isBystander = Boolean(mg?.isViewingBystander);
   bystanderBar.hidden = !isBystander;
@@ -2468,11 +2792,26 @@ function render(state) {
   $("my-3p-pct").textContent = (mv.weekSummary?.thirdPartyPct || 0).toFixed(2) + "%";
 
   const capApplies = Boolean(ur.memberCap?.applies && capPct > 0);
+  const linked3p = mv.weekSummary?.linked3p;
+  const isLinked3pActive = Boolean(isPrepaid && (linked3p?.enabled || mv.pricing?.thirdPartyPricingMode === "linked_gemini"));
   const gemSubParts = [];
   const p3SubParts = [];
+  let p3LinkedDetail = "";
   if (isPrepaid) {
     gemSubParts.push(mv.role === "owner" ? "组长免计费" : yuan(mv.weekSummary?.geminiChargeFen));
-    p3SubParts.push(mv.role === "owner" ? "组长免计费" : yuan(mv.weekSummary?.thirdPartyChargeFen));
+    if (mv.role === "owner") {
+      p3SubParts.push("组长免计费");
+    } else if (linked3p?.enabled) {
+      p3SubParts.push(yuan(mv.weekSummary?.thirdPartyChargeFen));
+      p3LinkedDetail =
+        "补贴 " +
+        Number(linked3p.subsidizedPct || 0).toFixed(1) +
+        "% · 超出 " +
+        Number(linked3p.overPct || 0).toFixed(1) +
+        "%";
+    } else {
+      p3SubParts.push(yuan(mv.weekSummary?.thirdPartyChargeFen));
+    }
   }
   if (capApplies) {
     gemSubParts.push(ur.memberCap?.geminiReached ? "已达上限 " + fmtLimit(capPct) : "上限参考 " + fmtLimit(capPct));
@@ -2484,9 +2823,14 @@ function render(state) {
     p3SubParts.push("违反禁用 3P");
   }
   $("my-gem-cost").hidden = gemSubParts.length === 0;
-  $("my-3p-cost").hidden = p3SubParts.length === 0;
+  $("my-3p-cost").hidden = p3SubParts.length === 0 && !p3LinkedDetail;
   $("my-gem-cost").textContent = gemSubParts.join(" · ");
-  $("my-3p-cost").textContent = p3SubParts.join(" · ");
+  if (p3LinkedDetail) {
+    $("my-3p-cost").innerHTML =
+      "<div>" + esc(p3SubParts.join(" · ")) + '</div><div style="white-space:nowrap;">' + esc(p3LinkedDetail) + "</div>";
+  } else {
+    $("my-3p-cost").textContent = p3SubParts.join(" · ");
+  }
   $("my-gem-cost").className = "s" + (ur.memberCap?.geminiReached ? " warn" : "");
   $("my-3p-cost").className = "s" + (p3Violated ? " danger" : ur.memberCap?.thirdPartyReached ? " warn" : "");
   $("my-gem-cell").className = "stat-cell" + (ur.memberCap?.geminiReached ? " warn" : "");
@@ -2517,10 +2861,21 @@ function render(state) {
     balEl.textContent = yuan(mv.balanceFen);
     balEl.className = "balance-val" + (mv.isDepleted ? " depleted" : mv.isLowBalance ? " low" : "");
     $("prepaid-strip").className = "balance-strip" + (mv.isDepleted ? " depleted" : "");
-    $("unit-price-hint").textContent =
-      mv.pricing?.pricingMode === "weighted_units"
-        ? mv.pricing?.summaryText || ""
-        : "Gemini " + yuan(mv.pricing?.geminiFenPerWeeklyPct) + "/1% · 3P " + yuan(mv.pricing?.thirdPartyFenPerWeeklyPct) + "/1%";
+    if (mv.pricing?.pricingMode === "weighted_units") {
+      $("unit-price-hint").textContent = mv.pricing?.summaryText || "";
+    } else if (isLinked3pActive) {
+      const subFen = mv.pricing?.thirdPartyLinkedSubFenPerPct ?? linked3p?.subFenPerPct ?? 60;
+      const overFen =
+        mv.pricing?.thirdPartyLinkedOverFenPerPct ??
+        linked3p?.overFenPerPct ??
+        mv.pricing?.thirdPartyFenPerWeeklyPct ??
+        120;
+      $("unit-price-hint").textContent =
+        "Gemini " + yuan(mv.pricing?.geminiFenPerWeeklyPct) + "/1% · 3P ≤Gemini " + yuan(subFen) + " / 超出 " + yuan(overFen);
+    } else {
+      $("unit-price-hint").textContent =
+        "Gemini " + yuan(mv.pricing?.geminiFenPerWeeklyPct) + "/1% · 3P " + yuan(mv.pricing?.thirdPartyFenPerWeeklyPct) + "/1%";
+    }
 
     if (mv.isDepleted) {
       alertCards.push({
@@ -2604,9 +2959,61 @@ function render(state) {
     });
   }
 
-  // 5) 全组未统计消耗（黑洞）异常公示（仅在组长开启公示且未标已读时展示）
+  // 5) 组长本人专属告警流（24h 余量回收、成员超上限、误用 3P、低余额与黑洞异常，支持一键「已知晓」）
+  const ownerAlertIds = new Set();
+  if (mv.role === "owner" && !isOwnerInspecting && Array.isArray(mv.ownerAlerts) && mv.ownerAlerts.length > 0) {
+    for (const oa of mv.ownerAlerts.slice(0, 6)) {
+      if (!oa || typeof oa !== "object") continue;
+      const aid = String(oa.id || "");
+      if (aid) ownerAlertIds.add(aid);
+      const kind = String(oa.kind || "");
+      const missPct = Number(oa.missingPct ?? oa.missing_pct ?? 0);
+      let level = oa.severity === "critical" ? "critical" : "warning";
+      let icon = "triangle";
+      let badge = "组长提醒";
+      let fallbackTitle = "家庭组提醒";
+      if (kind === "owner_quota_reclaim") {
+        level = "warning";
+        icon = "clock";
+        badge = "余量回收";
+        fallbackTitle = "距重置临近且剩余额度充足，可切号回收";
+      } else if (kind === "member_cap_reached") {
+        level = "warning";
+        icon = "triangle";
+        badge = "超上限";
+        fallbackTitle = "有成员已达到本周期上限";
+      } else if (kind === "pool_violation") {
+        level = "critical";
+        icon = "shield";
+        badge = "误用 3P";
+        fallbackTitle = "检测到成员违规使用 Claude 3P";
+      } else if (kind === "low_balance") {
+        level = "warning";
+        icon = "triangle";
+        badge = "余额偏低";
+        fallbackTitle = "有成员可用余额偏低";
+      } else if (kind === "blackhole_critical" || kind === "blackhole_warn") {
+        level = oa.severity === "critical" || kind === "blackhole_critical" ? "critical" : "warning";
+        icon = "shield";
+        badge = missPct > 0 ? "异常 -" + missPct.toFixed(1) + "%" : "未统计消耗";
+        fallbackTitle = "全组检测到未统计额度异常消耗";
+      }
+      alertCards.push({
+        level,
+        icon,
+        title: String(oa.title || fallbackTitle),
+        badge,
+        body: String(oa.detail || "请留意家庭组配额与成员状态。"),
+        ackAlertId: aid,
+        createdAt: oa.createdAt || oa.created_at || "",
+      });
+    }
+  }
+
+  // 6) 全组未统计消耗（黑洞）异常公示（仅在组长开启公示且未标已读时展示，避免与组长告警流重复）
   const groupAlerts = Array.isArray(mv.groupAlerts) ? mv.groupAlerts : [];
   for (const ga of groupAlerts.slice(0, 2)) {
+    if (ga?.id && ownerAlertIds.has(String(ga.id))) continue;
     const isCrit = ga.severity === "critical" || ga.kind === "blackhole_critical";
     const cleanTitle = String(ga.title || "全组检测到未统计额度异常消耗").replace(/[（(]约\s*[0-9.]+%[）)]$/, "").trim();
     alertCards.push({
@@ -2621,8 +3028,10 @@ function render(state) {
   renderAlertStack(alertCards);
 
   // 全组使用约定卡片（仅当组长配置了至少一项约定时显示）
-  $("usage-rules-card").hidden = !Boolean(ur.hasUsageRules);
-  if (ur.hasUsageRules) {
+  const hasReclaimRule = Boolean(ur.ownerReclaim?.enabled);
+  const showUsageRulesCard = Boolean(ur.hasUsageRules || hasReclaimRule);
+  $("usage-rules-card").hidden = !showUsageRulesCard;
+  if (showUsageRulesCard) {
     const rVer = Number(mv.pricing?.ruleVersion || 1);
     const statusLabel = mv.role === "owner" ? "组长视角" : mv.needsRuleConfirm || (rm && rm.mismatch) ? "待确认" : "已确认";
     $("usage-rules-ver").textContent = "v" + rVer + " · " + statusLabel;
@@ -2642,6 +3051,17 @@ function render(state) {
     if (restrict3p) {
       ruleItems.push(
         '<div class="rule-item"><strong>模型池限制：</strong>仅限使用 <strong>Gemini 池</strong><span class="scope-pill danger">普通成员禁用 3P</span></div>'
+      );
+    }
+    if (hasReclaimRule) {
+      const rh = Number(ur.ownerReclaim?.hours || mv.pricing?.ownerReclaimHours || 24);
+      const rt = Number(ur.ownerReclaim?.thresholdPct || mv.pricing?.ownerReclaimThresholdPct || 20);
+      ruleItems.push(
+        '<div class="rule-item"><strong>组长末期余量回收：</strong>距周重置不足 <strong>' +
+          rh +
+          " 小时</strong>且池剩余超 <strong>" +
+          fmtLimit(rt) +
+          '</strong> 时，组长可切号使用余量避免作废<span class="scope-pill">透明公示</span></div>'
       );
     }
     if (ur.usageRuleNote) {
@@ -2740,13 +3160,26 @@ function render(state) {
           .map((a) => {
             const poolLabel = a.pool_key === "3p" ? "Claude 3P" : "Gemini";
             const sharePct = Math.round(Number(a.member_share_ratio || 0) * 100);
-            const feeText = a.charge_fen > 0 ? "-" + yuan(a.charge_fen) : "¥0.00";
+            const chargeFen = Number(a.charge_fen || 0);
+            const isRebate = chargeFen < 0;
+            const feeCls = isRebate ? "tx-pos" : chargeFen > 0 ? "tx-neg" : "tx-zero";
+            const feeText = isRebate ? "+" + yuan(-chargeFen) : chargeFen > 0 ? "-" + yuan(chargeFen) : "¥0.00";
+            const pricingNote = String(a.pricing_note || "").trim();
+            const titleLine = isRebate
+              ? poolLabel + " 补贴退差返还"
+              : poolLabel + " 分摊 " + Number(a.attributed_pct || 0).toFixed(2) + "%（当次占 " + sharePct + "%）";
+            const metaLine = isRebate
+              ? fmtShortTime(a.created_at) + " · 联动补贴退差"
+              : fmtShortTime(a.created_at) + " · 单价 " + yuan(a.unit_price_fen_per_pct) + "/1%";
+            const noteHtml = pricingNote ? '<div class="tx-note">' + esc(pricingNote) + "</div>" : "";
             return (
-              '<div class="tx-row"><div><div>' +
-              poolLabel + " 分摊 " + Number(a.attributed_pct || 0).toFixed(2) + "%（当次占 " + sharePct + "%）" +
+              '<div class="tx-row"><div style="min-width:0;flex:1;"><div>' +
+              esc(titleLine) +
               '</div><div style="color:var(--muted)">' +
-              fmtShortTime(a.created_at) + " · 单价 " + yuan(a.unit_price_fen_per_pct) + "/1%" +
-              '</div></div><div class="tx-neg">' + feeText + "</div></div>"
+              esc(metaLine) +
+              "</div>" +
+              noteHtml +
+              '</div><div class="' + feeCls + '">' + feeText + "</div></div>"
             );
           })
           .join("")
@@ -2916,6 +3349,9 @@ async function handleAddProfile() {
 
 async function runUpdateCheck(force = false) {
   const btn = $("btn-check-update");
+  if (force && updateApplyState.phase === "error") {
+    updateApplyState = { phase: "idle", targetVersion: "", error: "", message: "" };
+  }
   if (force && btn) {
     btn.disabled = true;
     btn.textContent = "正在检查 GitHub 更新…";
@@ -2999,18 +3435,117 @@ async function loadState() {
   }
 }
 
+async function triggerApplyUpdate(targetVersion = "") {
+  if (latestStateCache?.ownerInspect?.active) return;
+  if (updateApplyState.phase === "applying") return;
+  const ver = String(targetVersion || latestUpdateInfo?.latestVersion || "").trim().replace(/^v/i, "");
+  if (!ver) return;
+  updateApplyState = { phase: "applying", targetVersion: ver, error: "", message: "" };
+  renderUpdateUi(latestStateCache || {});
+  try {
+    const res = await fetch("/api/update/apply", {
+      method: "POST",
+      headers: postHeaders(),
+      body: JSON.stringify({ targetVersion: ver }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      updateApplyState = {
+        phase: "error",
+        targetVersion: ver,
+        error: String(data.error || "更新未能完成，请重试或前往 GitHub Releases 手动下载"),
+        message: "",
+      };
+      if (data.update) latestUpdateInfo = data.update;
+      if (data.state) {
+        commitState(data.state);
+      } else {
+        renderUpdateUi(latestStateCache || {});
+      }
+      return;
+    }
+    const appliedVer = String(data.version || data.appliedUpdate?.version || ver);
+    updateApplyState = {
+      phase: "applied",
+      targetVersion: appliedVer,
+      error: "",
+      message:
+        data.message ||
+        "已安全更新至 v" + appliedVer + "（绑定配置已完整保留），请在扩展页开关一次插件或重启 Antigravity 生效",
+    };
+    sessionDismissedAppliedVer = "";
+    if (data.state) {
+      commitState(data.state);
+    } else {
+      renderUpdateUi(latestStateCache || {});
+    }
+  } catch (err) {
+    updateApplyState = {
+      phase: "error",
+      targetVersion: ver,
+      error: "请求本地更新服务失败：" + String(err?.message || err),
+      message: "",
+    };
+    renderUpdateUi(latestStateCache || {});
+  }
+}
+
+async function handleAckOwnerAlert(alertId) {
+  if (latestStateCache?.ownerInspect?.active) return;
+  const aid = String(alertId || "").trim();
+  if (!aid || ackingAlertIds.has(aid)) return;
+  ackingAlertIds.add(aid);
+  if (latestStateCache) render(latestStateCache);
+  try {
+    const res = await fetch("/api/owner/ack-alert", {
+      method: "POST",
+      headers: postHeaders(),
+      body: JSON.stringify({ alertId: aid }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      $("banner-err").classList.add("show");
+      $("banner-err-text").textContent = data.error || "标记告警已读失败，请稍后重试";
+      return;
+    }
+    if (data.state) commitState(data.state);
+  } catch (err) {
+    $("banner-err").classList.add("show");
+    $("banner-err-text").textContent = "标记告警已读失败：" + String(err?.message || err);
+  } finally {
+    ackingAlertIds.delete(aid);
+    if (latestStateCache) render(latestStateCache);
+  }
+}
+
 $("btn-update-pill").addEventListener("click", openUpdateSection);
-$("btn-update-alert-view").addEventListener("click", openUpdateSection);
-$("btn-update-alert-ignore").addEventListener("click", () => {
-  if (latestUpdateInfo?.latestVersion) setIgnoredUpdateVersion(latestUpdateInfo.latestVersion);
-});
-$("btn-update-alert-later").addEventListener("click", () => {
-  if (latestUpdateInfo?.latestVersion) sessionDismissedUpdateVer = latestUpdateInfo.latestVersion;
-  renderUpdateUi(latestStateCache || {});
-});
 $("btn-update-alert-later-x").addEventListener("click", () => {
-  if (latestUpdateInfo?.latestVersion) sessionDismissedUpdateVer = latestUpdateInfo.latestVersion;
+  if (updateApplyState.phase === "applied") {
+    sessionDismissedAppliedVer = updateApplyState.targetVersion || "applied";
+  } else if (updateApplyState.phase === "error") {
+    updateApplyState = { phase: "idle", targetVersion: "", error: "", message: "" };
+    if (latestUpdateInfo?.latestVersion) sessionDismissedUpdateVer = latestUpdateInfo.latestVersion;
+  } else if (latestUpdateInfo?.latestVersion) {
+    sessionDismissedUpdateVer = latestUpdateInfo.latestVersion;
+  }
   renderUpdateUi(latestStateCache || {});
+});
+$("update-alert-card").addEventListener("click", async (e) => {
+  const actBtn = e.target.closest("[data-upd-action]");
+  if (!actBtn) return;
+  const act = actBtn.getAttribute("data-upd-action");
+  if (act === "apply") {
+    const ver = actBtn.getAttribute("data-upd-ver") || latestUpdateInfo?.latestVersion || "";
+    if (ver) await triggerApplyUpdate(ver);
+  } else if (act === "view") {
+    openUpdateSection();
+  } else if (act === "ignore") {
+    const ver = actBtn.getAttribute("data-upd-ver") || latestUpdateInfo?.latestVersion || "";
+    if (ver) await setIgnoredUpdateVersion(ver);
+  } else if (act === "later") {
+    if (latestUpdateInfo?.latestVersion) sessionDismissedUpdateVer = latestUpdateInfo.latestVersion;
+    renderUpdateUi(latestStateCache || {});
+  }
 });
 $("update-details").addEventListener("toggle", () => {
   renderUpdateUi(latestStateCache || {});
@@ -3043,7 +3578,10 @@ $("update-status-box").addEventListener("click", async (e) => {
   const actBtn = e.target.closest("[data-upd-action]");
   if (actBtn) {
     const act = actBtn.getAttribute("data-upd-action");
-    if (act === "ignore") {
+    if (act === "apply") {
+      const ver = actBtn.getAttribute("data-upd-ver") || latestUpdateInfo?.latestVersion || "";
+      if (ver) await triggerApplyUpdate(ver);
+    } else if (act === "ignore") {
       const ver = actBtn.getAttribute("data-upd-ver") || latestUpdateInfo?.latestVersion || "";
       if (ver) await setIgnoredUpdateVersion(ver);
     } else if (act === "unignore") {
@@ -3078,9 +3616,21 @@ async function triggerManualSync() {
 $("btn-sync").addEventListener("click", triggerManualSync);
 $("btn-drawer-sync").addEventListener("click", triggerManualSync);
 $("alert-stack").addEventListener("click", (e) => {
+  const ackBtn = e.target.closest("[data-ack-alert]");
+  if (ackBtn) {
+    const aid = ackBtn.getAttribute("data-ack-alert") || "";
+    if (aid) handleAckOwnerAlert(aid);
+    return;
+  }
   if (e.target.closest("[data-alert-retry]")) {
     triggerManualSync();
   }
+});
+$("other-group-alert-bar").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-select-profile]");
+  if (!btn) return;
+  const pid = btn.getAttribute("data-select-profile") || "";
+  if (pid) handleSelectProfile({ profileId: pid });
 });
 $("btn-queue-detail").addEventListener("click", () => {
   if (latestStateCache?.ownerInspect?.active) return;

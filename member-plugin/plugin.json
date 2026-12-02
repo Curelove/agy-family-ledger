@@ -1,8 +1,8 @@
 {
   "name": "agy-family-ledger",
   "displayName": "家庭组额度看板",
-  "version": "1.8.0",
-  "description": "家庭组共享额度侧边栏：只统计本地纯数字 Token 与剩余配额百分比，支持组长只读预览组员视角、新手双身份引导、多家庭组档案切换、预装待入组自动检测起算、切号自动暂停防串号及 GitHub Releases 更新检查。",
+  "version": "1.9.0",
+  "description": "家庭组共享额度侧边栏：仅统计本地纯数字 Token 与剩余配额百分比，支持 Claude 3P 联动分段计费与动态补贴退差、24h 组长末期余量回收公示、跨家庭组低频告警感知、组长一键告警已读、组员视角只读预览及 SHA-256 验签一键安全更新。",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/Curelove/agy-family-ledger",
   "repository": {
