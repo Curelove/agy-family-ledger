@@ -1,12 +1,13 @@
 /**
- * Antigravity 家庭组共享额度看板 · 全链路自动化端到端与红队安全回归验证 (v1.8.0)
- * 覆盖既有 43 组回归测试 + 10 组 v1.8.0 组长预览/占位符纠偏/慢网零丢单/回环防重绑定/安全加固对抗测试（合计 53 组）。
+ * Antigravity 家庭组共享额度看板 · 全链路自动化端到端与红队安全回归验证 (v1.9.0)
+ * 覆盖既有 53 组回归测试 + 7 组 v1.9.0 模板/联动分段退差/24h余量回收/跨组后台感知/纯zlib一键更新与DLP安全测试（合计 60 组）。
  */
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import zlib from "node:zlib";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -19,6 +20,9 @@ import {
   getModelMultiplier,
   evaluateQuotaDelta,
   resolveEffectiveMemberStatus,
+  computeLinked3pTargetCharge,
+  sanitizeTemplateRules,
+  evaluateUsageRulesStatus,
 } from "../shared/billing-engine.mjs";
 import { LedgerStore, HttpError, wrapNodeSqliteAdapter } from "../shared/ledger-store.mjs";
 import workerHandler from "../worker/index.mjs";
@@ -30,6 +34,7 @@ import {
   fetchLocalUserStatus,
   parseInviteCode,
   buildInviteCode,
+  formatAgreedRuleSummary,
   redactProxyUrl,
   evaluateRuleMismatch,
   computeRuleNoteHash as collectorNoteHash,
@@ -46,6 +51,10 @@ import {
   parseReleasesAtom,
   computeUpdateNotificationState,
   sanitizeGithubUpdateUrl,
+  httpsGetBuffer,
+  extractZipArchivePure,
+  parseSha256Sums,
+  ALLOWED_PLUGIN_FILES,
   UpdateService,
 } from "../member-plugin/sidecars/ledger/update-service.mjs";
 import {
@@ -2909,7 +2918,7 @@ try {
     await storeM.ensureSchema(SCHEMA_SQL);
 
     const verRow = await storeM.db.first("SELECT value FROM settings WHERE key = '_internal_schema_ver'");
-    assert.equal(Number(verRow?.value), 180, "迁移后 _internal_schema_ver 必须平滑直升至 180");
+    assert.equal(Number(verRow?.value), 190, "迁移后 _internal_schema_ver 必须平滑直升至 190");
 
     const dashM = await storeM.getAdminDashboard(t, "default");
     assert.equal(dashM.settings.family_name, "一号生产家庭组");
@@ -3824,7 +3833,7 @@ try {
     await store180.ensureSchema(SCHEMA_SQL);
 
     const verRow = await store180.db.first("SELECT value FROM settings WHERE key = '_internal_schema_ver'");
-    assert.equal(Number(verRow?.value), 180, "迁移完成后 _internal_schema_ver 必须为 180");
+    assert.equal(Number(verRow?.value), 190, "迁移完成后 _internal_schema_ver 必须为 190");
 
     const phRows = await store180.db.all("SELECT id, pool_key FROM usage_reports WHERE id IN ('yu_ph_1', 'yu_ph_2')");
     assert.equal(phRows.length, 2);
@@ -4937,6 +4946,1680 @@ try {
       "utf8"
     );
     assert.equal(updSvc.getCachedResult(), null, "不同 repoUrl 的旧缓存必须被忽略");
+  });
+
+  // =========================================================================
+  // v1.9.0 规则模板、联动分段退差、24h 余量回收、纯 zlib 安全更新与 DLP 回归测试（54 ~ 60）
+  // =========================================================================
+
+  // 辅助：将 Node DatabaseSync 包装为模拟 Cloudflare D1 绑定，直测 worker/index.mjs 路由
+  function createMockD1FromSqlite(sqliteDb) {
+    const makePrepared = (sql, boundParams = []) => ({
+      sql,
+      boundParams,
+      bind(...params) {
+        return makePrepared(sql, params);
+      },
+      async first() {
+        const row = sqliteDb.prepare(sql).get(...boundParams);
+        return row ?? null;
+      },
+      async all() {
+        return { results: sqliteDb.prepare(sql).all(...boundParams) };
+      },
+      async run() {
+        const res = sqliteDb.prepare(sql).run(...boundParams);
+        return {
+          success: true,
+          meta: {
+            changes: Number(res?.changes ?? 0),
+            last_row_id: Number(res?.lastInsertRowid ?? 0),
+          },
+        };
+      },
+    });
+    return {
+      prepare(sql) {
+        return makePrepared(sql, []);
+      },
+      async batch(preparedList = []) {
+        const results = [];
+        sqliteDb.exec("BEGIN IMMEDIATE");
+        try {
+          for (const p of preparedList) {
+            const res = sqliteDb.prepare(p.sql).run(...(p.boundParams || []));
+            results.push({
+              success: true,
+              meta: {
+                changes: Number(res?.changes ?? 0),
+                last_row_id: Number(res?.lastInsertRowid ?? 0),
+              },
+            });
+          }
+          sqliteDb.exec("COMMIT");
+          return results;
+        } catch (err) {
+          try { sqliteDb.exec("ROLLBACK"); } catch {}
+          throw err;
+        }
+      },
+    };
+  }
+
+  // 54 (v1.9.0 #1). v180 -> v190 平滑迁移：存量 4 人 default 组 100% 零改动 + 预置规则模板幂等入库
+  await test("migration:v180-to-v190-zero-touch-default-group-and-preset-template-seed", async () => {
+    const t = Date.parse("2026-12-02T08:00:00Z");
+    const nowIso = new Date(t).toISOString();
+    const db180 = new DatabaseSync(":memory:");
+
+    // 真实复刻 v1.8.0 表结构（无 rule_templates 表、无 slice_allocations.pricing_note、无 alerts.cycle_key）
+    db180.exec(`
+      CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE group_settings (group_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (group_id, key));
+      CREATE TABLE members (
+        id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'member', member_token TEXT NOT NULL UNIQUE,
+        balance_fen INTEGER NOT NULL DEFAULT 0, low_balance_fen INTEGER NOT NULL DEFAULT 200,
+        status TEXT NOT NULL DEFAULT 'active', join_stage TEXT NOT NULL DEFAULT 'active',
+        joined_at_ms INTEGER NOT NULL DEFAULT 0, join_probe_json TEXT NOT NULL DEFAULT '{}',
+        accepted_rule_version INTEGER NOT NULL DEFAULT 1, bound_account_hash TEXT NOT NULL DEFAULT '',
+        bound_account_locked_by_admin INTEGER NOT NULL DEFAULT 0, account_tier TEXT NOT NULL DEFAULT '',
+        collection_status TEXT NOT NULL DEFAULT 'active', devices_json TEXT NOT NULL DEFAULT '{}',
+        note TEXT NOT NULL DEFAULT '', last_seen_at TEXT, last_client_version TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE usage_reports (
+        id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', member_id TEXT NOT NULL,
+        slice_start_ms INTEGER NOT NULL, event_ts_ms INTEGER NOT NULL DEFAULT 0, pool_key TEXT NOT NULL,
+        model_name TEXT NOT NULL DEFAULT '', request_count INTEGER NOT NULL DEFAULT 0,
+        uncached_input_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+        weighted_units REAL NOT NULL DEFAULT 0, settled_snapshot_id INTEGER DEFAULT NULL, reported_at TEXT NOT NULL
+      );
+      CREATE TABLE usage_slice_rollups (
+        group_id TEXT NOT NULL DEFAULT 'default', pool_key TEXT NOT NULL, slice_start_ms INTEGER NOT NULL,
+        member_id TEXT NOT NULL, request_count INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0, weighted_units REAL NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+        PRIMARY KEY (group_id, pool_key, slice_start_ms, member_id)
+      );
+      CREATE TABLE member_week_totals (
+        group_id TEXT NOT NULL DEFAULT 'default', pool_key TEXT NOT NULL, week_bucket TEXT NOT NULL,
+        member_id TEXT NOT NULL, attributed_pct REAL NOT NULL DEFAULT 0, charge_fen INTEGER NOT NULL DEFAULT 0,
+        weighted_units REAL NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+        PRIMARY KEY (group_id, pool_key, week_bucket, member_id)
+      );
+      CREATE TABLE pool_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL DEFAULT 'default', pool_key TEXT NOT NULL,
+        window_key TEXT NOT NULL, remaining_pct REAL NOT NULL, reset_at TEXT,
+        reporter_member_id TEXT NOT NULL, captured_at_ms INTEGER NOT NULL, account_hash TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE slice_allocations (
+        id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', pool_key TEXT NOT NULL,
+        slice_start_ms INTEGER NOT NULL, week_bucket TEXT NOT NULL, member_id TEXT NOT NULL,
+        pool_drop_pct REAL NOT NULL, member_share_ratio REAL NOT NULL, attributed_pct REAL NOT NULL,
+        weighted_units REAL NOT NULL, unit_price_fen_per_pct INTEGER NOT NULL,
+        charge_fen INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+      );
+      CREATE TABLE transactions (
+        id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', member_id TEXT NOT NULL,
+        kind TEXT NOT NULL, amount_fen INTEGER NOT NULL, balance_after_fen INTEGER NOT NULL,
+        note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+      );
+      CREATE TABLE rule_changes (
+        id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', rule_version INTEGER NOT NULL,
+        changed_fields_json TEXT NOT NULL, prev_summary TEXT NOT NULL, next_summary TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+      );
+      CREATE TABLE alerts (
+        id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', kind TEXT NOT NULL,
+        severity TEXT NOT NULL, pool_key TEXT NOT NULL DEFAULT '', member_id TEXT NOT NULL DEFAULT '',
+        missing_pct REAL NOT NULL DEFAULT 0, title TEXT NOT NULL, detail TEXT NOT NULL,
+        acknowledged INTEGER NOT NULL DEFAULT 0, qq_notified INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+      );
+    `);
+
+    db180.prepare("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)").run("_internal_schema_ver", "180", nowIso);
+    db180.prepare("INSERT INTO groups (id, name, sort_order, status, created_at, updated_at) VALUES ('default', '老牌四人组', 0, 'active', ?, ?)").run(nowIso, nowIso);
+
+    const insGs = db180.prepare("INSERT INTO group_settings (group_id, key, value, updated_at) VALUES ('default', ?, ?, ?)");
+    const seedDefaultSettings = {
+      family_name: "老牌四人组",
+      ledger_mode: "prepaid",
+      calibration_dry_run: false,
+      rule_version: 6,
+      pricing_mode: "weekly_pct",
+      gemini_fen_per_weekly_pct: 100,
+      third_party_fen_per_weekly_pct: 180,
+      member_weekly_cap_pct: 25,
+      restrict_3p_for_members: true,
+      quota_snapshot_authority: "owner_with_failover",
+    };
+    for (const [k, v] of Object.entries(seedDefaultSettings)) {
+      insGs.run(k, JSON.stringify(v), nowIso);
+    }
+
+    const insM = db180.prepare(
+      `INSERT INTO members (id, group_id, name, role, member_token, balance_fen, low_balance_fen, status, join_stage, accepted_rule_version, last_client_version, created_at, updated_at)
+       VALUES (?, 'default', ?, ?, ?, ?, 200, 'active', 'active', 6, '1.8.0', ?, ?)`
+    );
+    insM.run("owner_self", "组长", "owner", "agf_v180_owner_01", 0, nowIso, nowIso);
+    insM.run("mem_a", "成员甲", "member", "agf_v180_mema_02", 1450, nowIso, nowIso);
+    insM.run("mem_b", "成员乙", "member", "agf_v180_memb_03", 2890, nowIso, nowIso);
+    insM.run("mem_c", "成员丙", "member", "agf_v180_memc_04", 620, nowIso, nowIso);
+
+    const insTx = db180.prepare(
+      "INSERT INTO transactions (id, group_id, member_id, kind, amount_fen, balance_after_fen, note, created_at) VALUES (?, 'default', ?, 'topup', ?, ?, '建档预存', ?)"
+    );
+    insTx.run("tx_180_a", "mem_a", 2000, 2000, nowIso);
+    insTx.run("tx_180_b", "mem_b", 3000, 3000, nowIso);
+    insTx.run("tx_180_c", "mem_c", 1000, 1000, nowIso);
+
+    const wb = "reset:2026-12-08";
+    db180.prepare(
+      "INSERT INTO slice_allocations (id, group_id, pool_key, slice_start_ms, week_bucket, member_id, pool_drop_pct, member_share_ratio, attributed_pct, weighted_units, unit_price_fen_per_pct, charge_fen, created_at) VALUES ('gemini:1:mem_a', 'default', 'gemini', ?, ?, 'mem_a', 5.5, 1, 5.5, 900000, 100, 550, ?)"
+    ).run(t - 600_000, wb, nowIso);
+    db180.prepare(
+      "INSERT INTO member_week_totals (group_id, pool_key, week_bucket, member_id, attributed_pct, charge_fen, weighted_units, updated_at) VALUES ('default', 'gemini', ?, 'mem_a', 5.5, 550, 900000, ?)"
+    ).run(wb, nowIso);
+    db180.prepare(
+      "INSERT INTO pool_snapshots (group_id, pool_key, window_key, remaining_pct, reset_at, reporter_member_id, captured_at_ms) VALUES ('default', 'gemini', 'weekly', 94.5, '2026-12-08T08:00:00Z', 'owner_self', ?)"
+    ).run(t - 300_000);
+
+    // 迁移前快照存量数据
+    const gsBefore = db180.prepare("SELECT key, value, updated_at FROM group_settings WHERE group_id = 'default' ORDER BY key").all();
+    const txBefore = db180.prepare("SELECT * FROM transactions ORDER BY id").all();
+    const memBefore = db180.prepare("SELECT id, balance_fen, accepted_rule_version, status FROM members ORDER BY id").all();
+
+    const store190 = new LedgerStore(wrapNodeSqliteAdapter(db180), { nowFn: () => t });
+    // 连续运行两次 ensureSchema，验证幂等
+    await store190.ensureSchema(SCHEMA_SQL);
+    await store190.ensureSchema(SCHEMA_SQL);
+
+    const verRow = await store190.db.first("SELECT value FROM settings WHERE key = '_internal_schema_ver'");
+    assert.equal(Number(verRow?.value), 190, "v180 升级后 _internal_schema_ver 必须为 190");
+
+    // 校验 'default' 组零改动
+    const gsAfter = db180.prepare("SELECT key, value, updated_at FROM group_settings WHERE group_id = 'default' ORDER BY key").all();
+    assert.deepEqual(gsAfter, gsBefore, "v180->v190 迁移严禁写入或修改 default 组的任何 group_settings 行");
+    const txAfter = db180.prepare("SELECT * FROM transactions ORDER BY id").all();
+    assert.deepEqual(txAfter, txBefore, "存量流水表必须 100% 零改动");
+    const memAfter = db180.prepare("SELECT id, balance_fen, accepted_rule_version, status FROM members ORDER BY id").all();
+    assert.deepEqual(memAfter, memBefore, "存量 4 位成员余额与规则确认版本必须 100% 零改动");
+
+    const defSettings = await store190.getSettings("default");
+    assert.equal(defSettings.rule_version, 6);
+    assert.equal(defSettings.gemini_fen_per_weekly_pct, 100);
+    assert.equal(defSettings.third_party_fen_per_weekly_pct, 180);
+    assert.equal(defSettings.third_party_pricing_mode, "flat", "存量 default 组 3P 计价模式必须保持 flat");
+    assert.equal(defSettings.owner_reclaim_enabled, false, "存量 default 组余量回收开关必须保持关闭 (false)");
+    assert.equal(Number(defSettings.owner_reclaim_enabled), 0);
+    assert.equal(defSettings.member_weekly_cap_pct, 25);
+    assert.equal(defSettings.restrict_3p_for_members, true);
+
+    const allocRow = await store190.db.first("SELECT pricing_note, charge_fen FROM slice_allocations WHERE id = 'gemini:1:mem_a'");
+    assert.equal(allocRow.pricing_note, "", "存量分摊行的扩展列 pricing_note 默认应为空串");
+    assert.equal(Number(allocRow.charge_fen), 550);
+
+    // 校验预置规则模板入库
+    const templates = await store190.listTemplates();
+    const preset5p = templates.find((x) => x.id === "tpl_preset_5p_linked_reclaim");
+    const presetBoard = templates.find((x) => x.id === "tpl_preset_board_default");
+    assert.ok(preset5p, "必须预置 5 人联动模板 tpl_preset_5p_linked_reclaim");
+    assert.ok(presetBoard, "必须预置纯看板协作模板 tpl_preset_board_default");
+    assert.equal(preset5p.isBuiltin, true);
+    assert.equal(preset5p.rules.ledger_mode, "prepaid");
+    assert.equal(preset5p.rules.recommended_member_count, 5);
+    assert.equal(preset5p.rules.gemini_fen_per_weekly_pct, 90);
+    assert.equal(preset5p.rules.third_party_pricing_mode, "linked_gemini");
+    assert.equal(preset5p.rules.third_party_linked_sub_fen_per_pct, 60);
+    assert.equal(preset5p.rules.third_party_linked_over_fen_per_pct, 120);
+    assert.equal(preset5p.rules.third_party_fen_per_weekly_pct, 120);
+    assert.equal(preset5p.rules.member_weekly_cap_pct, 0);
+    assert.equal(preset5p.rules.restrict_3p_for_members, false);
+    assert.equal(preset5p.rules.owner_reclaim_enabled, true);
+    assert.equal(preset5p.rules.owner_reclaim_hours, 24);
+    assert.equal(preset5p.rules.owner_reclaim_threshold_pct, 20);
+    assert.ok(preset5p.summaryText.includes("¥0.90/1%") && preset5p.summaryText.includes("¥0.60/1%") && preset5p.summaryText.includes("¥1.20/1%"));
+    assert.ok(preset5p.summaryText.includes("24h") && preset5p.summaryText.includes("20%"));
+    assert.equal(presetBoard.rules.ledger_mode, "board_only");
+  });
+
+  // 55 (v1.9.0 #2). 规则模板库 CRUD、预置模板可编辑/防覆盖、按模板建组、防误升 rule_version 与重命名零升版
+  await test("templates:crud-edit-preset-create-group-from-template-and-no-spurious-rule-bump", async () => {
+    const t = Date.parse("2026-12-02T09:00:00Z");
+    const dbT = new DatabaseSync(":memory:");
+    const storeT = new LedgerStore(wrapNodeSqliteAdapter(dbT), { nowFn: () => t });
+    await storeT.ensureSchema(SCHEMA_SQL);
+
+    // 1) sanitizeTemplateRules 必须剔除组专属字段并在 linked_gemini 下镜像 over 价格
+    const sanitized = sanitizeTemplateRules({
+      family_name: "应被剔除的组名",
+      rule_version: 99,
+      shared_account_hash: "0123456789abcdef0123",
+      has_separate_argon_pool: true,
+      recommended_member_count: 5,
+      ledger_mode: "prepaid",
+      gemini_fen_per_weekly_pct: 90,
+      third_party_pricing_mode: "linked_gemini",
+      third_party_fen_per_weekly_pct: 999,
+      third_party_linked_sub_fen_per_pct: 60,
+      third_party_linked_over_fen_per_pct: 120,
+      owner_reclaim_enabled: true,
+      owner_reclaim_hours: 24,
+      owner_reclaim_threshold_pct: 20,
+    });
+    assert.equal("family_name" in sanitized, false);
+    assert.equal("rule_version" in sanitized, false);
+    assert.equal("shared_account_hash" in sanitized, false);
+    assert.equal("has_separate_argon_pool" in sanitized, false);
+    assert.equal(sanitized.third_party_fen_per_weekly_pct, 120, "linked_gemini 模式下应镜像超出段单价");
+
+    // 2) listTemplates & 按预置模板创建新家庭组（绝不碰 default 组）
+    const initList = await storeT.listTemplates();
+    assert.equal(initList.length, 2);
+    const createdGrp = await storeT.createGroup({
+      name: "五人联动新组",
+      ownerName: "五组长",
+      templateId: "tpl_preset_5p_linked_reclaim",
+    });
+    const gId = createdGrp.group.id;
+    const gSet = await storeT.getSettings(gId);
+    assert.equal(gSet.rule_version, 1, "按模板新建组初始 rule_version 必须为 1");
+    assert.equal(gSet.family_name, "五人联动新组");
+    assert.equal(gSet.ledger_mode, "prepaid");
+    assert.equal(gSet.gemini_fen_per_weekly_pct, 90);
+    assert.equal(gSet.third_party_pricing_mode, "linked_gemini");
+    assert.equal(gSet.third_party_linked_sub_fen_per_pct, 60);
+    assert.equal(gSet.third_party_linked_over_fen_per_pct, 120);
+    assert.equal(gSet.owner_reclaim_enabled, true);
+    assert.equal(gSet.owner_reclaim_hours, 24);
+    assert.equal(gSet.owner_reclaim_threshold_pct, 20);
+
+    const defSet = await storeT.getSettings("default");
+    assert.equal(defSet.ledger_mode, "board_only", "按模板新建组不得改动 default 组");
+    assert.equal(defSet.third_party_pricing_mode, "flat");
+    assert.equal(defSet.owner_reclaim_enabled, false);
+
+    await assert.rejects(
+      () => storeT.createGroup({ name: "不存在模板组", templateId: "tpl_missing_xyz" }),
+      (err) => err instanceof HttpError && err.status === 404
+    );
+
+    // 3) createTemplate / updateTemplate（含编辑预置模板与自定义模板）/ deleteTemplate
+    const customTpl = await storeT.createTemplate({
+      name: "三人协作模板",
+      description: "适合三人轻度共用",
+      rules: {
+        recommended_member_count: 3,
+        ledger_mode: "prepaid",
+        gemini_fen_per_weekly_pct: 110,
+        third_party_pricing_mode: "flat",
+        third_party_fen_per_weekly_pct: 190,
+        member_weekly_cap_pct: 35,
+      },
+    });
+    assert.equal(customTpl.isBuiltin, false);
+    assert.equal(customTpl.rules.recommended_member_count, 3);
+    assert.equal(customTpl.rules.gemini_fen_per_weekly_pct, 110);
+
+    const editedCustom = await storeT.updateTemplate(customTpl.id, {
+      name: "三人协作模板（修订）",
+      rules: { ...customTpl.rules, gemini_fen_per_weekly_pct: 105 },
+    });
+    assert.equal(editedCustom.name, "三人协作模板（修订）");
+    assert.equal(editedCustom.rules.gemini_fen_per_weekly_pct, 105);
+
+    // 编辑预置模板并验证再次 ensureSchema 不会覆盖用户修改
+    const presetBefore = initList.find((x) => x.id === "tpl_preset_5p_linked_reclaim");
+    const editedPreset = await storeT.updateTemplate("tpl_preset_5p_linked_reclaim", {
+      name: "5人组 · 组长自定义微调",
+      rules: { ...presetBefore.rules, gemini_fen_per_weekly_pct: 85 },
+    });
+    assert.equal(editedPreset.name, "5人组 · 组长自定义微调");
+    assert.equal(editedPreset.rules.gemini_fen_per_weekly_pct, 85);
+    assert.equal(editedPreset.isBuiltin, true);
+    await storeT.ensureSchema(SCHEMA_SQL);
+    const presetAfterRestart = (await storeT.listTemplates()).find((x) => x.id === "tpl_preset_5p_linked_reclaim");
+    assert.equal(presetAfterRestart.rules.gemini_fen_per_weekly_pct, 85, "重启/重跑 ensureSchema 绝不得覆写用户对预置模板的修改");
+
+    // 删除自定义模板 + 删除不存在模板抛 404
+    const delCustom = await storeT.deleteTemplate(customTpl.id);
+    assert.equal(delCustom.ok, true);
+    assert.equal(delCustom.deletedId, customTpl.id);
+    assert.equal((await storeT.listTemplates()).some((x) => x.id === customTpl.id), false);
+    await assert.rejects(
+      () => storeT.deleteTemplate("tpl_nonexistent_404"),
+      (err) => err instanceof HttpError && err.status === 404
+    );
+
+    // 4) updateSettings 防误升 rule_version（相同值、flat->flat 无关联动价、reclaim false->false 无关参数）
+    const defAfterNoop = await storeT.updateSettings(
+      {
+        ledger_mode: "board_only",
+        third_party_pricing_mode: "flat",
+        third_party_linked_sub_fen_per_pct: 55,
+        third_party_linked_over_fen_per_pct: 145,
+        owner_reclaim_enabled: false,
+        owner_reclaim_hours: 12,
+        owner_reclaim_threshold_pct: 35,
+      },
+      "default"
+    );
+    assert.equal(defAfterNoop.rule_version, 1, "flat->flat 与 reclaim=false->false 的无关隐藏字段回传绝不得虚增 rule_version");
+
+    const grpAfterIdentical = await storeT.updateSettings(
+      {
+        ledger_mode: "prepaid",
+        gemini_fen_per_weekly_pct: 90,
+        third_party_pricing_mode: "linked_gemini",
+        third_party_linked_sub_fen_per_pct: 60,
+        third_party_linked_over_fen_per_pct: 120,
+        owner_reclaim_enabled: true,
+        owner_reclaim_hours: 24,
+        owner_reclaim_threshold_pct: 20,
+      },
+      gId
+    );
+    assert.equal(grpAfterIdentical.rule_version, 1, "以完全相同值保存联动/回收配置绝不得虚增 rule_version");
+
+    // 真正改动联动超出段单价 -> rule_version +1 且不因镜像字段重复报两项
+    const grpAfterOverEdit = await storeT.updateSettings({ third_party_linked_over_fen_per_pct: 130 }, gId);
+    assert.equal(grpAfterOverEdit.rule_version, 2);
+    assert.equal(grpAfterOverEdit.third_party_fen_per_weekly_pct, 130, "镜像字段应同步更新为 130 兼容老端");
+    const rcRow = await storeT.db.first(
+      "SELECT changed_fields_json FROM rule_changes WHERE group_id = ? AND rule_version = 2",
+      [gId]
+    );
+    const rcFields = JSON.parse(rcRow.changed_fields_json);
+    assert.deepEqual(Object.keys(rcFields), ["third_party_linked_over_fen_per_pct"], "不应因镜像 third_party_fen_per_weekly_pct 重复报两项");
+
+    // 5) updateGroup 重命名同步更新 groups.name 与 group_settings.family_name 且绝不递增 rule_version
+    const renamed = await storeT.updateGroup(gId, { name: "新组名" });
+    assert.equal(renamed.name, "新组名");
+    const grpRowAfterRename = await storeT.db.first("SELECT name FROM groups WHERE id = ?", [gId]);
+    assert.equal(grpRowAfterRename.name, "新组名");
+    const gSetAfterRename = await storeT.getSettings(gId);
+    assert.equal(gSetAfterRename.family_name, "新组名", "updateGroup 必须同步更新 group_settings.family_name");
+    assert.equal(gSetAfterRename.rule_version, 2, "家庭组重命名绝不得递增 rule_version");
+
+    // 6) Worker HTTP 模板 CRUD 路由联调（GET / POST / PATCH / DELETE）
+    const envW = { DB: createMockD1FromSqlite(dbT), ADMIN_SECRET: "sec-tpl-test" };
+    const wList = await workerHandler.fetch(
+      new Request("https://ledger.example/api/admin/templates", {
+        headers: { "X-Admin-Secret": "sec-tpl-test" },
+      }),
+      envW
+    );
+    assert.equal(wList.status, 200);
+    const wListJson = await wList.json();
+    assert.equal(wListJson.ok, true);
+    assert.ok(wListJson.templates.some((x) => x.id === "tpl_preset_5p_linked_reclaim"));
+
+    const wCreate = await workerHandler.fetch(
+      new Request("https://ledger.example/api/admin/templates", {
+        method: "POST",
+        headers: { "X-Admin-Secret": "sec-tpl-test", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Worker 新建模板",
+          rules: { ledger_mode: "prepaid", gemini_fen_per_weekly_pct: 80 },
+        }),
+      }),
+      envW
+    );
+    assert.equal(wCreate.status, 200);
+    const wCreatedId = (await wCreate.json()).template.id;
+
+    const wPatch = await workerHandler.fetch(
+      new Request(`https://ledger.example/api/admin/templates/${encodeURIComponent(wCreatedId)}`, {
+        method: "PATCH",
+        headers: { "X-Admin-Secret": "sec-tpl-test", "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Worker 已改模板" }),
+      }),
+      envW
+    );
+    assert.equal(wPatch.status, 200);
+    assert.equal((await wPatch.json()).template.name, "Worker 已改模板");
+
+    const wDel = await workerHandler.fetch(
+      new Request(`https://ledger.example/api/admin/templates/${encodeURIComponent(wCreatedId)}`, {
+        method: "DELETE",
+        headers: { "X-Admin-Secret": "sec-tpl-test" },
+      }),
+      envW
+    );
+    assert.equal(wDel.status, 200);
+    assert.equal((await wDel.json()).deletedId, wCreatedId);
+  });
+
+  // 56 (v1.9.0 #3). Claude 3P × Gemini 联动分段计费、先3P后Gemini动态退差、非计价改规延续、异步双池重置与未确认冻结
+  await test("billing:linked-3p-gemini-first-3p-first-dynamic-rebate-and-rule-edit-continuity", async () => {
+    // 0) 纯函数 computeLinked3pTargetCharge 边界校验
+    assert.deepEqual(
+      computeLinked3pTargetCharge({ cum3pPct: 10, linkedGeminiPct: 0, subFenPerPct: 60, overFenPerPct: 120 }),
+      { subPct: 0, overPct: 10, targetChargeFen: 1200 }
+    );
+    assert.deepEqual(
+      computeLinked3pTargetCharge({ cum3pPct: 10, linkedGeminiPct: 6, subFenPerPct: 60, overFenPerPct: 120 }),
+      { subPct: 6, overPct: 4, targetChargeFen: 840 }
+    );
+    assert.deepEqual(
+      computeLinked3pTargetCharge({ cum3pPct: 10, linkedGeminiPct: 12, subFenPerPct: 60, overFenPerPct: 120 }),
+      { subPct: 10, overPct: 0, targetChargeFen: 600 }
+    );
+
+    let t = Date.parse("2026-12-01T10:00:00Z");
+    const dbL = new DatabaseSync(":memory:");
+    const storeL = new LedgerStore(wrapNodeSqliteAdapter(dbL), { nowFn: () => t });
+    await storeL.ensureSchema(SCHEMA_SQL);
+
+    // 组 A（先 3P 后 Gemini 场景）与参照组 B（先 Gemini 后 3P 对账场景）
+    const grpA = await storeL.createGroup({
+      name: "联动实验组A",
+      ownerName: "组长A",
+      templateId: "tpl_preset_5p_linked_reclaim",
+    });
+    const gA = grpA.group.id;
+    const ownerA = grpA.owner;
+    const memA = await storeL.createMember({
+      groupId: gA,
+      name: "成员甲",
+      initialBalanceFen: 5000,
+      joinStage: "active",
+    });
+    await storeL.confirmMemberRules(memA.member_token);
+
+    const grpRef = await storeL.createGroup({
+      name: "联动参照组B",
+      ownerName: "组长B",
+      templateId: "tpl_preset_5p_linked_reclaim",
+    });
+    const gRef = grpRef.group.id;
+    const ownerRef = grpRef.owner;
+    const memRef = await storeL.createMember({
+      groupId: gRef,
+      name: "成员乙",
+      initialBalanceFen: 5000,
+      joinStage: "active",
+    });
+    await storeL.confirmMemberRules(memRef.member_token);
+
+    const resetGem1 = "2026-12-03T10:00:00Z"; // 2 天后重置
+    const resetGem2 = "2026-12-10T10:00:00Z";
+    const reset3p1 = "2026-12-06T10:00:00Z"; // 5 天后重置（与 Gemini 异步错开 3 天）
+    const reset3p2 = "2026-12-13T10:00:00Z";
+    const hOwnerA = engineAccountHash("linked-owner-a@example.com");
+    const hOwnerRef = engineAccountHash("linked-owner-ref@example.com");
+
+    // 建立双池 100% 基线
+    await storeL.ingestHeartbeat(ownerA.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerA,
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 100.0, resetAt: resetGem1, capturedAtMs: t },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 100.0, resetAt: reset3p1, capturedAtMs: t },
+      ],
+    });
+    await storeL.ingestHeartbeat(ownerRef.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerRef,
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 100.0, resetAt: resetGem1, capturedAtMs: t },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 100.0, resetAt: reset3p1, capturedAtMs: t },
+      ],
+    });
+
+    // === 场景 A：先用 10% Claude 3P（Gemini 为 0% -> 全额 120 分/1%）===
+    t += 120_000;
+    await storeL.ingestHeartbeat(memA.member_token, {
+      usageEvents: [
+        { id: "a_3p_1", modelName: "claude-opus-5-5-high", uncachedInputTokens: 600_000, outputTokens: 100_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeL.ingestHeartbeat(ownerA.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerA,
+      quotaSnapshots: [{ poolKey: "3p", windowKey: "weekly", remainingPct: 90.0, resetAt: reset3p1, capturedAtMs: t }],
+    });
+
+    let selfA = await storeL.getMemberSelfView(memA.id, t);
+    assert.equal(selfA.balanceFen, 3800, "先用 10% 3P 且 Gemini=0% 应按 120 分/1% 扣 1200 分，余额 3800 分");
+    assert.deepEqual(selfA.weekSummary.linked3p, {
+      enabled: true,
+      linkedGeminiPct: 0,
+      subsidizedPct: 0,
+      overPct: 10,
+      subFenPerPct: 60,
+      overFenPerPct: 120,
+    });
+
+    // === 接着使用 6% Gemini -> 扣 540 分 + 自动触发前期 6% 3P 补贴退差 +360 分 -> 净余额 3620 分 ===
+    t += 120_000;
+    await storeL.ingestHeartbeat(memA.member_token, {
+      usageEvents: [
+        { id: "a_gem_1", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 1_000_000, outputTokens: 200_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeL.ingestHeartbeat(ownerA.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerA,
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 94.0, resetAt: resetGem1, capturedAtMs: t }],
+    });
+
+    selfA = await storeL.getMemberSelfView(memA.id, t);
+    assert.equal(selfA.balanceFen, 3620, "补用 6% Gemini 应扣 540 分并自动退差 +360 分，净余额精确为 3620 分");
+    assert.equal(selfA.weekSummary.geminiChargeFen, 540);
+    assert.equal(selfA.weekSummary.thirdPartyChargeFen, 840, "3P 周期净计费应由 1200 退差调整为 840 分");
+    assert.deepEqual(selfA.weekSummary.linked3p, {
+      enabled: true,
+      linkedGeminiPct: 6,
+      subsidizedPct: 6,
+      overPct: 4,
+      subFenPerPct: 60,
+      overFenPerPct: 120,
+    });
+
+    const rebateRows1 = await storeL.db.all(
+      "SELECT id, pool_key, attributed_pct, charge_fen, pricing_note FROM slice_allocations WHERE group_id = ? AND member_id = ? AND id LIKE '3p_rebate:%'",
+      [gA, memA.id]
+    );
+    assert.equal(rebateRows1.length, 1, "必须落库 1 条幂等 3p_rebate 退差流水");
+    assert.equal(rebateRows1[0].pool_key, "3p");
+    assert.equal(Number(rebateRows1[0].attributed_pct), 0);
+    assert.equal(Number(rebateRows1[0].charge_fen), -360);
+    assert.ok(rebateRows1[0].pricing_note.includes("[联动v1]") && rebateRows1[0].pricing_note.includes("退差"));
+
+    // 校验管理台视图同样暴露 linked3p 透明拆解
+    const dashA = await storeL.getAdminDashboard(t, gA);
+    assert.deepEqual(dashA.members.find((m) => m.id === memA.id).week.linked3p, selfA.weekSummary.linked3p);
+
+    // 参照组 B（先 6% Gemini 后 10% 3P）：最终净余额与场景 A 必须分毫不差同为 3620 分
+    await storeL.ingestHeartbeat(memRef.member_token, {
+      usageEvents: [
+        { id: "b_gem_1", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 1_000_000, outputTokens: 200_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeL.ingestHeartbeat(ownerRef.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerRef,
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 94.0, resetAt: resetGem1, capturedAtMs: t }],
+    });
+    t += 120_000;
+    await storeL.ingestHeartbeat(memRef.member_token, {
+      usageEvents: [
+        { id: "b_3p_1", modelName: "claude-opus-5-5-high", uncachedInputTokens: 600_000, outputTokens: 100_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeL.ingestHeartbeat(ownerRef.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerRef,
+      quotaSnapshots: [{ poolKey: "3p", windowKey: "weekly", remainingPct: 90.0, resetAt: reset3p1, capturedAtMs: t }],
+    });
+    const selfRef = await storeL.getMemberSelfView(memRef.id, t);
+    assert.equal(selfRef.balanceFen, 3620, "先用 Gemini 后用 3P 与先用 3P 后用 Gemini 净余额必须 100% 相等（3620 分）");
+    assert.equal(selfRef.balanceFen, selfA.balanceFen);
+
+    // === 场景 2：非计价约定修改（rule_version 1 -> 2）后，前期剩余 4% 3P 仍保有动态退差延续性 ===
+    t += 120_000;
+    const setV2 = await storeL.updateSettings(
+      { usage_rule_note: "晚间高峰请适度错峰", pool_reserve_floor_pct: 10 },
+      gA
+    );
+    assert.equal(setV2.rule_version, 2);
+    await storeL.confirmMemberRules(memA.member_token);
+
+    t += 120_000;
+    await storeL.ingestHeartbeat(memA.member_token, {
+      usageEvents: [
+        { id: "a_gem_2", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 1_000_000, outputTokens: 200_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeL.ingestHeartbeat(ownerA.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerA,
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 90.0, resetAt: resetGem1, capturedAtMs: t }],
+    });
+    selfA = await storeL.getMemberSelfView(memA.id, t);
+    // 4% Gemini = -360 分；剩余 4% 3P 补贴退差 = +240 分 -> 3620 - 360 + 240 = 3500 分
+    assert.equal(selfA.balanceFen, 3500, "修改非计价约定升至 v2 后，补用 4% Gemini 仍须退还前期剩余 4% 3P 的 -240 分差价（余额 3500 分）");
+    assert.equal(selfA.weekSummary.thirdPartyChargeFen, 600);
+    assert.deepEqual(selfA.weekSummary.linked3p, {
+      enabled: true,
+      linkedGeminiPct: 10,
+      subsidizedPct: 10,
+      overPct: 0,
+      subFenPerPct: 60,
+      overFenPerPct: 120,
+    });
+
+    // === 场景 3：异步双池重置 ===
+    // 3a) Gemini 周池中途官方重置（3P 尚未重置）-> 保留 [p3CycleStartMs, +∞) 内已攒 10% Gemini 信用且零追扣
+    t = Date.parse(resetGem1) + 25 * 60_000;
+    await storeL.ingestHeartbeat(ownerA.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerA,
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 100.0, resetAt: resetGem2, capturedAtMs: t }],
+    });
+    selfA = await storeL.getMemberSelfView(memA.id, t);
+    assert.equal(selfA.balanceFen, 3500, "Gemini 池中途重置绝不得对已退差余额产生任何回扣");
+    assert.equal(selfA.weekSummary.linked3p.linkedGeminiPct, 10, "Gemini 重置但 3P 未重置时，本 3P 周期内已攒 10% Gemini 抵扣额度必须完整保留");
+
+    // 在新 Gemini 周再用 2% Gemini（总关联 Gemini = 12%），随后再用 2% 3P（总 3P = 12%）-> 必须按补贴价 60 分/1% 计 120 分！
+    t += 120_000;
+    await storeL.ingestHeartbeat(memA.member_token, {
+      usageEvents: [
+        { id: "a_gem_w2_1", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 800_000, outputTokens: 120_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeL.ingestHeartbeat(ownerA.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerA,
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 98.0, resetAt: resetGem2, capturedAtMs: t }],
+    });
+    assert.equal((await storeL.getMemberSelfView(memA.id, t)).balanceFen, 3320);
+
+    t += 120_000;
+    await storeL.ingestHeartbeat(memA.member_token, {
+      usageEvents: [
+        { id: "a_3p_after_gem_reset", modelName: "claude-opus-5-5-high", uncachedInputTokens: 400_000, outputTokens: 80_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeL.ingestHeartbeat(ownerA.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerA,
+      quotaSnapshots: [{ poolKey: "3p", windowKey: "weekly", remainingPct: 88.0, resetAt: reset3p1, capturedAtMs: t }],
+    });
+    selfA = await storeL.getMemberSelfView(memA.id, t);
+    assert.equal(selfA.balanceFen, 3200, "Gemini 中途重置后叠加 2% 新 Gemini 共 12% 信用，新增 2% 3P 必须按补贴价 60 分/1% 仅扣 120 分（余额 3200 分）");
+
+    // 3b) 随后 3P 周池正式重置 -> 开启干净新 p3CycleStartMs 窗口，不再沿用上一 3P 周期的 Gemini 信用
+    t = Date.parse(reset3p1) + 25 * 60_000;
+    await storeL.ingestHeartbeat(ownerA.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerA,
+      quotaSnapshots: [{ poolKey: "3p", windowKey: "weekly", remainingPct: 100.0, resetAt: reset3p2, capturedAtMs: t }],
+    });
+    selfA = await storeL.getMemberSelfView(memA.id, t);
+    assert.equal(selfA.weekSummary.linked3p.linkedGeminiPct, 0, "3P 周池重置后必须开启干净的 p3CycleStartMs 窗口，linkedGeminiPct 归零");
+
+    t += 120_000;
+    await storeL.ingestHeartbeat(memA.member_token, {
+      usageEvents: [
+        { id: "a_3p_new_cycle", modelName: "claude-opus-5-5-high", uncachedInputTokens: 400_000, outputTokens: 80_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeL.ingestHeartbeat(ownerA.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerA,
+      quotaSnapshots: [{ poolKey: "3p", windowKey: "weekly", remainingPct: 98.0, resetAt: reset3p2, capturedAtMs: t }],
+    });
+    assert.equal((await storeL.getMemberSelfView(memA.id, t)).balanceFen, 2960, "新 3P 周期无 Gemini 时 2% 3P 应按超出价 120 分/1% 扣 240 分（余额 2960 分）");
+
+    // === 场景 4：未确认新单价冻结（v2 -> v3）与确认后绝不追扣历史 ===
+    t += 120_000;
+    const setV3 = await storeL.updateSettings(
+      { third_party_linked_sub_fen_per_pct: 50, third_party_linked_over_fen_per_pct: 150 },
+      gA
+    );
+    assert.equal(setV3.rule_version, 3);
+
+    // 成员未确认 v3 时消耗 3% 3P + 2% Gemini：既不扣费也不触发退差
+    t += 120_000;
+    await storeL.ingestHeartbeat(memA.member_token, {
+      usageEvents: [
+        { id: "a_unconf_3p", modelName: "claude-opus-5-5-high", uncachedInputTokens: 500_000, outputTokens: 100_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeL.ingestHeartbeat(ownerA.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerA,
+      quotaSnapshots: [{ poolKey: "3p", windowKey: "weekly", remainingPct: 95.0, resetAt: reset3p2, capturedAtMs: t }],
+    });
+    t += 120_000;
+    await storeL.ingestHeartbeat(memA.member_token, {
+      usageEvents: [
+        { id: "a_unconf_gem", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 800_000, outputTokens: 120_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeL.ingestHeartbeat(ownerA.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerA,
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 96.0, resetAt: resetGem2, capturedAtMs: t }],
+    });
+
+    selfA = await storeL.getMemberSelfView(memA.id, t);
+    assert.equal(selfA.needsRuleConfirm, true);
+    assert.equal(selfA.balanceFen, 2960, "未确认 v3 新价期间的 3P 与 Gemini 消耗既不得扣费也不得触发退差");
+    const unconfNotes = await storeL.db.all(
+      "SELECT pricing_note, charge_fen FROM slice_allocations WHERE group_id = ? AND member_id = ? AND pricing_note = '待确认新规则（免扣费）'",
+      [gA, memA.id]
+    );
+    assert.equal(unconfNotes.length, 2);
+    assert.ok(unconfNotes.every((r) => Number(r.charge_fen) === 0));
+
+    // 确认 v3 后余额仍为 2960；随后消耗 4% 3P 仅按新价计这 4%（2%补贴×50 + 2%超出×150 = 400 分），绝不追扣确认前的 3% 3P！
+    t += 60_000;
+    await storeL.confirmMemberRules(memA.member_token);
+    assert.equal((await storeL.getMemberSelfView(memA.id, t)).balanceFen, 2960, "确认 v3 瞬间不得追溯扣费");
+
+    t += 120_000;
+    await storeL.ingestHeartbeat(memA.member_token, {
+      usageEvents: [
+        { id: "a_postconf_3p", modelName: "claude-opus-5-5-high", uncachedInputTokens: 600_000, outputTokens: 120_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeL.ingestHeartbeat(ownerA.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerA,
+      quotaSnapshots: [{ poolKey: "3p", windowKey: "weekly", remainingPct: 91.0, resetAt: reset3p2, capturedAtMs: t }],
+    });
+    selfA = await storeL.getMemberSelfView(memA.id, t);
+    assert.equal(selfA.balanceFen, 2560, "确认 v3 后新用 4% 3P 仅扣 2×50+2×150=400 分（余额 2560），严禁追扣确认前的 3% 3P");
+  });
+
+  // 57 (v1.9.0 #4). 组员超上限去重告警、24h 余量回收边界/零心跳触发/双池智能合并与异日保底、已读鉴权与隐私隔离
+  await test("alerts:member-cap-reached-24h-reclaim-merge-zero-heartbeat-and-privacy", async () => {
+    let t = Date.parse("2026-12-01T10:00:00Z");
+    const dbAl = new DatabaseSync(":memory:");
+    const storeAl = new LedgerStore(wrapNodeSqliteAdapter(dbAl), { nowFn: () => t });
+    await storeAl.ensureSchema(SCHEMA_SQL);
+
+    // 组 1（default）：单人上限 10%（仅适用于普通成员），开启 24h / >20% 余量回收
+    await storeAl.updateSettings({
+      ledger_mode: "prepaid",
+      member_weekly_cap_pct: 10,
+      apply_cap_to_owner: false,
+      owner_reclaim_enabled: true,
+      owner_reclaim_hours: 24,
+      owner_reclaim_threshold_pct: 20,
+    });
+    const d0 = await storeAl.getAdminDashboard(t, "default");
+    const owner1 = d0.members.find((m) => m.role === "owner");
+    const mem1 = await storeAl.createMember({ name: "超限成员", initialBalanceFen: 5000, joinStage: "active" });
+    await storeAl.confirmMemberRules(mem1.member_token);
+
+    const resetBoth = "2026-12-03T10:00:00Z"; // t + 48h
+    const hOwner1 = engineAccountHash("alerts-owner1@example.com");
+    const hOwnerLow = engineAccountHash("alerts-owner-low@example.com");
+    const hOwnerStag = engineAccountHash("alerts-owner-stag@example.com");
+    await storeAl.ingestHeartbeat(owner1.memberToken, {
+      clientVersion: "1.9.0",
+      accountHash: hOwner1,
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 100.0, resetAt: resetBoth, capturedAtMs: t },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 100.0, resetAt: resetBoth, capturedAtMs: t },
+      ],
+    });
+
+    // 1) member_cap_reached：组长超 10% 不触发（apply_cap_to_owner=false），普通成员跨过 10% 触发且同周期严格去重 1 次
+    t += 120_000;
+    await storeAl.ingestHeartbeat(owner1.memberToken, {
+      clientVersion: "1.9.0",
+      accountHash: hOwner1,
+      usageEvents: [
+        { id: "own_over_cap", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 2_000_000, outputTokens: 400_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeAl.ingestHeartbeat(owner1.memberToken, {
+      clientVersion: "1.9.0",
+      accountHash: hOwner1,
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 88.0, resetAt: resetBoth, capturedAtMs: t }],
+    });
+    let capRows = await storeAl.db.all("SELECT * FROM alerts WHERE group_id = 'default' AND kind = 'member_cap_reached'");
+    assert.equal(capRows.length, 0, "apply_cap_to_owner=false 时组长超上限不得触发 member_cap_reached");
+
+    // 普通成员先用 6%（未达 10%）
+    t += 120_000;
+    await storeAl.ingestHeartbeat(mem1.member_token, {
+      usageEvents: [
+        { id: "m_cap_1", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 1_200_000, outputTokens: 200_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeAl.ingestHeartbeat(owner1.memberToken, {
+      clientVersion: "1.9.0",
+      accountHash: hOwner1,
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 82.0, resetAt: resetBoth, capturedAtMs: t }],
+    });
+    capRows = await storeAl.db.all("SELECT * FROM alerts WHERE group_id = 'default' AND kind = 'member_cap_reached'");
+    assert.equal(capRows.length, 0, "普通成员累计 6% < 10% 尚不触发上限告警");
+
+    // 普通成员再用 5%（累计 11% >= 10%）-> 触发 1 条 qq_notified=0 的 member_cap_reached
+    t += 120_000;
+    await storeAl.ingestHeartbeat(mem1.member_token, {
+      usageEvents: [
+        { id: "m_cap_2", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 1_200_000, outputTokens: 200_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeAl.ingestHeartbeat(owner1.memberToken, {
+      clientVersion: "1.9.0",
+      accountHash: hOwner1,
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 77.0, resetAt: resetBoth, capturedAtMs: t }],
+    });
+    capRows = await storeAl.db.all("SELECT * FROM alerts WHERE group_id = 'default' AND kind = 'member_cap_reached'");
+    assert.equal(capRows.length, 1, "跨过单人上限必须写入 1 条 member_cap_reached 告警");
+    assert.equal(Number(capRows[0].qq_notified), 0);
+    assert.equal(capRows[0].pool_key, "gemini");
+    assert.equal(capRows[0].member_id, mem1.id);
+    assert.equal(capRows[0].cycle_key, "gemini:reset:2026-12-03");
+
+    // 同周期继续使用 2%（累计 13%）-> 绝不重复告警
+    t += 120_000;
+    await storeAl.ingestHeartbeat(mem1.member_token, {
+      usageEvents: [
+        { id: "m_cap_3", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 600_000, outputTokens: 100_000, timestampMs: t - 5000 },
+      ],
+    });
+    await storeAl.ingestHeartbeat(owner1.memberToken, {
+      clientVersion: "1.9.0",
+      accountHash: hOwner1,
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 75.0, resetAt: resetBoth, capturedAtMs: t }],
+    });
+    capRows = await storeAl.db.all("SELECT * FROM alerts WHERE group_id = 'default' AND kind = 'member_cap_reached'");
+    assert.equal(capRows.length, 1, "同一 (group, pool, cycle_key, member) 下 member_cap_reached 严格只发 1 次");
+
+    // 2) 24h 余量回收边界测试：
+    // 2a) 距重置 25h（窗外）不触发
+    t = Date.parse(resetBoth) - 25 * 3600_000;
+    let unnot = await storeAl.getUnnotifiedAlerts(t);
+    assert.equal(unnot.filter((a) => a.kind === "owner_quota_reclaim").length, 0, "距重置 25h 不得触发 24h 余量回收");
+
+    // 2b) 另建低余量测试组（remainingPct === 20.0% 边界 <= 20%）与 pendingReset 测试组：均不得触发
+    const grpLow = await storeAl.createGroup({ name: "低余量边界组", templateId: "tpl_preset_5p_linked_reclaim" });
+    const resetLow = "2026-12-03T10:00:00Z";
+    await storeAl.ingestHeartbeat(grpLow.owner.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerLow,
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 20.0, resetAt: resetLow, capturedAtMs: t },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 35.0, resetAt: resetLow, capturedAtMs: t },
+      ],
+    });
+    // 在进入 24h 窗时给 grpLow 的 3p 池塞入 1 帧未确认 pendingReset
+    t = Date.parse(resetBoth) - 20 * 3600_000;
+    await storeAl.ingestHeartbeat(grpLow.owner.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerLow,
+      quotaSnapshots: [
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 100.0, resetAt: "2026-12-10T10:00:00Z", capturedAtMs: t },
+      ],
+    });
+
+    // 2c) 零心跳触发 + 双池智能合并（default 组自 t0 起未再收到任何新心跳，但双池均 75%/100% > 20% 且距重置 20h <= 24h！）
+    unnot = await storeAl.getUnnotifiedAlerts(t);
+    const lowReclaims = unnot.filter((a) => a.group_id === grpLow.group.id && a.kind === "owner_quota_reclaim");
+    assert.equal(lowReclaims.length, 0, "remainingPct <= 20% 与 pendingReset 观察窗内的池均不得误发余量回收提醒");
+
+    const defReclaims = unnot.filter((a) => a.group_id === "default" && a.kind === "owner_quota_reclaim");
+    assert.equal(defReclaims.length, 1, "零新心跳下调用 getUnnotifiedAlerts 必须准时触发 24h 回收，且双池同时达标合并为 1 条");
+    assert.equal(defReclaims[0].pool_key, "both");
+    assert.equal(defReclaims[0].cycle_key, `gemini:${resetBoth}|3p:${resetBoth}`);
+    assert.equal(Number(defReclaims[0].qq_notified), 0);
+
+    // 重复拉取绝不重复写入
+    await storeAl.getUnnotifiedAlerts(t + 60_000);
+    const defReclaimAll = await storeAl.db.all("SELECT * FROM alerts WHERE group_id = 'default' AND kind = 'owner_quota_reclaim'");
+    assert.equal(defReclaimAll.length, 1, "同一双池周期严禁重复生成 owner_quota_reclaim");
+
+    // 3) 错开 > 24h 的两池独立保底（周三触发 Gemini，周五再触发 3P，各自严格 1 条）
+    const grpStagger = await storeAl.createGroup({ name: "异日重置组", templateId: "tpl_preset_5p_linked_reclaim" });
+    const tStag0 = Date.parse("2026-12-04T00:00:00Z");
+    const rStagGem = "2026-12-05T06:00:00Z"; // +30h
+    const rStag3p = "2026-12-07T06:00:00Z"; // +78h（错开 48h > 24h）
+    t = tStag0;
+    await storeAl.ingestHeartbeat(grpStagger.owner.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwnerStag,
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 50.0, resetAt: rStagGem, capturedAtMs: t },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 55.0, resetAt: rStag3p, capturedAtMs: t },
+      ],
+    });
+    // 推进至 rStagGem - 18h（仅 Gemini 进 24h 窗，零心跳）
+    t = Date.parse(rStagGem) - 18 * 3600_000;
+    await storeAl.getUnnotifiedAlerts(t);
+    let stagRows = await storeAl.db.all(
+      "SELECT pool_key, cycle_key FROM alerts WHERE group_id = ? AND kind = 'owner_quota_reclaim' ORDER BY created_at ASC",
+      [grpStagger.group.id]
+    );
+    assert.equal(stagRows.length, 1);
+    assert.equal(stagRows[0].pool_key, "gemini");
+    assert.equal(stagRows[0].cycle_key, `gemini:${rStagGem}`);
+
+    // 推进至 rStag3p - 18h（仅 3P 进 24h 窗，零心跳）
+    t = Date.parse(rStag3p) - 18 * 3600_000;
+    await storeAl.getUnnotifiedAlerts(t);
+    await storeAl.getUnnotifiedAlerts(t + 60_000);
+    stagRows = await storeAl.db.all(
+      "SELECT pool_key, cycle_key FROM alerts WHERE group_id = ? AND kind = 'owner_quota_reclaim' ORDER BY created_at ASC",
+      [grpStagger.group.id]
+    );
+    assert.equal(stagRows.length, 2, "异日重置两池应各自独立触发 1 次且不重复");
+    assert.equal(stagRows[1].pool_key, "3p");
+    assert.equal(stagRows[1].cycle_key, `3p:${rStag3p}`);
+
+    // 4) markAlertsQqNotified + ownerAlerts 隐私隔离 + acknowledgeAlertByOwnerToken 严格鉴权 + Worker HTTP 路由
+    const reclaimAlertId = defReclaims[0].id;
+    await storeAl.markAlertsQqNotified([reclaimAlertId]);
+    const markedRow = await storeAl.db.first("SELECT qq_notified FROM alerts WHERE id = ?", [reclaimAlertId]);
+    assert.equal(Number(markedRow.qq_notified), 1, "markAlertsQqNotified 必须置 qq_notified = 1");
+
+    const ownerSelf = await storeAl.getMemberSelfView(owner1.id, Date.parse(resetBoth) - 19 * 3600_000);
+    assert.ok(Array.isArray(ownerSelf.ownerAlerts), "组长本人视图必须包含 ownerAlerts");
+    assert.ok(ownerSelf.ownerAlerts.some((a) => a.id === reclaimAlertId), "ownerAlerts 应包含未读余量回收告警");
+    assert.ok(ownerSelf.ownerAlerts.some((a) => a.kind === "member_cap_reached"), "ownerAlerts 应包含成员超限告警");
+
+    const memSelf = await storeAl.getMemberSelfView(mem1.id, Date.parse(resetBoth) - 19 * 3600_000);
+    assert.equal("ownerAlerts" in memSelf, false, "普通成员视图绝不得暴露 ownerAlerts");
+
+    const inspected = await storeAl.getOwnerInspectedMemberView(owner1.memberToken, mem1.id, Date.parse(resetBoth) - 19 * 3600_000);
+    assert.equal("ownerAlerts" in inspected.member, false, "组长预览组员视角绝不得泄露 ownerAlerts");
+
+    // 非组长 Token 与跨组组长 Token 均必须被拒
+    await assert.rejects(
+      () => storeAl.acknowledgeAlertByOwnerToken(mem1.member_token, reclaimAlertId),
+      (err) => err instanceof HttpError && err.status === 403
+    );
+    await assert.rejects(
+      () => storeAl.acknowledgeAlertByOwnerToken(grpStagger.owner.member_token, reclaimAlertId),
+      (err) => err instanceof HttpError && err.status === 404
+    );
+
+    // 经 Worker POST /api/member/ack-alert 验证 403 与 200
+    const envAl = { DB: createMockD1FromSqlite(dbAl), ADMIN_SECRET: "sec-al-test" };
+    const wAckDeny = await workerHandler.fetch(
+      new Request("https://ledger.example/api/member/ack-alert", {
+        method: "POST",
+        headers: { "X-Member-Token": mem1.member_token, "Content-Type": "application/json" },
+        body: JSON.stringify({ alertId: reclaimAlertId }),
+      }),
+      envAl
+    );
+    assert.equal(wAckDeny.status, 403);
+
+    const wAckOk = await workerHandler.fetch(
+      new Request("https://ledger.example/api/member/ack-alert", {
+        method: "POST",
+        headers: { "X-Member-Token": owner1.memberToken, "Content-Type": "application/json" },
+        body: JSON.stringify({ alertId: reclaimAlertId }),
+      }),
+      envAl
+    );
+    assert.equal(wAckOk.status, 200);
+    const ackedRow = await storeAl.db.first("SELECT acknowledged FROM alerts WHERE id = ?", [reclaimAlertId]);
+    assert.equal(Number(ackedRow.acknowledged), 1, "组长已读后 alerts.acknowledged 必须置为 1");
+
+    const ownerSelfAfterAck = await storeAl.getMemberSelfView(owner1.id, Date.parse(resetBoth) - 19 * 3600_000);
+    assert.equal(ownerSelfAfterAck.ownerAlerts.some((a) => a.id === reclaimAlertId), false, "已读告警应从 ownerAlerts 撤下");
+  });
+
+  // 58 (v1.9.0 #5). 联动/回收绑定码完整编解码 + 多家庭组非活跃档案后台低频只读感知（不污染 last_seen_at）
+  await test("invite-and-collector:linked-3p-reclaim-roundtrip-and-cross-group-bg-poll", async () => {
+    // 1) buildInviteCode -> parseInviteCode -> formatAgreedRuleSummary -> evaluateRuleMismatch
+    const code = buildInviteCode({
+      serverUrl: "https://agy-family-ledger.example.workers.dev",
+      memberToken: "agf_linked_reclaim_roundtrip_01",
+      ruleVersion: 1,
+      ledgerMode: "prepaid",
+      geminiFenPerWeeklyPct: 90,
+      thirdPartyPricingMode: "linked_gemini",
+      thirdPartyLinkedSubFenPerPct: 60,
+      thirdPartyLinkedOverFenPerPct: 120,
+      ownerReclaimEnabled: true,
+      ownerReclaimHours: 24,
+      ownerReclaimThresholdPct: 20,
+    });
+    assert.ok(code.includes("&p=120"), "应保留 &p=120 兼容老客户端保底展示");
+    assert.ok(code.includes("&pm=lg&ps=60&po=120"), "应编码联动分段参数 &pm=lg&ps=60&po=120");
+    assert.ok(code.includes("&or=1&orh=24&ort=20"), "应编码末期余量回收参数 &or=1&orh=24&ort=20");
+
+    const parsed = parseInviteCode(code);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.agreedRules.ledgerMode, "prepaid");
+    assert.equal(parsed.agreedRules.geminiFenPerWeeklyPct, 90);
+    assert.equal(parsed.agreedRules.thirdPartyPricingMode, "linked_gemini");
+    assert.equal(parsed.agreedRules.thirdPartyLinkedSubFenPerPct, 60);
+    assert.equal(parsed.agreedRules.thirdPartyLinkedOverFenPerPct, 120);
+    assert.equal(parsed.agreedRules.thirdPartyFenPerWeeklyPct, 120);
+    assert.equal(parsed.agreedRules.ownerReclaimEnabled, true);
+    assert.equal(parsed.agreedRules.ownerReclaimHours, 24);
+    assert.equal(parsed.agreedRules.ownerReclaimThresholdPct, 20);
+
+    const summary = formatAgreedRuleSummary(parsed.agreedRules);
+    assert.ok(summary.includes("¥0.90/1%") && summary.includes("联动分段") && summary.includes("¥0.60/1%") && summary.includes("¥1.20/1%"));
+    assert.ok(summary.includes("重置前 24h 余量超 20% 由组长切号回收"));
+
+    const matchingMv = {
+      role: "member",
+      needsRuleConfirm: false,
+      acceptedRuleVersion: 1,
+      pricing: {
+        ruleVersion: 1,
+        ledgerMode: "prepaid",
+        geminiFenPerWeeklyPct: 90,
+        thirdPartyPricingMode: "linked_gemini",
+        thirdPartyFenPerWeeklyPct: 120,
+        thirdPartyLinkedSubFenPerPct: 60,
+        thirdPartyLinkedOverFenPerPct: 120,
+        poolReserveFloorPct: 0,
+        memberWeeklyCapPct: 0,
+        applyCapToOwner: true,
+        restrict3pForMembers: false,
+        ownerReclaimEnabled: true,
+        ownerReclaimHours: 24,
+        ownerReclaimThresholdPct: 20,
+        usageRuleNote: "",
+        usageRuleNoteHash: "",
+      },
+    };
+    assert.equal(evaluateRuleMismatch(parsed.agreedRules, matchingMv).mismatch, false, "完全一致时不得误报 mismatch");
+    assert.equal(
+      evaluateRuleMismatch(parsed.agreedRules, {
+        ...matchingMv,
+        pricing: { ...matchingMv.pricing, thirdPartyLinkedSubFenPerPct: 70 },
+      }).mismatch,
+      true,
+      "篡改联动补贴单价必须检出 mismatch"
+    );
+    assert.equal(
+      evaluateRuleMismatch(parsed.agreedRules, {
+        ...matchingMv,
+        pricing: { ...matchingMv.pricing, thirdPartyPricingMode: "flat" },
+      }).mismatch,
+      true,
+      "联动切回固定单价必须检出 mismatch"
+    );
+    assert.equal(
+      evaluateRuleMismatch(parsed.agreedRules, {
+        ...matchingMv,
+        pricing: { ...matchingMv.pricing, ownerReclaimHours: 12 },
+      }).mismatch,
+      true,
+      "修改回收倒计时小时数必须检出 mismatch"
+    );
+
+    // 2) MemberLedgerCollector 双档案后台低频只读轮询（零写库、不污染 profile #2 last_seen_at）
+    let t = Date.parse("2026-12-02T10:00:00Z");
+    const dbBg = new DatabaseSync(":memory:");
+    const storeBg = new LedgerStore(wrapNodeSqliteAdapter(dbBg), { nowFn: () => t });
+    await storeBg.ensureSchema(SCHEMA_SQL);
+
+    const hOwner1 = collectorAccountHash("bg-owner-g1@example.com");
+    const hOwner2 = collectorAccountHash("bg-owner-g2@example.com");
+    const d1Init = await storeBg.getAdminDashboard(t, "default");
+    const owner1 = d1Init.members.find((m) => m.role === "owner");
+    await storeBg.updateMember(owner1.id, { boundAccountHash: hOwner1, boundAccountLockedByAdmin: true }, "default");
+
+    const grp2 = await storeBg.createGroup({
+      name: "五人联动二组",
+      ownerName: "二组组长",
+      templateId: "tpl_preset_5p_linked_reclaim",
+      ownerAccountHash: hOwner2,
+    });
+    const owner2 = grp2.owner;
+
+    // 6 小时前二组组长上报过一次余量 55%、距重置 18h（现推进 6h 后距重置 12h <= 24h）
+    const tSeed = t - 6 * 3600_000;
+    const resetG2 = new Date(t + 12 * 3600_000).toISOString();
+    const prevNow = t;
+    t = tSeed;
+    await storeBg.ingestHeartbeat(owner2.member_token, {
+      clientVersion: "1.9.0",
+      accountHash: hOwner2,
+      accountTier: "ultra",
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 55.0, resetAt: resetG2, capturedAtMs: tSeed },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 60.0, resetAt: resetG2, capturedAtMs: tSeed },
+      ],
+    });
+    t = prevNow;
+
+    const owner2Before = await storeBg.db.first("SELECT last_seen_at FROM members WHERE id = ?", [owner2.id]);
+    assert.ok(owner2Before.last_seen_at);
+
+    const reqLog = [];
+    const bgSrv = http.createServer(async (req, res) => {
+      const tok = String(req.headers["x-member-token"] || "").trim();
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") : {};
+      reqLog.push({ method: req.method, url: req.url, tok });
+      try {
+        if (req.url === "/api/member/heartbeat" && req.method === "POST") {
+          const out = await storeBg.ingestHeartbeat(tok, body);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(out));
+          return;
+        }
+        if (req.url === "/api/member/me" && req.method === "GET") {
+          const row = await storeBg.db.first("SELECT id FROM members WHERE member_token = ?", [tok]);
+          const member = await storeBg.getMemberSelfView(row.id, t);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, member }));
+          return;
+        }
+        if (req.url === "/api/member/ack-alert" && req.method === "POST") {
+          const out = await storeBg.acknowledgeAlertByOwnerToken(tok, body.alertId || "");
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(out));
+          return;
+        }
+        res.writeHead(404);
+        res.end("{}");
+      } catch (err) {
+        res.writeHead(err?.status || 400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+      }
+    });
+    await new Promise((r) => bgSrv.listen(0, "127.0.0.1", r));
+
+    try {
+      const port = bgSrv.address().port;
+      const bgDir = path.join(tmpDir, "col-bg-poll");
+      fs.mkdirSync(bgDir, { recursive: true });
+      const col = new MemberLedgerCollector({
+        configPath: path.join(bgDir, "config.json"),
+        defaultConfigPath: path.join(PROJECT_ROOT, "member-plugin", "sidecars", "ledger", "config.default.json"),
+        statePath: path.join(bgDir, "state.json"),
+        transcriptRoots: [],
+        nowFn: () => t,
+        fetchUserStatusImpl: async () => ({
+          ok: true,
+          loggedIn: true,
+          accountHash: hOwner1,
+          accountMasked: "bg-***@example.com",
+          accountTier: "ultra",
+          modelAliasMap: {},
+        }),
+        fetchQuotaSnapshotsImpl: async () => ({ ok: true, snapshots: [], hasSeparateArgonPool: false }),
+      });
+
+      const p1 = col.addOrUpdateProfile(
+        {
+          inviteCode: buildInviteCode({
+            serverUrl: `http://127.0.0.1:${port}`,
+            memberToken: owner1.memberToken,
+            targetAccountHash: hOwner1,
+          }),
+          label: "家庭组一号",
+        },
+        { selectNew: true }
+      );
+      const p2 = col.addOrUpdateProfile(
+        {
+          inviteCode: buildInviteCode({
+            serverUrl: `http://127.0.0.1:${port}`,
+            memberToken: owner2.member_token,
+            targetAccountHash: hOwner2,
+          }),
+          label: "五人联动二组",
+        },
+        { selectNew: false }
+      );
+
+      // 当前登录与查看均为 profile #1；profile #2 非活跃且非当前查看
+      const sync1 = await col.syncOnce();
+      assert.equal(sync1.ok, true);
+      assert.equal(sync1.state.multiGroup.viewedProfileId, p1.profileId);
+      assert.equal(sync1.state.multiGroup.activeCollectProfileId, p1.profileId);
+
+      // profile #2 必须走只读 GET /api/member/me 并填入 otherGroupAlerts，严禁发送 heartbeat 或改动 last_seen_at！
+      assert.equal(
+        reqLog.some((r) => r.tok === owner2.member_token && r.method === "POST"),
+        false,
+        "后台感知非活跃档案严禁发送 POST heartbeat"
+      );
+      assert.equal(
+        reqLog.filter((r) => r.tok === owner2.member_token && r.method === "GET" && r.url === "/api/member/me").length,
+        1,
+        "首次同步应触发 1 次非活跃档案只读 GET /api/member/me"
+      );
+
+      const owner2After = await storeBg.db.first("SELECT last_seen_at FROM members WHERE id = ?", [owner2.id]);
+      assert.equal(
+        owner2After.last_seen_at,
+        owner2Before.last_seen_at,
+        "后台只读感知绝不得修改二组组长的服务端 last_seen_at"
+      );
+
+      assert.equal(sync1.state.multiGroup.otherGroupAlerts.length, 1, "必须检测到二组未读余量回收告警");
+      assert.equal(sync1.state.multiGroup.otherGroupAlerts[0].profileId, p2.profileId);
+      assert.equal(sync1.state.multiGroup.otherGroupAlerts[0].label, "五人联动二组");
+      assert.equal(sync1.state.multiGroup.otherGroupAlerts[0].hasReclaim, true);
+      assert.ok(sync1.state.multiGroup.otherGroupAlerts[0].count >= 1);
+      const p2Summary = sync1.state.multiGroup.profiles.find((x) => x.profileId === p2.profileId);
+      assert.equal(p2Summary.hasAlert, true);
+
+      // 60 秒后（< 5 分钟 BG_PROFILE_POLL_INTERVAL_MS）再次 syncOnce -> 不应重复轮询 profile #2
+      t += 60_000;
+      await col.syncOnce();
+      assert.equal(
+        reqLog.filter((r) => r.tok === owner2.member_token && r.url === "/api/member/me").length,
+        1,
+        "5 分钟冷却期内不得重复后台轮询非活跃档案"
+      );
+
+      // 再推进 5 分钟后 -> 触发第 2 次低频只读感知，last_seen_at 依然丝毫未变
+      t += 5 * 60_000;
+      await col.syncOnce();
+      assert.equal(
+        reqLog.filter((r) => r.tok === owner2.member_token && r.url === "/api/member/me").length,
+        2,
+        "满 5 分钟间隔后应再次执行低频只读感知"
+      );
+      const owner2After2 = await storeBg.db.first("SELECT last_seen_at FROM members WHERE id = ?", [owner2.id]);
+      assert.equal(owner2After2.last_seen_at, owner2Before.last_seen_at);
+    } finally {
+      await new Promise((r) => bgSrv.close(r));
+    }
+  });
+
+  // 59 (v1.9.0 #6). 纯 Node zlib 一键安全更新：验签/保留配置/macOS自定义node/篡改仓库/非法域名/哈希篡改/ZipSlip/符号链接/Zip炸弹/中途失败自动回滚
+  await test("updater:pure-zlib-apply-sha256-tamper-zipslip-symlink-zipbomb-and-rollback", async () => {
+    const crcTable = (() => {
+      const tbl = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        tbl[i] = c >>> 0;
+      }
+      return tbl;
+    })();
+    const crc32Buf = (b) => {
+      let c = 0xffffffff;
+      for (let i = 0; i < b.length; i++) c = crcTable[(c ^ b[i]) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+
+    // 纯内存标准 ZIP 构造器（支持 Store=0 / Deflate=8 / 自定义 externalAttr / 伪造 uncompSize 测炸弹）
+    function buildInMemoryZip(entries) {
+      const localParts = [];
+      const cdParts = [];
+      let offset = 0;
+      for (const ent of entries) {
+        const nameBuf = Buffer.from(ent.name, "utf8");
+        const rawBuf = Buffer.isBuffer(ent.data) ? ent.data : Buffer.from(String(ent.data ?? ""), "utf8");
+        const method = ent.method === 8 ? 8 : 0;
+        const compBuf = method === 8 ? zlib.deflateRawSync(rawBuf) : rawBuf;
+        const crc = ent.crc32Override !== undefined ? ent.crc32Override >>> 0 : crc32Buf(rawBuf);
+        const uncompSize = ent.uncompSizeOverride !== undefined ? ent.uncompSizeOverride >>> 0 : rawBuf.length;
+        const extAttr = ent.externalAttr !== undefined ? ent.externalAttr >>> 0 : ((0o100644 << 16) >>> 0);
+
+        const lh = Buffer.alloc(30);
+        lh.writeUInt32LE(0x04034b50, 0);
+        lh.writeUInt16LE(20, 4);
+        lh.writeUInt16LE(0, 6);
+        lh.writeUInt16LE(method, 8);
+        lh.writeUInt16LE(0, 10);
+        lh.writeUInt16LE(0, 12);
+        lh.writeUInt32LE(crc, 14);
+        lh.writeUInt32LE(compBuf.length, 18);
+        lh.writeUInt32LE(uncompSize, 22);
+        lh.writeUInt16LE(nameBuf.length, 26);
+        lh.writeUInt16LE(0, 28);
+
+        const cd = Buffer.alloc(46);
+        cd.writeUInt32LE(0x02014b50, 0);
+        cd.writeUInt16LE(0x031e, 4);
+        cd.writeUInt16LE(20, 6);
+        cd.writeUInt16LE(0, 8);
+        cd.writeUInt16LE(method, 10);
+        cd.writeUInt16LE(0, 12);
+        cd.writeUInt16LE(0, 14);
+        cd.writeUInt32LE(crc, 16);
+        cd.writeUInt32LE(compBuf.length, 20);
+        cd.writeUInt32LE(uncompSize, 24);
+        cd.writeUInt16LE(nameBuf.length, 28);
+        cd.writeUInt16LE(0, 30);
+        cd.writeUInt16LE(0, 32);
+        cd.writeUInt16LE(0, 34);
+        cd.writeUInt16LE(0, 36);
+        cd.writeUInt32LE(extAttr, 38);
+        cd.writeUInt32LE(offset, 42);
+
+        localParts.push(lh, nameBuf, compBuf);
+        cdParts.push(cd, nameBuf);
+        offset += lh.length + nameBuf.length + compBuf.length;
+      }
+      const cdBuf = Buffer.concat(cdParts);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(0, 4);
+      eocd.writeUInt16LE(0, 6);
+      eocd.writeUInt16LE(entries.length, 8);
+      eocd.writeUInt16LE(entries.length, 10);
+      eocd.writeUInt32LE(cdBuf.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+      eocd.writeUInt16LE(0, 20);
+      return Buffer.concat([...localParts, cdBuf, eocd]);
+    }
+
+    function makePluginFileMap(version, { repoUrl = "https://github.com/Curelove/agy-family-ledger", nodeCmd = "node" } = {}) {
+      return {
+        "plugin.json": JSON.stringify({ name: "agy-family-ledger", version, repository: { url: repoUrl } }, null, 2) + "\n",
+        "README.md": `# agy-family-ledger v${version}\n`,
+        "assets/logo.svg": `<svg data-ver="${version}"></svg>\n`,
+        "sidecars/ledger/collector.mjs": `export const CLIENT_VERSION = "${version}";\n`,
+        "sidecars/ledger/config.default.json": JSON.stringify({ serverUrl: "", version }, null, 2) + "\n",
+        "sidecars/ledger/main.mjs": `// main v${version}\n`,
+        "sidecars/ledger/panel.html": `<!-- panel v${version} -->\n`,
+        "sidecars/ledger/sidecar.json": JSON.stringify({ name: "ledger", command: nodeCmd, args: ["main.mjs"] }, null, 2) + "\n",
+        "sidecars/ledger/update-service.mjs": `// updater v${version}\n`,
+      };
+    }
+
+    function seedPluginDir(dirPath, version, { repoUrl, nodeCmd = "node", userConfigContent = '{"memberToken":"agf_keep_me_byte_for_byte","profiles":[{"id":"p1"}]}\n' } = {}) {
+      fs.mkdirSync(dirPath, { recursive: true });
+      const files = makePluginFileMap(version, { repoUrl, nodeCmd });
+      for (const [rel, content] of Object.entries(files)) {
+        const full = path.join(dirPath, ...rel.split("/"));
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content, "utf8");
+      }
+      const cfgPath = path.join(dirPath, "sidecars", "ledger", "config.json");
+      fs.writeFileSync(cfgPath, userConfigContent, "utf8");
+      return { files, cfgPath, userConfigContent };
+    }
+
+    function buildValidReleaseZip(targetVer, extraEntries = []) {
+      const prefix = "agy-family-ledger-plugin/agy-family-ledger/";
+      const files = makePluginFileMap(targetVer);
+      const entries = Object.entries(files).map(([rel, content], idx) => ({
+        name: `${prefix}${rel}`,
+        data: content,
+        method: idx % 2 === 0 ? 8 : 0, // 混用 Deflate 与 Store 覆盖双路径
+      }));
+      entries.push(
+        { name: "agy-family-ledger-plugin/install_windows.bat", data: "@echo off\r\n", method: 0 },
+        { name: `${prefix}sidecars/ledger/config.json`, data: '{"memberToken":"SHOULD_NEVER_OVERWRITE"}\n', method: 8 },
+        ...extraEntries
+      );
+      const zipBuf = buildInMemoryZip(entries);
+      const sha = crypto.createHash("sha256").update(zipBuf).digest("hex");
+      const zipName = `agy-family-ledger-plugin-v${targetVer}.zip`;
+      const sumsBuf = Buffer.from(`${sha}  ${zipName}\n`, "utf8");
+      return { zipBuf, sumsBuf, sha, zipName };
+    }
+
+    const makeMockFetch = (sumsBuf, zipBuf) => async (url) => {
+      if (url.endsWith("/SHA256SUMS.txt")) return sumsBuf;
+      if (url.endsWith(".zip")) return zipBuf;
+      throw new Error(`unexpected url: ${url}`);
+    };
+
+    // Case 1: 正常升级 1.8.0 -> 1.9.0（macOS 自定义 node 路径 + 保留 config.json + 双备份 + getAppliedUpdate）
+    const root1 = path.join(tmpDir, "upd-case1-ok");
+    const seeded1 = seedPluginDir(root1, "1.8.0", { nodeCmd: "/opt/homebrew/bin/node" });
+    const rel190 = buildValidReleaseZip("1.9.0");
+    assert.equal(parseSha256Sums(rel190.sumsBuf.toString("utf8"), rel190.zipName), rel190.sha);
+
+    const svc1 = new UpdateService({
+      cachePath: path.join(tmpDir, "upd-case1-cache.json"),
+      pluginRoot: root1,
+      platform: "darwin",
+      fetchBufferImpl: makeMockFetch(rel190.sumsBuf, rel190.zipBuf),
+    });
+    const res1 = await svc1.applyUpdate({ targetVersion: "1.9.0" });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.version, "1.9.0");
+    assert.equal(res1.sha256, rel190.sha);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root1, "plugin.json"), "utf8")).version, "1.9.0");
+    assert.equal(
+      fs.readFileSync(seeded1.cfgPath, "utf8"),
+      seeded1.userConfigContent,
+      "config.json 必须逐字节原样保留，绝不被包内同名文件覆盖"
+    );
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(root1, "sidecars", "ledger", "sidecar.json"), "utf8")).command,
+      "/opt/homebrew/bin/node",
+      "darwin 平台必须保留自定义非 node 的 sidecar.json command"
+    );
+    assert.ok(fs.existsSync(path.join(root1, "backups", "latest-current", "plugin.json")));
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(root1, "backups", "latest-current", "plugin.json"), "utf8")).version,
+      "1.9.0"
+    );
+    const autoDirs1 = fs.readdirSync(path.join(root1, "backups", "auto"));
+    assert.equal(autoDirs1.length, 1, "必须在 backups/auto/ 留下替换前 1.8.0 快照");
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(root1, "backups", "auto", autoDirs1[0], "plugin.json"), "utf8")).version,
+      "1.8.0"
+    );
+    assert.equal(svc1.getAppliedUpdate()?.version, "1.9.0");
+
+    // Case 2: 篡改 plugin.json repository.url -> 发起网络下载前即被官方仓库白名单拦截
+    const root2 = path.join(tmpDir, "upd-case2-evil-repo");
+    seedPluginDir(root2, "1.8.0", { repoUrl: "https://github.com/evil/repo" });
+    let evilRepoDownloaded = false;
+    const svc2 = new UpdateService({
+      cachePath: path.join(tmpDir, "upd-case2-cache.json"),
+      pluginRoot: root2,
+      fetchBufferImpl: async () => {
+        evilRepoDownloaded = true;
+        return Buffer.alloc(0);
+      },
+    });
+    await assert.rejects(() => svc2.applyUpdate({ targetVersion: "1.9.0" }), /官方仓库/);
+    assert.equal(evilRepoDownloaded, false, "非官方仓库必须在发起任何下载前拦截");
+
+    // Case 3: 非白名单下载域名与非 HTTPS 协议拦截
+    await assert.rejects(
+      () => httpsGetBuffer("https://evil.example.com/payload.zip"),
+      /非官方白名单下载域名/
+    );
+    await assert.rejects(
+      () => svc1._fetchDownloadBuffer("https://evil.example.com/payload.zip"),
+      /非官方白名单下载域名/
+    );
+    await assert.rejects(
+      () => httpsGetBuffer("http://github.com/Curelove/agy-family-ledger/releases/download/v1.9.0/a.zip"),
+      /仅允许 https/
+    );
+
+    // Case 4: 篡改 ZIP 单字节（SHA-256 不匹配）-> 解包前拦截，原文件完好
+    const root4 = path.join(tmpDir, "upd-case4-sha-tamper");
+    const seeded4 = seedPluginDir(root4, "1.8.0");
+    const tamperedZip = Buffer.from(rel190.zipBuf);
+    tamperedZip[Math.floor(tamperedZip.length / 2)] ^= 0xff;
+    const svc4 = new UpdateService({
+      cachePath: path.join(tmpDir, "upd-case4-cache.json"),
+      pluginRoot: root4,
+      fetchBufferImpl: makeMockFetch(rel190.sumsBuf, tamperedZip),
+    });
+    await assert.rejects(() => svc4.applyUpdate({ targetVersion: "1.9.0" }), /SHA-256 校验未通过/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root4, "plugin.json"), "utf8")).version, "1.8.0");
+    assert.equal(fs.readFileSync(seeded4.cfgPath, "utf8"), seeded4.userConfigContent);
+
+    // Case 5: 合法 SHA-256 的 Zip-Slip 穿越条目（../../evil.mjs）-> extractZipArchivePure 硬拦截
+    const root5 = path.join(tmpDir, "upd-case5-zipslip");
+    seedPluginDir(root5, "1.8.0");
+    const slipPkg = buildValidReleaseZip("1.9.0", [{ name: "../../evil.mjs", data: "pwned()", method: 0 }]);
+    const svc5 = new UpdateService({
+      cachePath: path.join(tmpDir, "upd-case5-cache.json"),
+      pluginRoot: root5,
+      fetchBufferImpl: makeMockFetch(slipPkg.sumsBuf, slipPkg.zipBuf),
+    });
+    await assert.rejects(() => svc5.applyUpdate({ targetVersion: "1.9.0" }), /路径穿越/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root5, "plugin.json"), "utf8")).version, "1.8.0");
+    assert.equal(fs.existsSync(path.resolve(root5, "..", "..", "evil.mjs")), false);
+
+    // Case 6: 合法 SHA-256 的 UNIX Symlink 条目（0o120777）-> extractZipArchivePure 硬拦截
+    const root6 = path.join(tmpDir, "upd-case6-symlink");
+    seedPluginDir(root6, "1.8.0");
+    const symPkg = buildValidReleaseZip("1.9.0", [
+      {
+        name: "agy-family-ledger-plugin/agy-family-ledger/sidecars/ledger/evil_link",
+        data: "/etc/passwd",
+        method: 0,
+        externalAttr: (0o120777 << 16) >>> 0,
+      },
+    ]);
+    const svc6 = new UpdateService({
+      cachePath: path.join(tmpDir, "upd-case6-cache.json"),
+      pluginRoot: root6,
+      fetchBufferImpl: makeMockFetch(symPkg.sumsBuf, symPkg.zipBuf),
+    });
+    await assert.rejects(() => svc6.applyUpdate({ targetVersion: "1.9.0" }), /符号链接/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root6, "plugin.json"), "utf8")).version, "1.8.0");
+
+    // Case 7: Zip-Bomb（25MB 全零高压缩包 + 谎报 uncompSize 触发 inflateRawSync maxOutputLength 防线）
+    const root7 = path.join(tmpDir, "upd-case7-zipbomb");
+    seedPluginDir(root7, "1.8.0");
+    const bombPkg = buildValidReleaseZip("1.9.0", [
+      {
+        name: "agy-family-ledger-plugin/bomb.bin",
+        data: Buffer.alloc(25 * 1024 * 1024, 0),
+        method: 8,
+      },
+    ]);
+    assert.ok(bombPkg.zipBuf.length < 200 * 1024, "25MB 全零压缩包应远小于 16MB 下载上限");
+    const svc7 = new UpdateService({
+      cachePath: path.join(tmpDir, "upd-case7-cache.json"),
+      pluginRoot: root7,
+      fetchBufferImpl: makeMockFetch(bombPkg.sumsBuf, bombPkg.zipBuf),
+    });
+    await assert.rejects(() => svc7.applyUpdate({ targetVersion: "1.9.0" }), /解压总体积超出安全上限/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root7, "plugin.json"), "utf8")).version, "1.8.0");
+
+    // 谎报头部 uncompSize=64 但实际解压 64KB -> 命中 zlib.inflateRawSync({ maxOutputLength })
+    const liedBombZip = buildInMemoryZip([
+      {
+        name: "agy-family-ledger/README.md",
+        data: Buffer.alloc(65536, 0x41),
+        method: 8,
+        uncompSizeOverride: 64,
+      },
+    ]);
+    assert.throws(
+      () => extractZipArchivePure(liedBombZip, { maxTotalUncompressedBytes: 4096 }),
+      /解压总体积超出安全上限/
+    );
+
+    // Case 8: 第 4 个文件 renameFileImpl 失败 -> 自动全量回滚至 1.8.0（含前 3 个已替换文件与 config.json 逐字节一致）
+    const root8 = path.join(tmpDir, "upd-case8-rollback");
+    const seeded8 = seedPluginDir(root8, "1.8.0");
+    const snapshotBefore8 = {};
+    for (const rel of [...ALLOWED_PLUGIN_FILES, "sidecars/ledger/config.json"]) {
+      snapshotBefore8[rel] = fs.readFileSync(path.join(root8, ...rel.split("/")));
+    }
+
+    let renameCount = 0;
+    const svc8 = new UpdateService({
+      cachePath: path.join(tmpDir, "upd-case8-cache.json"),
+      pluginRoot: root8,
+      fetchBufferImpl: makeMockFetch(rel190.sumsBuf, rel190.zipBuf),
+      renameFileImpl: (src, dst) => {
+        renameCount++;
+        if (renameCount === 4) {
+          throw new Error("EACCES simulated mid-swap failure on 4th file");
+        }
+        fs.renameSync(src, dst);
+      },
+    });
+    await assert.rejects(
+      () => svc8.applyUpdate({ targetVersion: "1.9.0" }),
+      (err) => err && err.rolledBack === true && /已自动回滚/.test(String(err.message))
+    );
+    assert.equal(renameCount, 4);
+    assert.equal(svc8.getAppliedUpdate(), null, "失败回滚后不得设置 appliedUpdate");
+    for (const [rel, origBuf] of Object.entries(snapshotBefore8)) {
+      const afterBuf = fs.readFileSync(path.join(root8, ...rel.split("/")));
+      assert.equal(afterBuf.equals(origBuf), true, `回滚后 ${rel} 必须与 1.8.0 原文件逐字节完全一致`);
+    }
+    const leftovers = [];
+    const scanLeftover = (dir) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (ent.name.includes(".tmp.") || ent.name.startsWith(".stage-")) leftovers.push(ent.name);
+        if (ent.isDirectory() && ent.name !== "auto" && ent.name !== "latest-current") {
+          scanLeftover(path.join(dir, ent.name));
+        }
+      }
+    };
+    scanLeftover(root8);
+    assert.deepEqual(leftovers, [], "回滚后不得残留任何 .tmp 或 .stage 临时文件");
+  });
+
+  // 60 (v1.9.0 #7). 开源仓库 DLP 隐私与零子进程红线全库扫描
+  await test("dlp:zero-private-qq-urls-secrets-or-subprocesses-in-repo", async () => {
+    const trackedRaw = execFileSync("git", ["ls-files", "-z"], {
+      cwd: PROJECT_ROOT,
+      encoding: "utf8",
+    });
+    const trackedFiles = trackedRaw.split("\0").filter(Boolean);
+    assert.ok(trackedFiles.length >= 20, "git ls-files 应返回完整受跟踪文件清单");
+
+    // 1) 严禁误追踪本机私有配置文件
+    for (const forbidden of [
+      "worker/wrangler.toml",
+      "local-console/data/console_config.json",
+      "member-plugin/sidecars/ledger/config.json",
+    ]) {
+      assert.equal(trackedFiles.includes(forbidden), false, `敏感私有配置 ${forbidden} 严禁进入 git 仓库`);
+    }
+
+    // 2) 全量扫描 member-plugin/**（含未跟踪源码文件，跳过 backups/）：零 child_process / execSync / spawn / 凭据库读取
+    const walkFiles = (dir, out = []) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (ent.name === "backups" || ent.name === "node_modules") continue;
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) walkFiles(full, out);
+        else if (ent.isFile()) out.push(full);
+      }
+      return out;
+    };
+    const pluginFiles = walkFiles(path.join(PROJECT_ROOT, "member-plugin"));
+    assert.ok(pluginFiles.length >= 8);
+    for (const fp of pluginFiles) {
+      if (/\.(ico|png|jpg|jpeg|zip|wasm)$/i.test(fp)) continue;
+      const rel = path.relative(PROJECT_ROOT, fp);
+      const src = fs.readFileSync(fp, "utf8");
+      assert.equal(/\bchild_process\b/.test(src), false, `${rel} 严禁引入 child_process`);
+      assert.equal(
+        /\b(?:execSync|execFileSync|execFile|spawnSync|spawn)\s*\(/.test(src),
+        false,
+        `${rel} 严禁调用任何外部子进程 API`
+      );
+      assert.equal(
+        /reg\.exe|CryptUnprotectData|keychain/i.test(src),
+        false,
+        `${rel} 严禁包含注册表或凭据库扫描逻辑`
+      );
+    }
+
+    // 3) 全仓库跟踪文本文件扫描：零非占位符 *.workers.dev、零本机绝对用户路径、零私人 QQ/机器人脚本引用
+    const allowedWorkersSubdomains = new Set([
+      "demo",
+      "your-ledger",
+      "agy-family-ledger.xxxx",
+      "agy-family-ledger.example",
+      "agy-family-ledger.你的子域",
+    ]);
+    const workersUrlRe = /https?:\/\/([A-Za-z0-9.\u4e00-\u9fa5_-]+)\.workers\.dev\b/gi;
+    const winUserPathRe = new RegExp("[A-Za-z]:\\\\Users\\\\[A-Za-z0-9._-]+", "i");
+    const macUserPathRe = new RegExp("/Users/[A-Za-z0-9._-]+/", "i");
+    const privateBotRe = /qq[_-]bridge\.mjs|napcat[_-]auto[_-]watcher|family[_-]ledger[_-]qq[_-]notifier/i;
+    const privateQqIdRe = /(?:--user|qq[_-]?(?:id|uin|number)|owner[_-]?qq)\s*[:=\s]["']?\d{6,12}\b/i;
+
+    for (const rel of trackedFiles) {
+      if (/\.(ico|png|jpg|jpeg|zip|wasm)$/i.test(rel)) continue;
+      const full = path.join(PROJECT_ROOT, rel);
+      if (!fs.existsSync(full)) continue;
+      const text = fs.readFileSync(full, "utf8");
+
+      let m;
+      workersUrlRe.lastIndex = 0;
+      while ((m = workersUrlRe.exec(text)) !== null) {
+        const sub = m[1].toLowerCase();
+        assert.ok(
+          allowedWorkersSubdomains.has(sub),
+          `${rel} 疑似泄露真实 Cloudflare Workers 域名：${m[0]}`
+        );
+      }
+
+      assert.equal(winUserPathRe.test(text), false, `${rel} 严禁包含本机 Windows 用户绝对路径`);
+      assert.equal(macUserPathRe.test(text), false, `${rel} 严禁包含本机 macOS 用户绝对路径`);
+      assert.equal(privateBotRe.test(text), false, `${rel} 严禁包含私有 QQ 机器人桥接脚本引用`);
+      assert.equal(privateQqIdRe.test(text), false, `${rel} 严禁包含私人 QQ 号字面量`);
+    }
   });
 
   console.log(`\nALL E2E TESTS PASSED (${passed}/${passed})`);
