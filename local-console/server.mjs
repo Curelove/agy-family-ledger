@@ -1,11 +1,11 @@
 /**
- * Antigravity 家庭组共享额度看板 · 本地管理控制台后端 (v1.8.0)
+ * Antigravity 家庭组共享额度看板 · 本地管理控制台后端 (v1.9.0)
  *
  * 特性：
- * - 支持 Cloudflare Workers 云端同步与本机 SQLite 离线存储切换（懒加载 node:sqlite，Node 20 可正常运行云端模式），原生支持多家庭组切换、建组与归档。
- * - 零私包分发：所有成员统一从 GitHub Releases 官方构建包或仓库源码安装插件，组长仅发送含初始约定与待入组标记的纯文本绑定码。
+ * - 支持 Cloudflare Workers 云端同步与本机 SQLite 离线存储切换（懒加载 node:sqlite，Node 20 可正常运行云端模式），原生支持多家庭组切换、建组、重命名、规则模板库与归档。
+ * - 零私包分发：所有成员统一从 GitHub Releases 官方构建包或仓库源码安装插件，组长仅发送含初始约定（含联动分段单价与 24h 回收约定）与待入组标记的纯文本绑定码。
  * - 强制精确 Host 校验 + 全管理 API 读写 Session Token 鉴权 + Origin / Content-Type 校验 + 请求体 256 KB 限长，彻底防 DNS Rebinding 与 CSRF。
- * - 「同步全部组长档案到本机」先将既有已装插件完整备份至 backups/auto 与 backups/latest-current，再无损合并全部活跃家庭组组长凭证到 profiles[]。
+ * - 「同步全部组长档案到本机」先将既有已装插件完整备份至 backups/auto 与 backups/latest-current，再无损合并全部活跃家庭组组长凭证到 profiles[]；重命名家庭组时顺手无损同步本机插件档案名称。
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -33,7 +33,7 @@ const CONFIG_FILE = path.join(DATA_DIR, "console_config.json");
 const LOCAL_DB_FILE = path.join(DATA_DIR, "local_ledger.sqlite");
 const GITHUB_REPO_URL = "https://github.com/Curelove/agy-family-ledger";
 const SESSION_TOKEN = crypto.randomBytes(24).toString("hex");
-const CONSOLE_VERSION = "1.8.0";
+const CONSOLE_VERSION = "1.9.0";
 const MAX_CONSOLE_BODY_BYTES = 256 * 1024;
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -257,6 +257,19 @@ async function callBackend(apiPathWithSearch, method = "GET", body = null, cfgSn
   const apiPath = u.pathname;
   const groupId = String(u.searchParams.get("groupId") || "default").trim() || "default";
 
+  if (apiPath === "/api/admin/templates" && method === "GET") {
+    return { ok: true, templates: await localStore.listTemplates() };
+  }
+  if (apiPath === "/api/admin/templates" && method === "POST") {
+    return { ok: true, template: await localStore.createTemplate(body || {}) };
+  }
+  const tplMatch = apiPath.match(/^\/api\/admin\/templates\/([^/]+)$/);
+  if (tplMatch && method === "PATCH") {
+    return { ok: true, template: await localStore.updateTemplate(decodeURIComponent(tplMatch[1]), body || {}) };
+  }
+  if (tplMatch && method === "DELETE") {
+    return await localStore.deleteTemplate(decodeURIComponent(tplMatch[1]));
+  }
   if (apiPath === "/api/admin/groups" && method === "GET") {
     return { ok: true, groups: await localStore.listGroups() };
   }
@@ -291,7 +304,76 @@ async function callBackend(apiPathWithSearch, method = "GET", body = null, cfgSn
   if (ackMatch && method === "POST") {
     return await localStore.acknowledgeAlert(decodeURIComponent(ackMatch[1]), groupId);
   }
+  if (apiPath === "/api/admin/alerts/unnotified" && method === "GET") {
+    return { ok: true, alerts: await localStore.getUnnotifiedAlerts() };
+  }
+  if (apiPath === "/api/admin/alerts/mark-notified" && method === "POST") {
+    await localStore.markAlertsQqNotified(Array.isArray(body?.ids) ? body.ids : []);
+    return { ok: true };
+  }
   throw new Error(`未知接口: ${method} ${apiPath}`);
+}
+
+/**
+ * 家庭组重命名时，若本机已安装侧边栏插件且存在匹配该组组长 Token 的档案，无损同步更新其 label
+ * 仅原子修改匹配档案的 label，绝不覆盖其他字段；失败或不存在时静默忽略，永不影响主接口返回。
+ */
+async function syncRenamedGroupToHostPlugin(groupId, newName, cfgSnapshot = null) {
+  if (process.env.FAMILY_LEDGER_SKIP_HOST_PLUGIN_SYNC === "1") return;
+  const cleanName = String(newName || "").trim().slice(0, 60);
+  if (!cleanName) return;
+
+  const pluginCfgPath = path.join(
+    os.homedir(),
+    ".gemini",
+    "config",
+    "plugins",
+    "agy-family-ledger",
+    "sidecars",
+    "ledger",
+    "config.json"
+  );
+  try {
+    if (!fs.existsSync(pluginCfgPath)) return;
+    const rawText = fs.readFileSync(pluginCfgPath, "utf8").replace(/^\uFEFF/, "");
+    const parsed = rawText.trim() ? JSON.parse(rawText) : null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+
+    const groupsRes = await callBackend("/api/admin/groups", "GET", null, cfgSnapshot);
+    const targetGroup = (groupsRes?.groups || []).find((g) => g.id === groupId);
+    const ownerToken = String(targetGroup?.ownerMemberToken || "").trim();
+    if (!ownerToken) return;
+
+    let changed = false;
+    if (Array.isArray(parsed.profiles)) {
+      for (const p of parsed.profiles) {
+        if (p && typeof p === "object" && String(p.memberToken || "").trim() === ownerToken) {
+          if (p.label !== cleanName) {
+            p.label = cleanName;
+            changed = true;
+          }
+        }
+      }
+    }
+    if (String(parsed.memberToken || "").trim() === ownerToken && typeof parsed.label === "string" && parsed.label !== cleanName) {
+      parsed.label = cleanName;
+      changed = true;
+    }
+    if (!changed) return;
+
+    const payload = JSON.stringify(parsed, null, 2);
+    const tmpFile = `${pluginCfgPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    try {
+      fs.writeFileSync(tmpFile, payload, "utf8");
+      fs.renameSync(tmpFile, pluginCfgPath);
+    } catch {
+      try {
+        fs.unlinkSync(tmpFile);
+      } catch {}
+    }
+  } catch {
+    // 非关键联动：静默忽略本机插件缺失或读取异常
+  }
 }
 
 function copyDirSync(src, dst, { includeConfig = false } = {}) {
@@ -366,11 +448,21 @@ async function buildMemberInviteInfo(memberId, serverPort, groupId = "default") 
   const ruleVersion = Math.max(1, Number(s.rule_version) || 1);
   const ledgerMode = s.ledger_mode === "prepaid" ? "prepaid" : "board_only";
   const gemFen = nonNegIntOrDefault(s.gemini_fen_per_weekly_pct, 100);
-  const p3Fen = nonNegIntOrDefault(s.third_party_fen_per_weekly_pct, 180);
+  const thirdPartyPricingMode =
+    String(s.third_party_pricing_mode || "").trim().toLowerCase() === "linked_gemini" ? "linked_gemini" : "flat";
+  const thirdPartyLinkedSubFenPerPct = nonNegIntOrDefault(s.third_party_linked_sub_fen_per_pct, 60);
+  const thirdPartyLinkedOverFenPerPct = nonNegIntOrDefault(s.third_party_linked_over_fen_per_pct, 120);
+  const p3Fen =
+    thirdPartyPricingMode === "linked_gemini"
+      ? thirdPartyLinkedOverFenPerPct
+      : nonNegIntOrDefault(s.third_party_fen_per_weekly_pct, 180);
   const poolReserveFloorPct = Number(s.pool_reserve_floor_pct) || 0;
   const memberWeeklyCapPct = Number(s.member_weekly_cap_pct) || 0;
   const applyCapToOwner = s.apply_cap_to_owner !== false;
   const restrict3pForMembers = Boolean(s.restrict_3p_for_members);
+  const ownerReclaimEnabled = Boolean(s.owner_reclaim_enabled);
+  const ownerReclaimHours = Number(s.owner_reclaim_hours) || 24;
+  const ownerReclaimThresholdPct = Number(s.owner_reclaim_threshold_pct) || 20;
   const usageRuleNote = String(s.usage_rule_note || "").trim();
   const accountIsolationMode =
     s.account_isolation_mode === "shared_owner_account" ? "shared_owner_account" : "per_member_lock";
@@ -388,11 +480,17 @@ async function buildMemberInviteInfo(memberId, serverPort, groupId = "default") 
     ruleVersion,
     ledgerMode,
     geminiFenPerWeeklyPct: gemFen,
+    thirdPartyPricingMode,
     thirdPartyFenPerWeeklyPct: p3Fen,
+    thirdPartyLinkedSubFenPerPct,
+    thirdPartyLinkedOverFenPerPct,
     poolReserveFloorPct,
     memberWeeklyCapPct,
     applyCapToOwner,
     restrict3pForMembers,
+    ownerReclaimEnabled,
+    ownerReclaimHours,
+    ownerReclaimThresholdPct,
     usageRuleNote,
     targetAccountHash,
     joinStage,
@@ -995,6 +1093,23 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, await localStore.getOwnerInspectedMemberView(token, targetMemberId));
     }
 
+    if (pathname === "/api/member/ack-alert" && method === "POST") {
+      const cfg = loadConsoleConfig();
+      if (cfg.mode === "cloud") {
+        return sendJson(res, { ok: false, error: "管理台已切换为云端同步模式，请改连云端地址" }, 409);
+      }
+      const token =
+        String(req.headers["x-member-token"] || "").trim() ||
+        String(req.headers.authorization || "").replace(/^Bearer\s+/i, "").trim() ||
+        String(body?.memberToken || "").trim();
+      if (!token) return sendJson(res, { ok: false, error: "请通过请求头提供成员凭证" }, 401);
+      const localStore = await getLocalStore();
+      const ackRes = await localStore.acknowledgeAlertByOwnerToken(token, body?.alertId || "");
+      const memberRow = await localStore.db.first("SELECT id FROM members WHERE member_token = ?", [token]);
+      const member = memberRow ? await localStore.getMemberSelfView(memberRow.id) : null;
+      return sendJson(res, { ok: true, ...ackRes, member });
+    }
+
     if (pathname === "/api/console-config" && method === "GET") {
       const cfg = loadConsoleConfig();
       const ownerLocal = inspectOwnerLocalPluginTarget(cfg, currentPort);
@@ -1044,7 +1159,20 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname.startsWith("/api/admin/")) {
-      return sendJson(res, await callBackend(`${pathname}${url.search}`, method, body));
+      const cfg = loadConsoleConfig();
+      const result = await callBackend(`${pathname}${url.search}`, method, body, cfg);
+      const groupRenameMatch = method === "PATCH" ? pathname.match(/^\/api\/admin\/groups\/([^/]+)$/) : null;
+      if (groupRenameMatch && body?.name !== undefined && result?.group?.name) {
+        await syncRenamedGroupToHostPlugin(
+          result.group.id || decodeURIComponent(groupRenameMatch[1]),
+          result.group.name,
+          cfg
+        );
+      } else if (method === "PATCH" && pathname === "/api/admin/settings" && body?.family_name !== undefined && result?.settings?.family_name) {
+        const gid = String(url.searchParams.get("groupId") || "default").trim() || "default";
+        await syncRenamedGroupToHostPlugin(gid, result.settings.family_name, cfg);
+      }
+      return sendJson(res, result);
     }
 
     if (method !== "GET" && method !== "HEAD") {
