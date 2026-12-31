@@ -348,65 +348,27 @@
     font-weight: 600;
   }
   .rebind-link-btn.is-owner-danger:hover { color: #942B1C; }
-  .cfg-profile-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    margin-bottom: 12px;
-    padding-bottom: 10px;
-    border-bottom: 1px dashed var(--border);
-  }
-  .cfg-profile-head {
-    font-size: 12px;
-    font-weight: 700;
-    color: var(--muted);
-  }
+  /* 将当前档案、切换与本机设置分层。 */
   .cfg-profile-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 7px 9px;
-    border-radius: 8px;
-    background: var(--paper);
-    border: 1px solid var(--border);
-    font-size: 12px;
+    display:flex; gap:10px; align-items:center; flex-wrap:wrap;
+    padding:12px 0; border-top:1px solid var(--border); font-size:12px;
   }
-  .cfg-profile-item.is-viewed {
-    border-color: var(--pine);
-    background: #F4FAF8;
-  }
-  .cfg-profile-info {
-    min-width: 0;
-    flex: 1;
-  }
-  .cfg-profile-name {
-    font-weight: 700;
-    color: var(--ink);
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    flex-wrap: wrap;
-  }
-  .cfg-profile-meta {
-    font-size: 11.5px;
-    color: var(--muted);
-    margin-top: 2px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .cfg-profile-ops {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    flex-shrink: 0;
-  }
-  .cfg-mini-btn {
-    padding: 2px 7px;
-    font-size: 11.5px;
-    border-radius: 6px;
-  }
+  .cfg-profile-item:first-child { border:0; padding-top:0; }
+  .cfg-profile-item.is-viewed .cfg-profile-name { color:var(--pine); }
+  .cfg-profile-info { flex:1 1 128px; min-width:0; overflow-wrap:anywhere; }
+  .cfg-profile-name { font-size:13px; font-weight:700; }
+  .cfg-profile-meta { color:var(--muted); margin-top:3px; }
+  .cfg-profile-ops { display:flex; align-items:center; gap:6px; }
+  button.cfg-mini-btn { padding:5px 8px; }
+  button.cfg-remove { background:transparent; border:0; color:var(--muted); }
+  button.cfg-remove:hover { color:var(--vermilion); background:var(--vermilion-soft); }
+  .cfg-feedback { color:var(--pine); font-size:12px; margin:8px 0; overflow-wrap:anywhere; }
+  .cfg-feedback:empty { display:none; }
+  #cfg-feedback:not(:empty) { margin-top:14px; }
+  .cfg-feedback.is-error { color:#993326; }
+  .cfg-confirm { padding:10px; background:var(--vermilion-soft); border-radius:6px; margin:0 0 12px; }
+  .cfg-confirm p { font-size:12px; margin:0 0 9px; color:#863425; overflow-wrap:anywhere; }
+  .cfg-confirm button { margin-right:5px; }
   .rebind-confirm-panel {
     margin-top: 6px;
     padding: 8px 9px;
@@ -601,10 +563,10 @@
     margin-bottom: 3px;
   }
   .invite-preview-tag {
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 700;
     padding: 0 6px;
-    border-radius: 99px;
+    border-radius: 5px;
     background: rgba(255, 253, 249, 0.9);
     border: 1px solid rgba(35, 31, 28, 0.1);
   }
@@ -1061,6 +1023,42 @@
   }
   .update-summary-badge.is-applied { color: var(--ok) !important; font-weight: 700 !important; }
 
+  .settings-fold { overflow-wrap:anywhere; }
+  .settings-fold summary { font-size:13px; gap:8px; }
+  .settings-fold > summary > :first-child { flex-shrink:0; }
+  .settings-fold summary > :last-child { margin-left:auto; color:var(--muted); font-size:12px; font-weight:400; text-align:right; }
+  .settings-fold summary::after {
+    content:""; width:6px; height:6px; margin:0 3px; flex-shrink:0;
+    border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg) translateY(-2px);
+  }
+  .settings-fold details { margin:0; padding:0; border-top:1px solid var(--border); }
+  .settings-fold .cfg-fold > summary { border:none; border-radius:0; padding:11px 0; background:transparent; font-weight:600; }
+  .settings-fold .cfg-fold[open] { padding-bottom:12px; }
+  .settings-fold[open] > summary::after, .cfg-fold[open] > summary::after { transform:rotate(225deg) translateY(-1px); }
+  .settings-fold summary:hover, .settings-fold details[open] > summary { color:var(--pine); }
+  .settings-fold :is(button,summary,a):focus-visible { outline:2px solid var(--pine); outline-offset:1px; }
+  .settings-fold .inline-link { font-size:12px; }
+  .settings-fold .details-body { padding:14px 14px 10px; }
+  .settings-fold button { height:auto; min-height:30px; box-shadow:none; }
+  .cfg-fold button.primary { background:var(--pine); border-color:var(--pine); }
+  .cfg-fold button.primary:hover:not(:disabled) { background:#23544E; }
+  #cfg-network:not([open]) { margin-bottom:-7px; }
+  #update-details[open] .update-summary-badge { display:none; }
+  .cfg-fold .hint-line { color:var(--ink-soft); }
+  .field input[data-private] { -webkit-text-security:disc; }
+  .update-box .cfg-fold { margin-top:10px; }
+  .update-box .cfg-fold > summary { padding:10px 0 0; font-size:12px; }
+  .update-box .cfg-fold[open] { padding-bottom:0; }
+  .settings-fold small { display:block; color:var(--muted); font-size:12px; }
+  .header .brand { overflow-wrap:anywhere; }
+  .alert-stack, .acct-guard-card { overflow-wrap:anywhere; }
+  @media (max-width:360px) {
+    .update-pill #update-pill-label { font-size:0; }
+    .update-pill #update-pill-label::after { content:"新版"; font-size:12px; }
+    .onboard-tabs .onboard-tab { white-space:normal; }
+    .settings-fold .details-body { padding-left:10px; padding-right:10px; }
+  }
+  @media (prefers-reduced-motion: reduce) { *, *::after, *::before { transition:none !important; animation:none !important; } }
   .update-meta-row {
     display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
     font-size: 12px; color: var(--muted); margin-bottom: 9px;
@@ -1072,15 +1070,13 @@
   .inline-link:hover { text-decoration: underline; }
   .check-row {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    background: var(--paper); border-radius: 8px; padding: 8px 10px;
-    margin-bottom: 10px; font-size: 12px; color: var(--ink-soft); cursor: pointer;
+    padding: 4px 0 10px; font-size:13px; cursor:pointer;
   }
   .check-row input[type="checkbox"] {
     width: 15px; height: 15px; accent-color: var(--pine); margin: 0; flex-shrink: 0; cursor: pointer;
   }
   .update-box {
-    background: var(--paper); border: 1px solid var(--border);
-    border-radius: 9px; padding: 10px 11px; margin-bottom: 10px;
+    border-block: 1px solid var(--border); padding: 12px 0; margin-bottom: 10px;
     font-size: 12px; color: var(--ink-soft); line-height: 1.55;
   }
   .update-box-title {
@@ -1090,17 +1086,17 @@
   .update-box-title.has-new { color: var(--pine); }
   .update-box-title.is-err { color: var(--vermilion); }
   .update-ignored-pill {
-    font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 4px;
+    font-size: 12px; font-weight: 600; padding: 1px 6px; border-radius: 4px;
     background: var(--amber-soft); color: #7C4B1F;
   }
   .update-notes {
-    background: var(--card); border: 1px solid var(--border); border-radius: 7px;
-    padding: 7px 9px; margin: 7px 0; max-height: 120px; overflow-y: auto;
+    background:var(--paper); border-radius:6px;
+    padding: 8px 10px; margin: 8px 0; max-height: 160px; overflow-y: auto;
     white-space: pre-wrap; word-break: break-word; font-size: 12px; color: var(--ink-soft);
     line-height: 1.5;
   }
   .update-upgrade-tip {
-    font-size: 11.5px; color: var(--muted); margin: 5px 0 8px;
+    font-size: 12px; color: var(--muted); margin: 5px 0 8px;
   }
   .update-box-actions {
     display: flex; gap: 7px; flex-wrap: wrap; align-items: center; margin-top: 7px;
@@ -1412,22 +1408,22 @@
     </div>
 
     <div id="onboard-pane-member">
-      <p class="onboard-lead">把组长发给你的那一行纯文本绑定码粘贴到下方，系统会先在本地预览模式与约定规则，确认无误再点击连接。</p>
+      <p class="onboard-lead">粘贴组长发来的绑定码，核对计费方式和使用约定，再连接看板。</p>
       <div class="field">
         <label for="inp-onboard-code">家庭组单行绑定码</label>
-        <input id="inp-onboard-code" placeholder="https://your-ledger.workers.dev#agf_xxxx..."/>
+        <input id="inp-onboard-code" autocomplete="off" spellcheck="false" placeholder="https://your-ledger.workers.dev#agf_xxxx..."/>
       </div>
       <div class="invite-preview-box" id="onboard-code-preview" hidden></div>
       <div class="proxy-fold">
-        <button type="button" class="proxy-fold-btn" id="btn-toggle-onboard-proxy" aria-expanded="false">直连超时？展开填写本地 HTTP 代理（选填）</button>
+        <button type="button" class="proxy-fold-btn" id="btn-toggle-onboard-proxy" aria-expanded="false">网络超时？设置代理</button>
         <div class="proxy-fold-body" id="onboard-proxy-wrap" hidden>
           <div class="field">
             <label for="inp-onboard-proxy">本地 HTTP 代理地址（选填）</label>
-            <input id="inp-onboard-proxy" placeholder="例如 http://127.0.0.1:7897，留空则直连"/>
+            <input id="inp-onboard-proxy" placeholder="例如 http://127.0.0.1:7897"/>
           </div>
         </div>
       </div>
-      <button type="button" class="primary" id="btn-bind-onboard">连接看板</button>
+      <button type="button" class="primary" id="btn-bind-onboard" disabled>连接看板</button>
     </div>
 
     <div id="onboard-pane-owner" hidden>
@@ -1460,25 +1456,26 @@
       <div class="owner-inline-divider">
         <div class="field">
           <label for="inp-owner-onboard-code">已有管理台生成的组长绑定码？可直接粘贴连接</label>
-          <input id="inp-owner-onboard-code" placeholder="https://your-ledger.workers.dev#agf_xxxx..."/>
+          <input id="inp-owner-onboard-code" autocomplete="off" spellcheck="false" placeholder="https://your-ledger.workers.dev#agf_xxxx..."/>
         </div>
         <div class="invite-preview-box" id="owner-code-preview" hidden></div>
         <div class="proxy-fold">
-          <button type="button" class="proxy-fold-btn" id="btn-toggle-owner-proxy" aria-expanded="false">直连超时？展开填写本地 HTTP 代理（选填）</button>
+          <button type="button" class="proxy-fold-btn" id="btn-toggle-owner-proxy" aria-expanded="false">网络超时？设置代理</button>
           <div class="proxy-fold-body" id="owner-proxy-wrap" hidden>
             <div class="field">
               <label for="inp-owner-onboard-proxy">本地 HTTP 代理地址（选填）</label>
-              <input id="inp-owner-onboard-proxy" placeholder="例如 http://127.0.0.1:7897，留空则直连"/>
+              <input id="inp-owner-onboard-proxy" placeholder="例如 http://127.0.0.1:7897"/>
             </div>
           </div>
         </div>
-        <button type="button" class="primary" id="btn-bind-owner-onboard">使用组长绑定码连接</button>
+        <button type="button" class="primary" id="btn-bind-owner-onboard" disabled>使用组长绑定码连接</button>
       </div>
     </div>
   </section>
 
   <!-- 全组共享剩余额度 -->
-  <section class="sheet" id="pools-card">
+  <div class="cfg-feedback" id="binding-feedback" role="status"></div>
+  <section class="sheet" id="pools-card" hidden>
     <div class="sheet-head">
       <span class="label">全组剩余额度</span>
       <span class="ident-badge" id="member-name-badge">未绑定</span>
@@ -1530,7 +1527,7 @@
   </section>
 
   <!-- 我的本周期用量（按当前周重置周期计算，重置后自动归零） -->
-  <section class="sheet" id="my-usage-card">
+  <section class="sheet" id="my-usage-card" hidden>
     <div class="sheet-head">
       <span class="label" id="my-usage-label">我本周期的用量</span>
       <button type="button" class="sync-status-pill is-idle" id="btn-queue-detail" aria-expanded="false" aria-controls="sync-queue-drawer" title="点击查看本地记录同步状态与明细">
@@ -1598,62 +1595,70 @@
     <div class="details-body" id="rule-log-list"></div>
   </details>
 
-  <!-- 连接设置（日常收起） -->
-  <details id="cfg-details">
-    <summary>
-      <span>连接与多家庭组配置</span>
-      <span style="color:var(--muted);font-weight:400;" id="cfg-status">未连接</span>
-    </summary>
+  <details id="cfg-details" class="settings-fold" hidden>
+    <summary><span>家庭组与连接</span><span id="cfg-status">未连接</span></summary>
     <div class="details-body">
-      <div class="cfg-profile-list" id="cfg-profile-list" hidden></div>
-      <div class="field">
-        <label for="inp-add-profile">添加新家庭组绑定码（多组共存，按登录号自动切换）</label>
-        <input id="inp-add-profile" placeholder="粘贴另一个家庭组的单行绑定码…"/>
+      <div id="cfg-profile-list" hidden></div>
+      <div class="cfg-confirm" id="cfg-confirm" hidden>
+        <p id="cfg-confirm-message"></p>
+        <button type="button" class="danger-soft" id="cfg-confirm-remove">确认移除</button>
+        <button type="button" id="cfg-cancel-remove">取消</button>
       </div>
-      <div style="margin-bottom:12px;">
-        <button type="button" id="btn-add-profile" style="width:100%;">添加并切入该家庭组</button>
-      </div>
-      <div class="field">
-        <label for="inp-invite">更换当前组单行绑定码</label>
-        <input id="inp-invite" placeholder="https://agy-family-ledger.xxxx.workers.dev#agf_xxxx..."/>
-      </div>
-      <div class="field">
-        <label for="inp-proxy">HTTP 代理地址（选填，直连超时时填写）</label>
-        <input id="inp-proxy" placeholder="例如 http://127.0.0.1:7897，留空则直连"/>
-      </div>
-      <div style="display:flex;gap:8px;">
-        <button class="primary" id="btn-save-invite" style="flex:1;">保存并同步</button>
-        <button class="danger-soft" id="btn-unbind-cfg">断开</button>
-      </div>
+      <details id="cfg-add" class="cfg-fold" name="connection-task">
+        <summary>添加家庭组</summary>
+        <div class="field">
+          <label for="inp-add-profile">新家庭组绑定码，保留现有绑定</label>
+          <input id="inp-add-profile" autocomplete="off" spellcheck="false" placeholder="粘贴组长发来的单行绑定码"/>
+        </div>
+        <div class="invite-preview-box" id="add-code-preview" hidden></div>
+        <button type="button" id="btn-add-profile" class="primary" disabled>添加并查看</button>
+      </details>
+      <details id="cfg-replace" class="cfg-fold" name="connection-task">
+        <summary>更换当前绑定码</summary>
+        <div class="field">
+          <label for="inp-invite" id="cfg-binding-label">当前家庭组的新绑定码</label>
+          <input id="inp-invite" autocomplete="off" spellcheck="false" placeholder="粘贴新的单行绑定码"/>
+        </div>
+        <div class="invite-preview-box" id="replace-code-preview" hidden></div>
+        <p class="hint-line">更换前请先同步暂存记录。加入其他组请用「添加家庭组」。</p>
+        <button type="button" class="primary" id="btn-save-invite" disabled>更换绑定并同步</button>
+      </details>
+      <details id="cfg-network" class="cfg-fold" name="connection-task">
+        <summary>网络代理<span id="cfg-proxy-status"></span></summary>
+        <div class="field">
+          <label for="inp-proxy">本机所有家庭组和插件更新共用的 HTTP 代理</label>
+          <input id="inp-proxy" autocomplete="off" spellcheck="false" placeholder="例如 http://127.0.0.1:7897"/>
+        </div>
+        <p class="hint-line">留空时使用系统环境变量，未设置时直连。</p>
+        <button type="button" id="btn-save-proxy" class="primary" disabled>保存代理并同步</button>
+      </details>
+      <div class="cfg-feedback" id="cfg-feedback" role="status"></div>
+      <button type="button" class="cfg-remove cfg-mini-btn" id="btn-unbind-cfg" hidden>断开当前连接</button>
     </div>
   </details>
   <div class="inspect-readonly-cfg" id="inspect-readonly-cfg" hidden>当前处于组员视角预览，如需修改本机连接配置请先切回组长本人视角。</div>
 
   <!-- 版本与 GitHub 更新检查（日常收起，发现新版本时高亮提示） -->
-  <details id="update-details">
-    <summary>
-      <span>版本与更新</span>
-      <span class="update-summary-badge" style="color:var(--muted);font-weight:400;" id="update-summary-badge">v--</span>
-    </summary>
+  <details id="update-details" class="settings-fold">
+    <summary><span>版本与更新</span><span class="update-summary-badge" id="update-summary-badge">v--</span></summary>
     <div class="details-body">
       <div class="update-meta-row">
-        <span>当前版本：<strong id="update-cur-ver">v--</strong></span>
-        <a class="inline-link" id="update-releases-link" href="https://github.com/Curelove/agy-family-ledger/releases" target="_blank" rel="noopener">GitHub Releases ↗</a>
+        <span>当前版本 <strong id="update-cur-ver">v--</strong></span>
+        <button type="button" id="btn-check-update">立即检查更新</button>
       </div>
+      <div class="update-box" id="update-status-box" role="status"></div>
+      <div class="cfg-feedback" id="update-feedback" role="status"></div>
       <label class="check-row" for="chk-auto-update">
-        <span>启动时静默检查 GitHub 更新（6 小时缓存）</span>
+        <span>启动时自动检查更新<small>仅提醒，不会自动安装。</small></span>
         <input type="checkbox" id="chk-auto-update" checked/>
       </label>
-      <div class="update-box" id="update-status-box">
-        <div>点击下方按钮即可从 GitHub Releases 检查最新版本。</div>
-      </div>
-      <button class="primary" id="btn-check-update">立即检查更新</button>
+      <a class="inline-link" id="update-releases-link" href="https://github.com/Curelove/agy-family-ledger/releases" target="_blank" rel="noopener">GitHub 发布记录 ↗</a>
     </div>
   </details>
 
   <div class="privacy-note">
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
-    <span>数据说明：插件仅上报本地对话步骤的纯数字 Token 计数、模型名、时间戳、不可逆账号短指纹与官方剩余配额百分比；明文邮箱仅在内存完成哈希与脱敏，绝不落盘或上传，也不读取任何代码、对话正文、思考过程或本机进程。</span>
+    <span>插件不读取对话正文、代码或思考过程，不上传明文邮箱。同步内容包括用量计数、模型、时间、账号指纹、订阅档位和剩余额度。</span>
   </div>
 </div>
 
@@ -1667,6 +1672,9 @@ const OWNER_INSPECT_LOCK_TITLE = "组长只读预览中，此操作需由组员�
 const OWNER_INSPECT_UPDATE_LOCK_TITLE = "组长只读预览中，请先切回组长本人视角再更新插件";
 let latestStateCache = null;
 let latestUpdateInfo = null;
+let updateCheckSeq = 0;
+let savingUpdatePreference = false;
+let updateMarkupKey = "";
 let sessionDismissedUpdateVer = "";
 let sessionDismissedAppliedVer = "";
 let startupUpdateChecked = false;
@@ -1730,7 +1738,7 @@ function compareSemverClient(a, b) {
 
 function renderUpdateUi(state) {
   const meta = state?.pluginMeta || {};
-  const curVer = String(meta.version || state?.clientVersion || "1.10.0");
+  const curVer = String(meta.version || state?.clientVersion || "1.10.1");
   const fallbackReleasesUrl = sanitizeGithubUpdateUrl(meta.releasesUrl, DEFAULT_RELEASES_URL);
   const autoCheck = state?.config?.autoCheckUpdates !== false;
   const isOwnerInspecting = Boolean(state?.configured && state?.ownerInspect?.active);
@@ -1738,7 +1746,7 @@ function renderUpdateUi(state) {
   if (state?.update && typeof state.update === "object") {
     const prevAt = Number(latestUpdateInfo?.checkedAt || 0);
     const nextAt = Number(state.update.checkedAt || 0);
-    if (!latestUpdateInfo || nextAt >= prevAt || state.update.ignoredVersion !== latestUpdateInfo.ignoredVersion) {
+    if (!latestUpdateInfo || nextAt > prevAt || (nextAt === prevAt && state.update.ignoredVersion !== latestUpdateInfo.ignoredVersion)) {
       latestUpdateInfo = state.update;
     }
   }
@@ -1764,14 +1772,18 @@ function renderUpdateUi(state) {
 
   $("update-cur-ver").textContent = "v" + curVer;
   $("update-releases-link").href = sanitizeGithubUpdateUrl(upd?.releasesUrl, fallbackReleasesUrl);
-  $("chk-auto-update").checked = autoCheck;
+  if (!savingUpdatePreference) $("chk-auto-update").checked = autoCheck;
+  $("chk-auto-update").disabled = savingUpdatePreference || isOwnerInspecting || isApplying;
+  $("chk-auto-update").title = isOwnerInspecting ? OWNER_INSPECT_UPDATE_LOCK_TITLE : "";
+  $("btn-check-update").disabled = isApplying || isApplied || savingUpdatePreference || $("btn-check-update").hasAttribute("aria-busy");
+  $("btn-check-update").hidden = isApplied;
 
   const shouldNotify = Boolean(!isApplied && upd && upd.ok && upd.shouldNotify && upd.latestVersion);
   const updateAvail = Boolean(!isApplied && upd && upd.ok && upd.updateAvailable && upd.latestVersion);
   const relUrl = sanitizeGithubUpdateUrl(upd?.releaseUrl || upd?.releasesUrl, fallbackReleasesUrl);
-  const targetVer = String(upd?.latestVersion || updateApplyState.targetVersion || "");
+  const targetVer = String(updateApplyState.targetVersion || upd?.latestVersion || "");
 
-  $("btn-update-pill").hidden = !shouldNotify;
+  $("btn-update-pill").hidden = !shouldNotify || $("update-details").open;
   if (shouldNotify) {
     $("update-pill-label").textContent = "新版 v" + upd.latestVersion;
   }
@@ -1793,9 +1805,14 @@ function renderUpdateUi(state) {
   const alertSnippet = $("update-alert-snippet");
   const alertActions = $("update-alert-actions");
   const alertCloseBtn = $("btn-update-alert-later-x");
-  const lockAttr = isOwnerInspecting ? ' disabled title="' + esc(OWNER_INSPECT_UPDATE_LOCK_TITLE) + '"' : "";
+  const lockAttr = isOwnerInspecting ? ' disabled title="' + esc(OWNER_INSPECT_UPDATE_LOCK_TITLE) + '"' : savingUpdatePreference ? " disabled" : "";
+  // 定时心跳不应关闭已展开的手动下载区，或打断键盘操作。
+  const key = JSON.stringify([curVer, upd, applyPhase, appliedVer, updateApplyState.error, lockAttr,
+    $("update-details").open, sessionDismissedUpdateVer, sessionDismissedAppliedVer, fallbackReleasesUrl]);
+  if (key === updateMarkupKey) return;
+  updateMarkupKey = key;
 
-  if (isApplied && appliedVer !== sessionDismissedAppliedVer) {
+  if (isApplied && appliedVer !== sessionDismissedAppliedVer && !$("update-details").open) {
     alertCard.hidden = false;
     alertCard.className = "update-alert-card is-applied";
     alertTitle.innerHTML =
@@ -1813,7 +1830,7 @@ function renderUpdateUi(state) {
       alertCard.className = "update-alert-card";
       alertTitle.innerHTML =
         '<span class="update-pill-dot"></span><span>正在安全更新</span><span class="update-ver-tag">v' + esc(targetVer) + "</span>";
-      alertSnippet.textContent = "正在下载官方构建包并校验 SHA-256 签名，自动备份原有插件并保留绑定配置，请勿关闭窗口…";
+      alertSnippet.textContent = "正在下载官方构建包并校验 SHA-256 校验值，自动备份原有插件并保留绑定配置，请勿关闭窗口…";
       alertActions.hidden = false;
       alertActions.innerHTML =
         '<button type="button" class="primary" disabled>正在下载并校验 SHA-256…</button>';
@@ -1822,7 +1839,7 @@ function renderUpdateUi(state) {
       alertCard.className = "update-alert-card is-err";
       alertTitle.innerHTML =
         '<span class="alert-callout-ico" style="color:var(--vermilion);">' + ALERT_ICONS.octagon + "</span>" +
-        "<span>一键更新未完成（原插件完好未变）</span>" +
+        "<span>一键更新未完成</span>" +
         '<span class="update-ver-tag">v' + esc(targetVer) + "</span>";
       alertSnippet.textContent = updateApplyState.error || "更新未能完成，原插件文件与绑定配置均保持原样。";
       alertActions.hidden = false;
@@ -1844,12 +1861,12 @@ function renderUpdateUi(state) {
         '<span class="update-pill-dot"></span><span>发现新版本</span><span class="update-ver-tag">v' + esc(upd.latestVersion) + "</span>";
       const rawSnippet = String(upd.bodySnippet || "").replace(/\s+/g, " ").trim().slice(0, 140);
       alertSnippet.textContent =
-        rawSnippet || "当前 v" + curVer + " → 最新 v" + upd.latestVersion + "，将校验官方 SHA-256 签名并完整保留绑定配置。";
+        rawSnippet || "当前 v" + curVer + " → 最新 v" + upd.latestVersion + "，将校验官方 SHA-256 校验值并完整保留绑定配置。";
       alertActions.hidden = false;
       alertActions.innerHTML =
         '<button type="button" class="primary" data-upd-action="apply" data-upd-ver="' + esc(upd.latestVersion) + '"' + lockAttr + ">一键安全更新至 v" + esc(upd.latestVersion) + "</button>" +
         '<button type="button" data-upd-action="view">详情</button>' +
-        '<button type="button" data-upd-action="ignore" data-upd-ver="' + esc(upd.latestVersion) + '">忽略此版本</button>';
+        '<button type="button" data-upd-action="ignore" data-upd-ver="' + esc(upd.latestVersion) + '"' + lockAttr + ">忽略此版本</button>";
       alertCloseBtn.hidden = false;
     }
   }
@@ -1868,7 +1885,7 @@ function renderUpdateUi(state) {
   }
 
   if (!upd) {
-    box.innerHTML = "<div>点击下方按钮即可从 GitHub Releases 检查最新版本。</div>";
+    box.innerHTML = "<div>尚未检查更新。</div>";
     return;
   }
 
@@ -1876,7 +1893,7 @@ function renderUpdateUi(state) {
   if (!upd.ok) {
     box.innerHTML =
       '<div class="update-box-title is-err">检查更新暂未连通</div>' +
-      "<div>" + esc(upd.error || "更新检查暂不可用") + "</div>" +
+      "<div>" + esc(String(upd.error || "请稍后重试。").replace("「连接配置」", "「家庭组与连接 → 网络代理」")) + "</div>" +
       '<div class="update-box-actions">' +
       '<a class="btn-link-soft" href="' + esc(relUrl) + '" target="_blank" rel="noopener">打开 Releases 页 ↗</a>' +
       '<button type="button" data-copy-url="' + esc(relUrl) + '">复制链接</button>' +
@@ -1895,18 +1912,18 @@ function renderUpdateUi(state) {
       ? '<div class="update-notes">' + esc(upd.bodySnippet) + "</div>"
       : "";
     const zipBtn = safeZipUrl
-      ? '<a class="btn-link-soft" href="' + esc(safeZipUrl) + '" target="_blank" rel="noopener">直接下载 ZIP</a>'
+      ? '<a class="btn-link-soft" href="' + esc(safeZipUrl) + '" target="_blank" rel="noopener">下载 ZIP ↗</a>'
       : "";
     const ignoreBtn = upd.isIgnored
-      ? '<button type="button" data-upd-action="unignore">取消忽略</button>'
-      : '<button type="button" data-upd-action="ignore" data-upd-ver="' + esc(upd.latestVersion) + '">忽略此版本</button>';
+      ? '<button type="button" data-upd-action="unignore"' + lockAttr + ">取消忽略</button>"
+      : '<button type="button" data-upd-action="ignore" data-upd-ver="' + esc(upd.latestVersion) + '"' + lockAttr + ">忽略此版本</button>";
 
     if (isApplying) {
       box.innerHTML =
         '<div class="update-box-title has-new">正在更新至 v' + esc(upd.latestVersion) + "</div>" +
         '<div class="update-apply-banner is-loading">' +
         ALERT_ICONS.clock +
-        "<div>正在下载官方构建包并校验 SHA-256 签名，自动备份原有插件并完整保留绑定配置，请稍候…</div>" +
+        "<div>正在下载官方构建包并校验 SHA-256 校验值，自动备份原有插件并完整保留绑定配置，请稍候…</div>" +
         "</div>" +
         '<div class="update-box-actions">' +
         '<button type="button" class="update-btn-apply" disabled>正在下载并校验 SHA-256…</button>' +
@@ -1919,7 +1936,7 @@ function renderUpdateUi(state) {
         '<div class="update-box-title is-err">更新至 v' + esc(upd.latestVersion) + " 失败</div>" +
         '<div class="update-apply-banner is-err">' +
         ALERT_ICONS.octagon +
-        "<div>" + esc(updateApplyState.error || "更新失败") + "（原插件与绑定配置完好未变）</div>" +
+        "<div>" + esc(updateApplyState.error || "更新失败") + "</div>" +
         "</div>" +
         '<div class="update-box-actions">' +
         '<button type="button" class="update-btn-apply" data-upd-action="apply" data-upd-ver="' + esc(upd.latestVersion) + '"' + lockAttr + ">重试一键更新</button>" +
@@ -1930,16 +1947,17 @@ function renderUpdateUi(state) {
 
     box.innerHTML =
       '<div class="update-box-title has-new">发现新版本 v' + esc(upd.latestVersion) + ignoredTag + "</div>" +
-      '<div style="color:var(--muted);">当前 v' + esc(curVer) + (dateStr ? " · 发布于 " + esc(dateStr) : "") + srcNote + "</div>" +
+      (dateStr ? '<div style="color:var(--muted);">发布于 ' + esc(dateStr) + "</div>" : "") +
       notesHtml +
-      '<div class="update-upgrade-tip">点击一键更新将先校验官方 SHA-256 签名并自动备份原插件，绑定配置与账号锁完整保留；若中途异常自动回滚。</div>' +
+      '<div class="update-upgrade-tip">更新前校验 SHA-256 并备份插件，保留绑定和账号锁。</div>' +
       '<div class="update-box-actions">' +
       '<button type="button" class="update-btn-apply" data-upd-action="apply" data-upd-ver="' + esc(upd.latestVersion) + '"' + lockAttr + ">一键安全更新至 v" + esc(upd.latestVersion) + "</button>" +
-      '<a class="btn-link-soft" href="' + esc(relUrl) + '" target="_blank" rel="noopener">手动下载页 ↗</a>' +
+      ignoreBtn +
+      '</div><details class="cfg-fold"><summary>手动安装</summary><div class="update-box-actions">' +
+      '<a class="btn-link-soft" href="' + esc(relUrl) + '" target="_blank" rel="noopener">下载页 ↗</a>' +
       zipBtn +
       '<button type="button" data-copy-url="' + esc(relUrl) + '">复制链接</button>' +
-      ignoreBtn +
-      "</div>";
+      "</div></details>";
     return;
   }
 
@@ -1948,7 +1966,7 @@ function renderUpdateUi(state) {
     ? (dateStr ? "最新 Release 发布于 " + esc(dateStr) : "与 GitHub 最新版本一致")
     : "GitHub 最新 Release 为 v" + esc(upd.latestVersion) + (dateStr ? " · " + esc(dateStr) : "");
   box.innerHTML =
-    '<div class="update-box-title">已是最新版本 v' + esc(curVer) + "</div>" +
+    '<div class="update-box-title">' + (sameTag ? "已是最新版本" : "暂无可用更新") + "</div>" +
     '<div style="color:var(--muted);">' + subInfo + srcNote + "</div>" +
     '<div class="update-box-actions">' +
     '<a class="btn-link-soft" href="' + esc(relUrl) + '" target="_blank" rel="noopener">查看更新日志 ↗</a>' +
@@ -2136,6 +2154,83 @@ function formatQuotaSourceLabel(qs, hasPools) {
 }
 
 let profileSwitchBusy = false;
+let configBusy = false;
+let proxyEdited = false;
+let removeProfileId = "";
+let editingProfileId = "";
+let lastProfileRows = "";
+const inviteDrafts = new Map(); // 仅内存，切组时不得把上个组的绑定码带到当前组。
+const inviteForms = [
+  ["inp-onboard-code", "onboard-code-preview", "btn-bind-onboard"],
+  ["inp-owner-onboard-code", "owner-code-preview", "btn-bind-owner-onboard"],
+  ["inp-add-profile", "add-code-preview", "btn-add-profile"],
+  ["inp-invite", "replace-code-preview", "btn-save-invite"],
+];
+
+function feedback(id, text = "", isError = false) {
+  const el = $(id);
+  el.classList.toggle("is-error", isError);
+  el.textContent = text;
+}
+
+function refreshConfigActions() {
+  const locked = configBusy || profileSwitchBusy || ownerInspectBusy || latestStateCache?.ownerInspect?.active;
+  for (const [field, , action] of inviteForms) {
+    $(field).readOnly = configBusy;
+    $(action).disabled = Boolean(locked || !$(field).value.trim());
+  }
+  for (const field of ["inp-proxy", "inp-onboard-proxy", "inp-owner-onboard-proxy"]) {
+    $(field).readOnly = configBusy;
+  }
+  $("btn-save-proxy").disabled = Boolean(locked || !proxyEdited);
+  $("cfg-confirm-remove").disabled = Boolean(locked);
+  $("cfg-cancel-remove").disabled = configBusy;
+  $("btn-unbind-cfg").disabled = Boolean(locked);
+  for (const b of $("cfg-profile-list").querySelectorAll("button")) b.disabled = Boolean(locked);
+}
+
+function cancelRemoval() {
+  removeProfileId = "";
+  $("cfg-confirm").hidden = true;
+}
+
+function renderConfig(state, isOwnerInspecting) {
+  const profiles = state.multiGroup?.profiles || [];
+  const viewed = profiles.find(p => p.isViewed);
+  const id = state.multiGroup?.viewedProfileId || viewed?.profileId || "";
+  $("cfg-details").hidden = !state.configured || isOwnerInspecting;
+  if (!state.configured || isOwnerInspecting) $("cfg-details").open = false;
+  if (id !== editingProfileId || isOwnerInspecting || !state.configured) {
+    if (id !== editingProfileId) feedback("binding-feedback");
+    if (isOwnerInspecting) feedback("update-feedback");
+    cancelRemoval();
+    $("cfg-replace").open = false;
+    feedback("cfg-feedback");
+    editingProfileId = id;
+    for (const oldId of inviteDrafts.keys()) {
+      if (!profiles.some(p => p.profileId === oldId)) inviteDrafts.delete(oldId);
+    }
+    $("inp-invite").value = inviteDrafts.get(id) || "";
+    renderInviteCodePreview($("inp-invite").value, $("replace-code-preview"));
+  }
+  if (removeProfileId && !profiles.some(p => p.profileId === removeProfileId)) cancelRemoval();
+  $("cfg-binding-label").textContent = (viewed?.label || "当前家庭组") + " 的新绑定码";
+  $("cfg-status").textContent = profiles.length > 1 ? profiles.length + " 个档案"
+    : !state.configured ? "未连接" : state.accountBlocked ? "连接受限" : state.lastError ? "同步失败"
+    : viewed ? fmtProfileStateTag(viewed) : "已绑定";
+  $("cfg-proxy-status").textContent = proxyEdited ? "未保存" : state.config?.proxyUrl ? "已设置" : "默认";
+  if (!proxyEdited && document.activeElement !== $("inp-proxy")) $("inp-proxy").value = state.config?.proxyUrl || "";
+  refreshConfigActions();
+}
+
+function openAddGroup() {
+  if (latestStateCache?.ownerInspect?.active || !latestStateCache?.configured) return;
+  $("cfg-details").open = true;
+  $("cfg-add").open = true;
+  $("inp-add-profile").focus();
+  $("cfg-add").scrollIntoView({ block: "nearest" });
+}
+
 
 function parseInviteCodePreview(raw) {
   const s = String(raw || "").trim();
@@ -2166,9 +2261,9 @@ function parseInviteCodePreview(raw) {
   }
   const params = new URLSearchParams(ampIdx >= 0 ? fragPart.slice(ampIdx + 1) : "");
   const rawMode = String(params.get("m") ?? params.get("mode") ?? "").trim().toLowerCase();
-  const mode = rawMode === "prepaid" ? "prepaid" : "board_only";
+  const mode = rawMode === "prepaid" ? "prepaid" : rawMode === "board" || rawMode === "board_only" ? "board_only" : "";
   const rvRaw = Number(params.get("v") ?? params.get("rv"));
-  const ruleVersion = Number.isFinite(rvRaw) && rvRaw >= 1 ? Math.floor(rvRaw) : 1;
+  const ruleVersion = Number.isFinite(rvRaw) && rvRaw >= 1 ? Math.round(rvRaw) : null;
   const parseNonNeg = (key, defVal) => {
     const v = params.get(key);
     if (v == null || v === "") return defVal;
@@ -2193,7 +2288,9 @@ function parseInviteCodePreview(raw) {
   const pendingJoin = params.get("js") === "pending" || params.get("js") === "pending_join";
 
   const details = [];
-  if (mode === "prepaid") {
+  if (!mode || !ruleVersion) {
+    details.push("绑定码没有完整的计费信息，请向组长核对单价和使用约定。");
+  } else if (mode === "prepaid") {
     if (isWeighted) {
       details.push("加权点数计费（Gemini ¥" + (gu / 100).toFixed(2) + " / 3P ¥" + (pu / 100).toFixed(2) + "）");
     } else if (isLinked3p) {
@@ -2215,7 +2312,7 @@ function parseInviteCodePreview(raw) {
     valid: true,
     hostLabel,
     mode,
-    modeLabel: mode === "prepaid" ? "按量记账模式" : "纯看板模式",
+    modeLabel: !mode || !ruleVersion ? "规则待核对" : mode === "prepaid" ? "按量预存" : "只看用量",
     ruleVersion,
     pendingJoin,
     detailText: details.join(" · "),
@@ -2238,16 +2335,15 @@ function renderInviteCodePreview(raw, boxEl) {
   }
   boxEl.className = "invite-preview-box" + (info.pendingJoin ? " is-pending" : "");
   const pendingHtml = info.pendingJoin
-    ? '<div class="invite-preview-pending-note">待入组验身模式：拉入 Google 家庭组前你的个人消耗绝不计入本组</div>'
+    ? '<div class="invite-preview-pending-note">待入组时不记账，确认入组后自动起算。</div>'
     : "";
   boxEl.innerHTML =
     '<div class="invite-preview-head">' +
-    "<span>已本地识别绑定码</span>" +
     '<span class="invite-preview-tag">' + esc(info.modeLabel) + "</span>" +
-    '<span class="invite-preview-tag">规则 v' + Number(info.ruleVersion) + "</span>" +
+    (info.ruleVersion ? '<span class="invite-preview-tag">规则 v' + Number(info.ruleVersion) + "</span>" : "") +
     (info.pendingJoin ? '<span class="invite-preview-tag">待入组</span>' : "") +
     "</div>" +
-    '<div>目标服务：' + esc(info.hostLabel) + " · " + esc(info.detailText) + "</div>" +
+    '<div>' + esc(info.hostLabel) + "</div><div>" + esc(info.detailText) + "</div>" +
     pendingHtml;
 }
 
@@ -2316,7 +2412,7 @@ function renderOwnerInspectUi(state) {
 
   if (oi.active) {
     const diag = oi.diagnostics || {};
-    const curVer = String(state?.pluginMeta?.version || state?.clientVersion || "1.10.0");
+    const curVer = String(state?.pluginMeta?.version || state?.clientVersion || "1.10.1");
     const mVer = String(diag.lastClientVersion || "").trim();
     const isOutdated = Boolean(mVer && compareSemverClient(mVer, curVer) < 0);
     const verHtml = mVer
@@ -2354,38 +2450,31 @@ function renderCfgProfileList(state) {
   if (profiles.length === 0) {
     listEl.hidden = true;
     listEl.innerHTML = "";
+    lastProfileRows = "";
     return;
   }
   listEl.hidden = false;
-  const rows = profiles
-    .map((p) => {
-      const roleTxt = p.role === "owner" ? "组长" : p.role === "co_owner" ? "组长小号" : p.role === "member" ? "组员" : "";
-      const acctDesc =
-        p.boundAccountMasked ||
-        (p.targetAccountHash ? "指纹 #" + p.targetAccountHash.slice(0, 8) + "…" : "尚未锁号");
-      const stTxt = fmtProfileStateTag(p);
-      const switchBtn = p.isViewed
-        ? ""
-        : '<button type="button" class="cfg-mini-btn" data-cfg-select-profile="' + esc(p.profileId) + '">切看</button>';
-      const rmBtn =
-        '<button type="button" class="cfg-mini-btn danger-soft" data-cfg-remove-profile="' + esc(p.profileId) + '">移除</button>';
-      return (
-        '<div class="cfg-profile-item' + (p.isViewed ? " is-viewed" : "") + '">' +
-        '<div class="cfg-profile-info">' +
-        '<div class="cfg-profile-name">' +
-        '<span class="dot' + (p.isActiveCollector && !p.manualPaused ? " ok" : "") + '"></span>' +
-        "<span>" + esc(p.label || "家庭组") + "</span>" +
-        (roleTxt ? '<span class="peer-tag">' + roleTxt + "</span>" : "") +
-        '<span class="peer-tag">' + esc(stTxt) + "</span>" +
-        "</div>" +
-        '<div class="cfg-profile-meta" title="' + esc(acctDesc) + '">绑定账号：' + esc(acctDesc) + "</div>" +
-        "</div>" +
-        '<div class="cfg-profile-ops">' + switchBtn + rmBtn + "</div>" +
-        "</div>"
-      );
-    })
-    .join("");
-  listEl.innerHTML = '<div class="cfg-profile-head">已接入家庭组档案（' + profiles.length + "）</div>" + rows;
+  const rows = profiles.map((p) => {
+    const role = p.role === "owner" ? "组长" : p.role === "co_owner" ? "组长小号" : p.role === "member" ? "组员" : "";
+    const account = p.boundAccountMasked || (p.targetAccountHash ? "已指定账号" : "未锁定账号");
+    const label = p.label || "家庭组";
+    const info = [p.isViewed ? "当前查看" : "", role, fmtProfileStateTag(p)].filter(Boolean).join(" · ");
+    const switchBtn = p.isViewed ? "" :
+      '<button type="button" class="cfg-mini-btn" data-cfg-select-profile="' + esc(p.profileId) + '">查看</button>';
+    return (
+      '<div class="cfg-profile-item' + (p.isViewed ? " is-viewed" : "") + '">' +
+      '<div class="cfg-profile-info">' +
+      '<div class="cfg-profile-name">' + esc(label) + "</div>" +
+      '<div class="cfg-profile-meta">' + esc(info) + "<br>" + esc(account) + "</div></div>" +
+      '<div class="cfg-profile-ops">' + switchBtn +
+      '<button type="button" class="cfg-mini-btn cfg-remove" data-cfg-remove-profile="' + esc(p.profileId) +
+      '" aria-label="移除 ' + esc(label) + '">移除</button></div></div>'
+    );
+  }).join("");
+  if (lastProfileRows !== rows) {
+    listEl.innerHTML = rows;
+    lastProfileRows = rows;
+  }
 }
 
 function renderMultiGroupUi(state) {
@@ -2400,6 +2489,8 @@ function renderMultiGroupUi(state) {
     !state?.ownerInspect?.active;
 
   renderCfgProfileList(state);
+  refreshConfigActions();
+  $("btn-unbind-cfg").hidden = profiles.length > 0;
 
   if (profiles.length <= 1) {
     if (isOwnerSingle) {
@@ -2421,11 +2512,9 @@ function renderMultiGroupUi(state) {
     otherAlertBar.hidden = true;
     otherAlertBar.innerHTML = "";
     bystanderBar.hidden = true;
-    $("btn-unbind-cfg").textContent = "断开";
     return;
   }
 
-  $("btn-unbind-cfg").textContent = "移除当前组";
   rail.hidden = false;
   rail.innerHTML =
     profiles
@@ -2529,14 +2618,13 @@ function renderAccountGuardUi(state) {
     card.hidden = false;
     card.className = "acct-guard-card is-pending-join";
     $("acct-card-ico").innerHTML = GUARD_ICONS.clock;
-    $("acct-card-title").textContent = "待入组验身中（个人消耗不计入本组）";
+    $("acct-card-title").textContent = "等待确认入组";
     $("acct-card-badge").textContent = "待入组";
 
     const curMasked = ag.currentAccountMasked || ag.boundAccountMasked || "当前账号";
     const tierLabel = fmtTierLabel(ag.currentAccountTier || ag.joinProbe?.latestTier || "");
-    const probeNote = tierLabel ? "当前检测到档位 " + tierLabel + "，" : "";
     $("acct-card-body").textContent =
-      "已为 " + curMasked + " 开启预装待命：" + probeNote + "拉入 Google 家庭组前你的个人消耗与配额均不会计入本组账本。入组后插件会自动识别并从入组那一刻起算。";
+      curMasked + (tierLabel ? " · " + tierLabel : "") + "。待入组时不记账。加入 Google 家庭组后，等插件自动确认或点击「立即检测入组」，确认后再开始使用。";
     const actionsEl = $("acct-card-actions");
     actionsEl.hidden = false;
     actionsEl.innerHTML = '<button type="button" class="amber-btn" id="btn-check-join-now"' + roAttr + ">立即检测入组</button>";
@@ -2635,7 +2723,7 @@ function renderAccountGuardUi(state) {
     card.hidden = false;
     card.className = "acct-guard-card is-identity-lost";
     $("acct-card-ico").innerHTML = ALERT_ICONS.shield;
-    $("acct-card-title").textContent = "账号已降档为 Free · 自动暂停防污染";
+    $("acct-card-title").textContent = "订阅档位不符，统计已暂停";
     $("acct-card-badge").textContent = "降档保护";
     const curMasked = ag.currentAccountMasked || ag.boundAccountMasked || "当前账号";
     const expTier = fmtTierLabel(ag.expectedPlanTier || state?.memberView?.pricing?.effectivePlanTier || "");
@@ -2644,7 +2732,7 @@ function renderAccountGuardUi(state) {
       tierNote +
       "检测到 " +
       curMasked +
-      " 当前已降档为 Free 个人池（疑似遇到送中降区或订阅失效）。系统已自动暂停本机统计并拦截水位上报，防止个人 Free 额度覆盖全组水位或触发误扣；待账号恢复正常，或切入已配置的组长小号后将自动恢复同步。";
+      " 的订阅档位低于家庭组要求。已暂停统计和额度上报。请检查登录账号或订阅状态，恢复后会自动同步。";
     const actionsEl = $("acct-card-actions");
     actionsEl.hidden = false;
     actionsEl.innerHTML = '<button type="button" id="btn-retry-identity"' + roAttr + ">立即重检账号档位</button>";
@@ -2731,7 +2819,7 @@ function renderSyncQueueUi(state) {
     label = pending > 0 ? "正在同步 " + pending + " 条…" : "正在同步…";
   } else if (colState === "PENDING_JOIN") {
     cls = "is-pending";
-    label = "待入组验身";
+    label = "待入组";
   } else if (colState === "PAUSED_ACCOUNT_MISMATCH") {
     cls = "is-idle";
     label = "切号已暂停";
@@ -2831,7 +2919,7 @@ function renderSyncQueueUi(state) {
 
 function resetEmptyMemberDom() {
   $("family-title").textContent = "家庭组额度看板";
-  $("member-name-badge").textContent = "未绑定";
+  $("member-name-badge").textContent = latestStateCache?.configured ? "等待同步" : "未绑定";
   $("my-usage-label").textContent = "我本周期的用量";
   $("gem-week-pct").textContent = "--";
   $("gem-week-bar").style.width = "0%";
@@ -2878,11 +2966,9 @@ function render(state) {
   const alertCards = [];
 
   $("onboard-card").hidden = Boolean(state.configured);
-  $("cfg-details").hidden = !state.configured || isOwnerInspecting;
-  if (isOwnerInspecting) $("cfg-details").open = false;
-  if ($("inp-proxy") && document.activeElement !== $("inp-proxy")) {
-    $("inp-proxy").value = state.config?.proxyUrl || "";
-  }
+  $("pools-card").hidden = !state.configured;
+  $("my-usage-card").hidden = !state.configured;
+  renderConfig(state, isOwnerInspecting);
 
   const colState = String(state.accountGuard?.collectionState || "ACTIVE_MATCH");
   const acctConflict = !isOwnerInspecting ? state.accountGuard?.accountConflict || null : null;
@@ -2895,7 +2981,7 @@ function render(state) {
     syncText.textContent = "正在预览「" + (oi.targetName || "组员") + "」真实视角 · 本机采集照常运行";
   } else if (acctConflict) {
     dot.className = "dot err";
-    syncText.textContent = "多组账号指纹冲突 · 已暂停采集防混账";
+    syncText.textContent = "账号重复绑定 · 统计已暂停";
   } else if (blocked) {
     dot.className = "dot err";
     syncText.textContent =
@@ -2913,7 +2999,7 @@ function render(state) {
     syncText.textContent = "只读旁观中" + (t ? " · " + t : "");
   } else if (colState === "PENDING_JOIN") {
     dot.className = "dot warn";
-    syncText.textContent = "待入组验身中（个人消耗不计入）";
+    syncText.textContent = "待入组 · 尚未起算";
   } else if (colState === "PAUSED_ACCOUNT_MISMATCH") {
     dot.className = "dot pine";
     syncText.textContent = "当前为其他账号 · 本机统计已自动暂停";
@@ -2922,7 +3008,7 @@ function render(state) {
     syncText.textContent = "已手动暂停本机统计";
   } else if (colState === "PAUSED_TIER_DEGRADED") {
     dot.className = "dot err";
-    syncText.textContent = "账号已降档为 Free · 已暂停防污染";
+    syncText.textContent = "订阅档位不符 · 已暂停统计";
   } else if (colState === "PAUSED_IDENTITY_UNAVAILABLE") {
     dot.className = "dot warn";
     syncText.textContent = "本地状态接口未连通 · 已暂停防串号";
@@ -2942,11 +3028,6 @@ function render(state) {
     $("btn-queue-detail").hidden = false;
     renderSyncQueueUi(state);
   }
-  const profCount = Array.isArray(mg.profiles) ? mg.profiles.length : 0;
-  $("cfg-status").textContent = state.configured
-    ? (profCount > 1 ? profCount + " 个家庭组 · " : "已连接 (") + state.config.tokenPreview + (profCount > 1 ? "" : ")")
-    : "未连接";
-
   $("banner-err").classList.remove("show");
   $("banner-err-text").textContent = "";
 
@@ -2959,9 +3040,9 @@ function render(state) {
     alertCards.push({
       level: "critical",
       icon: "shield",
-      title: "检测到多家庭组账号指纹冲突",
+      title: acctConflict.scope === "same_group" ? "该账号已绑定本组其他成员" : "该账号已绑定其他家庭组",
       badge: "已暂停防混账",
-      body: acctConflict.message || "同一账号指纹被绑定到多个活跃家庭组，已自动暂停采集。请在管理台修正对应组的账号锁后重新同步。",
+      body: acctConflict.message || "已暂停统计。请核对登录账号，或请组长检查绑定后再同步。",
     });
   }
 
@@ -3492,25 +3573,65 @@ function render(state) {
   }
 }
 
-async function submitConfig(payload, inputEl) {
-  const res = await fetch("/api/config", {
-    method: "POST",
-    headers: postHeaders(),
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data.ok === false) {
-    $("banner-err").classList.add("show");
-    $("banner-err-text").textContent = data.error || "保存失败，请核对格式";
-    return;
+async function submitConfig(action, payload, field, endpoint = "/api/config") {
+  if (configBusy || profileSwitchBusy || ownerInspectBusy || latestStateCache?.ownerInspect?.active) return;
+  const button = $(action);
+  if (button.disabled) return;
+  const target = editingProfileId;
+  const wasOnboard = !latestStateCache?.configured;
+  const feedbackId = wasOnboard ? "binding-feedback" : "cfg-feedback";
+  const original = button.textContent;
+  feedback("binding-feedback");
+  feedback("cfg-feedback");
+  configBusy = true;
+  refreshConfigActions();
+  button.textContent = "正在保存…";
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST", headers: postHeaders(), body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => null);
+    if (!data?.state) throw new Error("无法确认状态");
+    // 配置先落盘，随后才发起同步。网络失败时仍以返回档案为准。
+    const saved = res.ok && (data.ok === true || Boolean(!data.error && (data.reason || data.profileId)));
+    if (saved) {
+      if (field === "inp-proxy") proxyEdited = false;
+      if (field === "inp-invite") inviteDrafts.delete(target);
+      if (wasOnboard) {
+        $("inp-owner-onboard-proxy").value = "";
+        $("inp-onboard-proxy").value = "";
+      }
+      if (field !== "inp-proxy" && (field !== "inp-invite" || editingProfileId === target)) {
+        $(field).value = "";
+        $(field).dispatchEvent(new Event("input"));
+      }
+    }
+    commitState(data.state);
+    const slot = data.state.configured && !wasOnboard ? "cfg-feedback" : "binding-feedback";
+    if (!saved) {
+      feedback(slot, data.error || "未能保存，请核对输入后重试。", true);
+      $(slot).scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (data.ok === false) {
+      feedback(slot, "已保存到本机。同步尚未完成，请检查连接后点击顶部「同步」。", true);
+    } else {
+      feedback(slot, field === "inp-proxy" ? "已保存本机代理设置。" : "已保存绑定。");
+      if (!wasOnboard) $(field).closest("details").open = false;
+    }
+    $(slot).scrollIntoView({ block: "nearest" });
+  } catch {
+    feedback(feedbackId, "未收到本机确认。请先点击顶部「同步」核对当前绑定，再决定是否重试。", true);
+    $(feedbackId).scrollIntoView({ block: "nearest" });
+  } finally {
+    configBusy = false;
+    button.textContent = original;
+    refreshConfigActions();
   }
-  if (inputEl) inputEl.value = "";
-  $("cfg-details").open = false;
-  if (data.state) commitState(data.state);
 }
 
 async function handleOwnerInspect(memberId) {
-  if (ownerInspectBusy) return;
+  if (ownerInspectBusy || configBusy) return;
   ownerInspectBusy = true;
   if (latestStateCache) renderOwnerInspectUi(latestStateCache);
   try {
@@ -3530,6 +3651,7 @@ async function handleOwnerInspect(memberId) {
   } finally {
     ownerInspectBusy = false;
     if (latestStateCache) renderOwnerInspectUi(latestStateCache);
+    refreshConfigActions();
   }
 }
 
@@ -3550,24 +3672,61 @@ async function handleConfirmRules() {
   }
 }
 
-async function handleUnbind() {
-  if (latestStateCache?.ownerInspect?.active) return;
-  const mg = latestStateCache?.multiGroup || {};
-  const isMulti = Array.isArray(mg.profiles) && mg.profiles.length > 1;
-  const endpoint = isMulti ? "/api/profile/remove" : "/api/unbind";
-  const body = isMulti ? JSON.stringify({ profileId: mg.viewedProfileId || "" }) : "{}";
-  const res = await fetch(endpoint, { method: "POST", headers: postHeaders(), body });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data.ok === false) {
-    $("banner-err").classList.add("show");
-    $("banner-err-text").textContent = data.error || "断开连接失败，请稍后重试";
-    return;
+function requestRemoval(id = editingProfileId) {
+  if (latestStateCache?.ownerInspect?.active || configBusy || profileSwitchBusy) return;
+  const p = latestStateCache?.multiGroup?.profiles?.find(p => p.profileId === id);
+  feedback("cfg-feedback");
+  if (id && !p) return;
+  if (!id && latestStateCache?.multiGroup?.profiles?.length) return;
+  removeProfileId = id;
+  const n = id === editingProfileId ? Number(latestStateCache.pendingQueueCount || 0) : 0;
+  $("cfg-confirm-message").textContent = "从本机移除「" + (p?.label || "当前家庭组") + "」？" +
+    (n ? "还有 " + n + " 条记录尚未同步。" : "") +
+    "这会清除本机绑定和未同步记录，云端余额与流水保留。";
+  $("cfg-details").open = true;
+  $("cfg-confirm").hidden = false;
+  $("cfg-cancel-remove").focus();
+  $("cfg-confirm").scrollIntoView({ block: "nearest" });
+}
+
+async function confirmRemoval() {
+  if (latestStateCache?.ownerInspect?.active || configBusy || profileSwitchBusy || $("cfg-confirm").hidden) return;
+  const id = removeProfileId;
+  if (!id && latestStateCache?.multiGroup?.profiles?.length) return;
+  configBusy = true;
+  refreshConfigActions();
+  $("cfg-confirm-remove").textContent = "正在移除…";
+  feedback("cfg-feedback");
+  try {
+    const res = await fetch(id ? "/api/profile/remove" : "/api/unbind", {
+      method: "POST", headers: postHeaders(), body: JSON.stringify(id ? { profileId: id } : {}),
+    });
+    const data = await res.json();
+    if (!res.ok || data.ok !== true || !data.state) {
+      feedback("cfg-feedback", data.error || "未能移除，请同步后重试。", true);
+      return;
+    }
+    cancelRemoval();
+    commitState(data.state);
+    feedback(data.state.configured ? "cfg-feedback" : "binding-feedback", "已移除本机绑定。");
+  } catch {
+    feedback("cfg-feedback", "无法确认是否已移除，请同步后核对。", true);
+  } finally {
+    $("cfg-confirm-remove").textContent = "确认移除";
+    configBusy = false;
+    refreshConfigActions();
   }
-  if (data.state) commitState(data.state);
+}
+
+function reportSwitchFailure(message) {
+  if ($("cfg-details").open) feedback("cfg-feedback", message, true);
+  $("banner-err").classList.add("show");
+  $("banner-err-text").textContent = message;
 }
 
 async function handleSelectProfile(payload) {
-  if (profileSwitchBusy) return;
+  if (profileSwitchBusy || configBusy) return;
+  cancelRemoval();
   profileSwitchBusy = true;
   if (latestStateCache) renderMultiGroupUi(latestStateCache);
   try {
@@ -3578,53 +3737,31 @@ async function handleSelectProfile(payload) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) {
-      $("banner-err").classList.add("show");
-      $("banner-err-text").textContent = data.error || "切换家庭组失败";
+      reportSwitchFailure(data.error || "切换家庭组失败，请重试。");
       return;
     }
     if (data.state) commitState(data.state);
+  } catch {
+    reportSwitchFailure("切换失败，请检查本机连接后重试。");
   } finally {
     profileSwitchBusy = false;
     if (latestStateCache) renderMultiGroupUi(latestStateCache);
   }
 }
 
-async function handleAddProfile() {
-  const inp = $("inp-add-profile");
-  const btn = $("btn-add-profile");
-  const code = inp.value.trim();
-  if (!code) return;
-  btn.disabled = true;
-  btn.textContent = "正在添加并连接…";
-  try {
-    const res = await fetch("/api/profile/add", {
-      method: "POST",
-      headers: postHeaders(),
-      body: JSON.stringify({ inviteCode: code }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) {
-      $("banner-err").classList.add("show");
-      $("banner-err-text").textContent = data.error || "添加家庭组失败，请核对绑定码格式";
-      return;
-    }
-    inp.value = "";
-    $("cfg-details").open = false;
-    if (data.state) commitState(data.state);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "添加并切入该家庭组";
-  }
-}
-
 async function runUpdateCheck(force = false) {
   const btn = $("btn-check-update");
+  if (btn.disabled || updateApplyState.phase === "applying" || updateApplyState.phase === "applied") return;
+  if (!force && latestStateCache?.config?.autoCheckUpdates === false) return;
+  const seq = ++updateCheckSeq;
   if (force && updateApplyState.phase === "error") {
     updateApplyState = { phase: "idle", targetVersion: "", error: "", message: "" };
   }
   if (force && btn) {
     btn.disabled = true;
-    btn.textContent = "正在检查 GitHub 更新…";
+    btn.setAttribute("aria-busy", "true");
+    btn.textContent = "正在检查…";
+    feedback("update-feedback");
   }
   try {
     const res = force
@@ -3635,36 +3772,49 @@ async function runUpdateCheck(force = false) {
         })
       : await fetch("/api/update/check", { headers: apiHeaders(false) });
     const data = await res.json().catch(() => null);
+    if (seq !== updateCheckSeq) return;
+    if (!res.ok || typeof data?.ok !== "boolean" || (data.ok && !data.latestVersion)) throw new Error("本机返回结果不完整");
     if (data && typeof data === "object") {
-      latestUpdateInfo = data;
+      latestUpdateInfo = { ...data, checkedAt: data.checkedAt || Date.now() };
       renderUpdateUi(latestStateCache || {});
     }
   } catch (err) {
-    if (force) {
-      latestUpdateInfo = { ok: false, error: "检查更新失败：" + String(err?.message || err) };
+    if (force && seq === updateCheckSeq) {
+      latestUpdateInfo = { ok: false, error: "请检查网络连接后重试。", checkedAt: Date.now() };
       renderUpdateUi(latestStateCache || {});
     }
   } finally {
     if (force && btn) {
-      btn.disabled = false;
-      btn.textContent = "立即检查更新";
+      btn.removeAttribute("aria-busy");
+      btn.disabled = ["applying", "applied"].includes(updateApplyState.phase);
+      btn.textContent = latestUpdateInfo?.ok === false ? "重新检查" : "立即检查更新";
     }
   }
 }
 
-async function setIgnoredUpdateVersion(ver) {
-  const res = await fetch("/api/update/ignore", {
-    method: "POST",
-    headers: postHeaders(),
-    body: JSON.stringify({ version: ver }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (data.update) latestUpdateInfo = data.update;
-  if (data.state) {
+async function saveUpdatePreference(endpoint, payload) {
+  if (savingUpdatePreference || latestStateCache?.ownerInspect?.active || ownerInspectBusy || updateApplyState.phase === "applying") return;
+  savingUpdatePreference = true;
+  const fromCard = !$("update-details").open;
+  feedback("update-feedback");
+  renderUpdateUi(latestStateCache || {});
+  try {
+    const res = await fetch(endpoint, { method: "POST", headers: postHeaders(), body: JSON.stringify(payload) });
+    const data = await res.json();
+    if (!res.ok || !data?.ok || !data.state) throw new Error("未收到确认");
+    if (data.update) latestUpdateInfo = data.update;
     commitState(data.state);
-  } else {
+  } catch {
+    feedback("update-feedback", "更新偏好未能保存，请稍后重试。", true);
+    if (fromCard) openUpdateSection();
+  } finally {
+    savingUpdatePreference = false;
     renderUpdateUi(latestStateCache || {});
   }
+}
+
+function setIgnoredUpdateVersion(version) {
+  return saveUpdatePreference("/api/update/ignore", { version });
 }
 
 function openUpdateSection() {
@@ -3674,14 +3824,23 @@ function openUpdateSection() {
     sessionDismissedUpdateVer = latestUpdateInfo.latestVersion;
   }
   renderUpdateUi(latestStateCache || {});
-  det.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  det.scrollIntoView({ block: "nearest" });
 }
 
 async function loadState() {
   const mySeq = ++stateRenderSeq;
-  const res = await fetch("/api/state", { headers: apiHeaders(false) });
-  if (!res.ok) return;
-  const st = await res.json();
+  let st;
+  try {
+    const res = await fetch("/api/state", { headers: apiHeaders(false) });
+    if (!res.ok) throw new Error();
+    st = await res.json();
+    if (typeof st?.configured !== "boolean") throw new Error();
+  } catch {
+    if (mySeq !== stateRenderSeq) return;
+    $("sync-dot").className = "dot err";
+    $("sync-text").textContent = "本机暂未连通，点击「同步」重试";
+    return;
+  }
   if (mySeq !== stateRenderSeq) return;
   render(st);
   if (st?.syncInFlight) {
@@ -3707,7 +3866,8 @@ async function loadState() {
 
 async function triggerApplyUpdate(targetVersion = "") {
   if (latestStateCache?.ownerInspect?.active || ownerInspectBusy) return;
-  if (updateApplyState.phase === "applying") return;
+  if (savingUpdatePreference || ["applying", "applied"].includes(updateApplyState.phase)) return;
+  feedback("update-feedback");
   const ver = String(targetVersion || latestUpdateInfo?.latestVersion || "").trim().replace(/^v/i, "");
   if (!ver) return;
   updateApplyState = { phase: "applying", targetVersion: ver, error: "", message: "" };
@@ -3830,15 +3990,8 @@ $("update-details").addEventListener("toggle", () => {
 $("btn-check-update").addEventListener("click", () => {
   runUpdateCheck(true);
 });
-$("chk-auto-update").addEventListener("change", async (e) => {
-  const checked = Boolean(e.currentTarget.checked);
-  const res = await fetch("/api/update/settings", {
-    method: "POST",
-    headers: postHeaders(),
-    body: JSON.stringify({ autoCheckUpdates: checked }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (data.state) render(data.state);
+$("chk-auto-update").addEventListener("change", (e) => {
+  saveUpdatePreference("/api/update/settings", { autoCheckUpdates: e.currentTarget.checked });
 });
 $("update-status-box").addEventListener("click", async (e) => {
   const copyBtn = e.target.closest("[data-copy-url]");
@@ -3849,7 +4002,9 @@ $("update-status-box").addEventListener("click", async (e) => {
       const prev = copyBtn.textContent;
       copyBtn.textContent = "已复制";
       setTimeout(() => { copyBtn.textContent = prev; }, 1600);
-    } catch {}
+    } catch {
+      feedback("update-feedback", "无法复制，请右键复制下载页链接。", true);
+    }
     return;
   }
   const actBtn = e.target.closest("[data-upd-action]");
@@ -3879,6 +4034,10 @@ async function triggerManualSync() {
     const res = await fetch("/api/sync-now", { method: "POST", headers: postHeaders(), body: "{}" });
     const data = await res.json().catch(() => ({}));
     if (data.state) commitState(data.state);
+    else throw new Error("no state");
+  } catch {
+    $("banner-err").classList.add("show");
+    $("banner-err-text").textContent = "本机同步失败，请稍后点击「同步」重试。";
   } finally {
     if (topBtn) topBtn.disabled = false;
     if (drawerBtn && latestStateCache) {
@@ -3917,11 +4076,40 @@ $("btn-queue-detail").addEventListener("click", () => {
 
 $("btn-onboard-tab-member").addEventListener("click", () => setOnboardTab("member"));
 $("btn-onboard-tab-owner").addEventListener("click", () => setOnboardTab("owner"));
-$("inp-onboard-code").addEventListener("input", (e) => {
-  renderInviteCodePreview(e.currentTarget.value, $("onboard-code-preview"));
+for (const [field, preview, action] of inviteForms) {
+  $(field).setAttribute("data-private", "");
+  $(field).addEventListener("input", () => {
+    feedback(latestStateCache?.configured ? "cfg-feedback" : "binding-feedback");
+    const value = $(field).value;
+    if (field === "inp-invite" && editingProfileId) {
+      if (value) inviteDrafts.set(editingProfileId, value);
+      else inviteDrafts.delete(editingProfileId);
+    }
+    renderInviteCodePreview(value, $(preview));
+    refreshConfigActions();
+  });
+  $(action).addEventListener("click", () => {
+    const payload = { inviteCode: $(field).value.trim() };
+    if (!payload.inviteCode) return;
+    if (field === "inp-add-profile") return submitConfig(action, payload, field, "/api/profile/add");
+    if (field === "inp-invite") {
+      payload.expectedProfileId = editingProfileId;
+    } else {
+      payload.expectedProfileId = "";
+      const proxy = field === "inp-onboard-code" ? $("inp-onboard-proxy") : $("inp-owner-onboard-proxy");
+      if (proxy.value.trim()) payload.proxyUrl = proxy.value.trim();
+    }
+    return submitConfig(action, payload, field);
+  });
+}
+$("inp-proxy").addEventListener("input", () => {
+  feedback("cfg-feedback");
+  proxyEdited = $("inp-proxy").value.trim() !== (latestStateCache?.config?.proxyUrl || "");
+  $("cfg-proxy-status").textContent = proxyEdited ? "未保存" : latestStateCache?.config?.proxyUrl ? "已设置" : "默认";
+  refreshConfigActions();
 });
-$("inp-owner-onboard-code").addEventListener("input", (e) => {
-  renderInviteCodePreview(e.currentTarget.value, $("owner-code-preview"));
+$("btn-save-proxy").addEventListener("click", () => {
+  if (proxyEdited) submitConfig("btn-save-proxy", { proxyUrl: $("inp-proxy").value.trim() }, "inp-proxy");
 });
 $("btn-toggle-onboard-proxy").addEventListener("click", () => {
   const wrap = $("onboard-proxy-wrap");
@@ -3938,33 +4126,14 @@ $("btn-toggle-owner-proxy").addEventListener("click", () => {
   if (open) $("inp-owner-onboard-proxy")?.focus();
 });
 
-$("btn-bind-onboard").addEventListener("click", () => {
-  const code = $("inp-onboard-code").value.trim();
-  const proxyUrl = $("inp-onboard-proxy").value.trim();
-  if (!code) return;
-  const payload = { inviteCode: code };
-  if (proxyUrl) payload.proxyUrl = proxyUrl;
-  submitConfig(payload, $("inp-onboard-code"));
-});
-$("btn-bind-owner-onboard").addEventListener("click", () => {
-  const code = $("inp-owner-onboard-code").value.trim();
-  const proxyUrl = $("inp-owner-onboard-proxy").value.trim();
-  if (!code) return;
-  const payload = { inviteCode: code };
-  if (proxyUrl) payload.proxyUrl = proxyUrl;
-  submitConfig(payload, $("inp-owner-onboard-code"));
-});
-$("btn-save-invite").addEventListener("click", () => {
-  const code = $("inp-invite").value.trim();
-  const proxyUrl = $("inp-proxy").value.trim();
-  const payload = { proxyUrl };
-  if (code) payload.inviteCode = code;
-  submitConfig(payload, $("inp-invite"));
-});
 $("btn-confirm-rules").addEventListener("click", handleConfirmRules);
-$("btn-unbind-reject").addEventListener("click", handleUnbind);
-$("btn-unbind-cfg").addEventListener("click", handleUnbind);
-$("btn-add-profile").addEventListener("click", handleAddProfile);
+$("btn-unbind-reject").addEventListener("click", () => requestRemoval());
+$("btn-unbind-cfg").addEventListener("click", () => requestRemoval());
+$("cfg-confirm-remove").addEventListener("click", confirmRemoval);
+$("cfg-cancel-remove").addEventListener("click", cancelRemoval);
+$("cfg-details").addEventListener("toggle", () => {
+  if (!$("cfg-details").open) cancelRemoval();
+});
 $("btn-follow-active").addEventListener("click", () => {
   handleSelectProfile({ followActiveAccount: true });
 });
@@ -3979,9 +4148,7 @@ $("btn-exit-owner-inspect").addEventListener("click", () => {
 });
 $("profile-rail").addEventListener("click", (e) => {
   if (e.target.closest("#btn-rail-add-profile")) {
-    $("cfg-details").open = true;
-    $("inp-add-profile")?.focus();
-    $("cfg-details").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    openAddGroup();
     return;
   }
   const tab = e.target.closest("[data-select-profile]");
@@ -4000,27 +4167,7 @@ $("cfg-profile-list")?.addEventListener("click", async (e) => {
     return;
   }
   const rmBtn = e.target.closest("[data-cfg-remove-profile]");
-  if (rmBtn) {
-    const pid = rmBtn.getAttribute("data-cfg-remove-profile") || "";
-    if (!pid) return;
-    rmBtn.disabled = true;
-    try {
-      const res = await fetch("/api/profile/remove", {
-        method: "POST",
-        headers: postHeaders(),
-        body: JSON.stringify({ profileId: pid }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.ok === false) {
-        $("banner-err").classList.add("show");
-        $("banner-err-text").textContent = data.error || "移除档案失败";
-        return;
-      }
-      if (data.state) commitState(data.state);
-    } finally {
-      rmBtn.disabled = false;
-    }
-  }
+  if (rmBtn) requestRemoval(rmBtn.getAttribute("data-cfg-remove-profile"));
 });
 
 async function setManualPause(paused) {
@@ -4049,9 +4196,7 @@ $("acct-card-actions").addEventListener("click", async (e) => {
   if (latestStateCache?.ownerInspect?.active) return;
   const openAddBtn = e.target.closest("#btn-open-add-group-from-guard");
   if (openAddBtn) {
-    $("cfg-details").open = true;
-    $("inp-add-profile")?.focus();
-    $("cfg-details").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    openAddGroup();
     return;
   }
   const joinBtn = e.target.closest("#btn-check-join-now");
@@ -4062,6 +4207,7 @@ $("acct-card-actions").addEventListener("click", async (e) => {
       await triggerManualSync();
     } finally {
       joinBtn.disabled = Boolean(latestStateCache?.ownerInspect?.active);
+      joinBtn.textContent = "立即检测入组";
     }
     return;
   }

@@ -1,5 +1,5 @@
 /**
- * 内置 GitHub Releases 更新检查与显式一键安全更新服务 (v1.10.0 · 零第三方依赖 · 零外部子进程 · 跨平台)
+ * 内置 GitHub Releases 更新检查与显式一键安全更新服务 (v1.10.1 · 零第三方依赖 · 零外部子进程 · 跨平台)
  *
  * 隐私与安全边界：
  * 1. 仅向公开 GitHub 仓库（api.github.com、github.com、objects.githubusercontent.com、release-assets.githubusercontent.com）
@@ -1671,7 +1671,7 @@ export class UpdateService {
       if (msg.includes("403") || msg.includes("429")) {
         friendlyErr = "GitHub API 请求频率受限，可稍后再试或直接打开 Releases 页面查看";
       } else if (!hasProxy && /超时|timeout|ETIMEDOUT|ECONNRESET|ENOTFOUND|ECONNREFUSED/i.test(msg)) {
-        friendlyErr = `连接 GitHub 超时（${msg}），若未开全局代理可在「连接配置」中填写本地 HTTP 代理后重试`;
+        friendlyErr = `连接 GitHub 超时（${msg}），可在「家庭组与连接 → 网络代理」或首次绑定区设置本地 HTTP 代理后重试`;
       }
       return this._withNotificationState({
         ok: false,

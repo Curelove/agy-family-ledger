@@ -1,6 +1,6 @@
 {
   "name": "agy-family-ledger",
-  "version": "1.10.0",
+  "version": "1.10.1",
   "type": "module",
   "license": "MIT",
   "description": "Antigravity 家庭组共享额度看板：展示全组剩余额度与成员用量占比，支持单行纯文本绑定码连接与可选按量记账（Cloudflare 免费层运行）",
@@ -18,7 +18,7 @@
   ],
   "scripts": {
     "console": "node local-console/server.mjs",
-    "test": "node scripts/test_e2e.mjs",
+    "test": "node scripts/test_e2e.mjs && node scripts/test_join.mjs && node scripts/test_settlement.mjs && node scripts/test_collector.mjs && node scripts/test_backlog.mjs && node scripts/test_d1_budget.mjs",
     "package:release": "node scripts/package_release.mjs",
     "deploy:worker": "npx wrangler deploy --config worker/wrangler.toml"
   },

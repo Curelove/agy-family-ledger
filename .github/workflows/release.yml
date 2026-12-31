@@ -49,15 +49,23 @@ jobs:
 
           ASSETS=(dist/agy-family-ledger-plugin-${TAG}.zip dist/SHA256SUMS.txt)
 
+          if [[ "$TAG" == *-* ]]; then
+            CREATE_FLAGS=(--prerelease --latest=false)
+            EDIT_FLAGS=(--prerelease=true --latest=false)
+          else
+            CREATE_FLAGS=(--latest)
+            EDIT_FLAGS=(--prerelease=false --latest=true)
+          fi
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             if [ -n "$BODY_FILE" ]; then
-              gh release edit "$TAG" --title "$TITLE" --notes-file "$BODY_FILE" --draft=false
+              gh release edit "$TAG" --title "$TITLE" --notes-file "$BODY_FILE" --draft=false "${EDIT_FLAGS[@]}"
             fi
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
             if [ -n "$BODY_FILE" ]; then
-              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes-file "$BODY_FILE" --verify-tag
+              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes-file "$BODY_FILE" --verify-tag "${CREATE_FLAGS[@]}"
             else
-              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --generate-notes --verify-tag
+              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --generate-notes --verify-tag "${CREATE_FLAGS[@]}"
             fi
           fi

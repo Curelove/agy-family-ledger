@@ -1,5 +1,5 @@
 /**
- * Antigravity 家庭组共享额度看板 · 本地管理控制台后端 (v1.10.0)
+ * Antigravity 家庭组共享额度看板 · 本地管理控制台后端 (v1.10.1)
  *
  * 特性：
  * - 支持 Cloudflare Workers 云端同步与本机 SQLite 离线存储切换（懒加载 node:sqlite，Node 20 可正常运行云端模式），原生支持多家庭组切换、建组、重命名、规则模板库与归档。
@@ -33,7 +33,7 @@ const CONFIG_FILE = path.join(DATA_DIR, "console_config.json");
 const LOCAL_DB_FILE = path.join(DATA_DIR, "local_ledger.sqlite");
 const GITHUB_REPO_URL = "https://github.com/Curelove/agy-family-ledger";
 const SESSION_TOKEN = crypto.randomBytes(24).toString("hex");
-const CONSOLE_VERSION = "1.10.0";
+const CONSOLE_VERSION = "1.10.1";
 const MAX_CONSOLE_BODY_BYTES = 256 * 1024;
 
 fs.mkdirSync(DATA_DIR, { recursive: true });

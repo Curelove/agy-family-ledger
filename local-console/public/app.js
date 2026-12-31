@@ -33,6 +33,11 @@ let consoleAutoCheckUpdates = true;
 let consoleStartupUpdateChecked = false;
 let dashboardReqSeq = 0;
 let settingsFormDirty = false;
+let draftBase = null;
+let savingRules = false;
+let dashboardSource = null;
+let addingToGroup = null;
+let dashboardReady = false;
 let isolationFormDirty = false;
 let consoleCfgFormDirty = false;
 
@@ -499,7 +504,7 @@ function renderMemberList(members) {
         tags.push(`<span class="role-tag pine">${Number(m.onlineDeviceCount)} 台设备</span>`);
       }
       if (!isArchived && m.isLegacyClient) {
-        tags.push(`<span class="role-tag muted" title="升级到 v1.10.0 后支持组长小号、Free 降档保护、切号防混账与一键安全更新">v${escapeHtml(m.lastClientVersion)}</span>`);
+        tags.push(`<span class="role-tag muted" title="升级到 v1.10.1 后支持组长小号、Free 降档保护、切号防混账与一键安全更新">v${escapeHtml(m.lastClientVersion)}</span>`);
       }
       if (!isArchived && m.needsRuleConfirm) tags.push('<span class="role-tag warn">待确认新规则</span>');
       if (!isArchived && m.poolViolated) tags.push('<span class="role-tag warn">误用 3P</span>');
@@ -717,6 +722,7 @@ function renderTxTable(txs) {
 function renderRuleChanges(list) {
   const box = $("rule-history-box");
   const el = $("rule-history-list");
+  $("history-empty").hidden = Boolean(list?.length);
   if (!list || list.length === 0) {
     box.hidden = true;
     return;
@@ -793,19 +799,15 @@ function renderSharedHashStatus() {
 }
 
 function updatePricePreview() {
-  const gemYuan = Math.max(0, nonNegNumOrDefault($("set-gem-price").value, 1));
-  const tpMode = document.querySelector('input[name="tp-pricing-mode"]:checked')?.value || "flat";
-  if (tpMode === "linked_gemini") {
-    const subYuan = Math.max(0, nonNegNumOrDefault($("set-3p-linked-sub")?.value, 0.6));
-    const overYuan = Math.max(0, nonNegNumOrDefault($("set-3p-linked-over")?.value, 1.2));
-    const demo3pCost = 4 * subYuan + 2 * overYuan;
-    $("price-preview-line").textContent =
-      `联动示例：若成员本周期用 Gemini 4%（¥${(gemYuan * 4).toFixed(2)}）+ Claude 3P 6%，其中 4% 享补贴价 ¥${subYuan.toFixed(2)}/1%、超出 2% 按稀缺价 ¥${overYuan.toFixed(2)}/1%，3P 合计 ¥${demo3pCost.toFixed(2)}（后补 Gemini 自动退差）`;
-  } else {
-    const p3Yuan = Math.max(0, nonNegNumOrDefault($("set-3p-price").value, 1.8));
-    $("price-preview-line").textContent =
-      `按当前单价：Gemini 消耗 5% 约 ¥${(gemYuan * 5).toFixed(2)}，Claude 3P 消耗 5% 约 ¥${(p3Yuan * 5).toFixed(2)}`;
-  }
+  const preview = $("price-preview-line");
+  const rules = collectSettingsFormRules();
+  const linked = rules.third_party_pricing_mode === "linked_gemini";
+  const gem = 4 * rules.gemini_fen_per_weekly_pct;
+  const cost = linked ? 4 * rules.third_party_linked_sub_fen_per_pct + 2 * rules.third_party_linked_over_fen_per_pct :
+    6 * rules.third_party_fen_per_weekly_pct;
+  preview.innerHTML = '<span>费用示例</span><span>Gemini 4% · ' + yuan(gem) +
+    '</span><span>Claude 6% · ' + yuan(cost) + '</span><strong>合计 ' + yuan(gem + cost) + '</strong>' +
+    (linked ? '<small>Claude 中有 4% 享补贴，另 2% 按超出价计算。先用 Claude 时，后续符合补贴的部分会自动退差。</small>' : "");
 }
 
 function updateUsageRulePreview() {
@@ -921,6 +923,8 @@ function applyDashboard(dash, { forceRefillForms = false } = {}) {
 
   // 回填设置页（存在未保存草稿时跳过定时轮询覆写）
   if (forceRefillForms || !settingsFormDirty) {
+    draftBase = { ...s };
+    settingsFormDirty = false;
     $("set-family-name").value = s.family_name || "";
     const modeVal = s.ledger_mode === "prepaid" ? "prepaid" : "board_only";
     for (const r of document.querySelectorAll('input[name="ledger-mode"]')) {
@@ -963,7 +967,7 @@ function applyDashboard(dash, { forceRefillForms = false } = {}) {
     $("set-usage-note").value = s.usage_rule_note || "";
     $("set-warn-pct").value = Number(s.blackhole_warn_missing_pct) || 5;
     $("set-crit-pct").value = Number(s.blackhole_critical_missing_pct) || 15;
-    if (forceRefillForms) settingsFormDirty = false;
+    $("set-default-low").value = (nonNegNumOrDefault(s.default_low_balance_fen, 200) / 100).toFixed(2);
   }
 
   // 回填多账号归属锁与套餐档位（存在未保存草稿时跳过定时轮询覆写）
@@ -972,6 +976,7 @@ function applyDashboard(dash, { forceRefillForms = false } = {}) {
     for (const r of document.querySelectorAll('input[name="account-isolation-mode"]')) {
       r.checked = r.value === isoMode;
     }
+    $("set-shared-email").value = "";
     pendingSharedAccountHash = String(s.shared_account_hash || "");
     renderSharedHashStatus();
     $("set-plan-tier").value = s.plan_tier === "pro" || s.plan_tier === "ultra" ? s.plan_tier : "auto";
@@ -994,6 +999,8 @@ function applyDashboard(dash, { forceRefillForms = false } = {}) {
   updatePricePreview();
   updateUsageRulePreview();
   syncSettingsFormVisibility();
+  dashboardReady = true;
+  renderDraft();
 }
 
 function renderOwnerSyncBanner() {
@@ -1067,7 +1074,15 @@ async function refreshAll({ showLoading = false, forceRefillForms = false } = {}
   try {
     const cfgRes = await api("/api/console-config");
     if (mySeq !== dashboardReqSeq) return;
-    applyConsoleConfig(cfgRes.config, { forceRefillForm: forceRefillForms });
+    // 只有成功显示账本之后才认定来源已切换。目标站断网再恢复时，同名组也不能沿用原草稿。
+    const source = cfgRes.config.mode === "cloud" ? "cloud:" + cfgRes.config.cloudWorkerUrl : "local";
+    const sourceChanged = dashboardSource !== null && dashboardSource !== source;
+    if (sourceChanged) {
+      dashboardReady = false;
+      renderDraft();
+      forceRefillForms = true;
+    }
+    applyConsoleConfig(cfgRes.config);
 
     let groupsList = [];
     let hostHealth = null;
@@ -1096,11 +1111,20 @@ async function refreshAll({ showLoading = false, forceRefillForms = false } = {}
       setActiveGroupId(dash.group.id);
       renderGroupRail(groupsList);
     }
-    applyDashboard(dash, { forceRefillForms });
+    const groupChanged = currentDash && currentDash.group?.id !== dash.group?.id;
+    if (groupChanged || sourceChanged) {
+      $("modal-add-member").hidden = true;
+      addingToGroup = null;
+      if (settingsFormDirty || isolationFormDirty) showToast("数据源或家庭组已切换，旧组草稿未写入新组。");
+    }
+    applyDashboard(dash, { forceRefillForms: forceRefillForms || groupChanged });
+    dashboardSource = source;
     if ($("console-error-bar")) $("console-error-bar").hidden = true;
     void loadTemplates({ silent: true });
   } catch (err) {
     if (mySeq !== dashboardReqSeq) return;
+    dashboardReady = false;
+    renderDraft();
     const errBar = $("console-error-bar");
     const errText = $("console-error-text");
     if (errBar && errText) {
@@ -1118,6 +1142,9 @@ async function refreshAll({ showLoading = false, forceRefillForms = false } = {}
 async function switchGroup(nextGroupId) {
   const clean = String(nextGroupId || "default").trim() || "default";
   if (clean === activeGroupId && currentDash?.group?.id === clean) return;
+  if (!canLeaveGroup()) return;
+  dashboardReady = false;
+  renderDraft();
   setActiveGroupId(clean);
   expandedMemberIds.clear();
   settingsFormDirty = false;
@@ -1255,7 +1282,7 @@ function renderTemplateList() {
             <div class="template-card-name">${escapeHtml(t.name)}</div>
             <div class="template-card-tags">${tags.join("")}</div>
           </div>
-          ${t.description ? `<div class="template-card-desc">${escapeHtml(t.description)}</div>` : ""}
+          ${t.description ? `<details class="template-card-desc"><summary>查看说明</summary>${escapeHtml(t.description)}</details>` : ""}
           <div class="template-card-summary">${escapeHtml(t.summaryText || "")}</div>
           <div class="template-card-actions">
             <button type="button" class="btn-pine-soft" data-tpl-op="apply" data-tpl-id="${escapeHtml(t.id)}">应用到当前组</button>
@@ -1292,7 +1319,7 @@ function collectSettingsFormRules() {
     third_party_fen_per_weekly_pct: tpMode === "linked_gemini" ? overFen : flat3pFen,
     third_party_linked_sub_fen_per_pct: subFen,
     third_party_linked_over_fen_per_pct: overFen,
-    default_low_balance_fen: nonNegNumOrDefault(currentDash?.settings?.default_low_balance_fen, 200),
+    default_low_balance_fen: Math.round(nonNegNumOrDefault($("set-default-low").value, 2) * 100),
     pool_reserve_floor_pct: normalizePctLimit($("set-pool-floor")?.value, 95),
     member_weekly_cap_pct: normalizePctLimit($("set-member-cap")?.value, 100),
     apply_cap_to_owner: Boolean($("set-apply-cap-owner")?.checked),
@@ -1640,6 +1667,7 @@ function setApplyTemplateModalUiState(mode, { errorText = "", showRetryLoad = fa
 }
 
 async function openApplyTemplateModal(tplId) {
+  if (settingsFormDirty) return showToast("请先保存或放弃看板规则草稿，再应用模板。");
   const tpl = currentTemplates.find((t) => t.id === tplId);
   if (!tpl) return showToast("未找到该规则模板");
   const targetGroupId = currentDash?.group?.id || activeGroupId;
@@ -1864,6 +1892,7 @@ document.addEventListener("click", async (e) => {
 
   const restoreBtn = e.target.closest("[data-restore-group]");
   if (restoreBtn) {
+    if (!canLeaveGroup()) return;
     const gid = restoreBtn.dataset.restoreGroup;
     restoreBtn.disabled = true;
     try {
@@ -2058,13 +2087,14 @@ document.querySelectorAll("[data-rule-preset]").forEach((chip) => {
       $("set-member-cap").value = "25";
     }
     updateUsageRulePreview();
+    renderDraft();
   });
 });
 
 $("btn-jump-rules").addEventListener("click", () => {
   const settingsBtn = document.querySelector('.index-tab[data-tab="settings"]');
   if (settingsBtn) settingsBtn.click();
-  $("usage-rules-box")?.scrollIntoView({ behavior: "smooth", block: "center" });
+  showPreference("usage");
 });
 
 $("btn-open-create-group")?.addEventListener("click", openCreateGroupModal);
@@ -2228,6 +2258,7 @@ $("btn-confirm-apply-template")?.addEventListener("click", async () => {
   try {
     const payload = {
       ...state.patch,
+      expectedRuleVersion: Number(state.freshSettings.rule_version || 1),
       ...(changeNote && state.willBumpRuleVersion ? { change_note: changeNote } : {}),
     };
     const res = await api(withGroupQuery("/api/admin/settings", state.groupId), {
@@ -2243,7 +2274,7 @@ $("btn-confirm-apply-template")?.addEventListener("click", async () => {
         ? `已将模板「${state.template.name}」应用到「${state.groupName}」（规则版本 v${nextVer}）`
         : `已将模板「${state.template.name}」配置应用到「${state.groupName}」`
     );
-    await refreshAll({ forceRefillForms: true });
+    await refreshAll();
   } catch (err) {
     if (errBox && errText) {
       errText.textContent = "覆盖应用失败：" + (err?.message || "请重试");
@@ -2281,6 +2312,10 @@ document.querySelectorAll('input[name="add-member-role"]').forEach((el) => {
 });
 
 $("btn-open-add-member").addEventListener("click", () => {
+  if (!dashboardReady || !currentDash || activeGroupId !== currentDash.group?.id) return showToast("请先刷新当前家庭组。");
+  addingToGroup = { id: activeGroupId, prepaid: isPrepaidMode(), version: currentDash.settings.rule_version };
+  $("add-init-yuan").value = $("add-init-yuan").defaultValue;
+  $("add-low-yuan").value = (nonNegNumOrDefault(currentDash.settings.default_low_balance_fen, 200) / 100).toFixed(2);
   $("add-name").value = "";
   $("add-note").value = "";
   $("add-lock-email").value = "";
@@ -2415,6 +2450,7 @@ void bindEmailHashPreview(
 $("btn-confirm-create-group")?.addEventListener("click", async () => {
   const btn = $("btn-confirm-create-group");
   if (btn.disabled) return;
+  if (!canLeaveGroup()) return;
   const name = $("create-group-name").value.trim();
   if (!name) return showToast("请先填写家庭组名称");
   const rawEmail = $("create-group-owner-email").value.trim();
@@ -2466,6 +2502,7 @@ $("btn-confirm-create-group")?.addEventListener("click", async () => {
 });
 
 $("btn-archive-current-group")?.addEventListener("click", async () => {
+  if (!canLeaveGroup()) return;
   const targetGroupId = currentDash?.group?.id || activeGroupId;
   const curName = currentDash?.group?.name || currentDash?.settings?.family_name || targetGroupId;
   if (!confirm(`确认归档家庭组「${curName}」吗？归档后会从顶部切换轨隐藏，成员历史余额与对账记录将完整保留，日后可随时在设置中恢复。`)) {
@@ -2510,7 +2547,14 @@ $("btn-confirm-add-member").addEventListener("click", async () => {
     document.querySelector('input[name="add-join-stage"]:checked')?.value === "active"
       ? "active"
       : "pending_join";
+  if (btn.disabled) return;
+  if (!dashboardReady || !addingToGroup || addingToGroup.id !== activeGroupId ||
+      addingToGroup.id !== currentDash?.group?.id || addingToGroup.prepaid !== isPrepaidMode() ||
+      addingToGroup.version !== currentDash.settings.rule_version) {
+    return showToast("家庭组或规则有变化，请刷新后重新添加。");
+  }
   const prepaid = isPrepaidMode() && role !== "co_owner";
+  if (prepaid && (!$("add-init-yuan").reportValidity() || !$("add-low-yuan").reportValidity())) return;
   btn.disabled = true;
   try {
     const out = await api(withGroupQuery("/api/admin/members"), {
@@ -2519,8 +2563,9 @@ $("btn-confirm-add-member").addEventListener("click", async () => {
         name,
         role,
         joinStage,
-        initialBalanceFen: prepaid ? Math.round((Number($("add-init-yuan").value) || 0) * 100) : 0,
-        lowBalanceFen: prepaid ? Math.round((Number($("add-low-yuan").value) || 2) * 100) : role === "co_owner" ? 0 : 200,
+        expectedRuleVersion: addingToGroup.version,
+        initialBalanceFen: prepaid ? Math.round(Number($("add-init-yuan").value) * 100) : 0,
+        lowBalanceFen: prepaid ? Math.round(Number($("add-low-yuan").value) * 100) : role === "co_owner" ? 0 : 200,
         note: $("add-note").value.trim(),
         boundAccountHash,
         boundAccountLockedByAdmin: Boolean(boundAccountHash),
@@ -2623,6 +2668,7 @@ $("btn-clear-shared-hash").addEventListener("click", () => {
 
 $("btn-save-isolation").addEventListener("click", async () => {
   const targetGroupId = currentDash?.group?.id || activeGroupId;
+  if (!dashboardReady || targetGroupId !== activeGroupId) return showToast("请先刷新当前家庭组。");
   const mode = document.querySelector('input[name="account-isolation-mode"]:checked')?.value || "per_member_lock";
   const planTier = $("set-plan-tier").value || "auto";
   const typedEmail = $("set-shared-email").value.trim();
@@ -2648,7 +2694,7 @@ $("btn-save-isolation").addEventListener("click", async () => {
     $("set-shared-email").value = "";
     isolationFormDirty = false;
     showToast("账号归属锁与套餐档位已保存");
-    await refreshAll({ forceRefillForms: true });
+    await refreshAll();
   } catch (err) {
     showToast(err.message);
   } finally {
@@ -2701,39 +2747,87 @@ $("btn-confirm-topup").addEventListener("click", async () => {
   }
 });
 
-for (const id of [
-  "set-family-name",
-  "set-gem-price",
-  "set-3p-price",
-  "set-3p-linked-sub",
-  "set-3p-linked-over",
-  "set-pool-floor",
-  "set-member-cap",
-  "set-owner-reclaim-hours",
-  "set-owner-reclaim-threshold",
-  "set-usage-note",
-  "set-warn-pct",
-  "set-crit-pct",
-]) {
-  $(id)?.addEventListener("input", () => {
-    settingsFormDirty = true;
-  });
+function showPreference(section) {
+  for (const nav of document.querySelectorAll("[data-pref]")) {
+    const selected = nav.dataset.pref === section;
+    nav.setAttribute("aria-pressed", String(selected));
+    $(nav.getAttribute("aria-controls")).hidden = !selected;
+  }
+  $("pref-actions").hidden = !["billing", "usage", "sync"].includes(section);
+  if ($("view-settings").getBoundingClientRect().top < 0) $("view-settings").scrollIntoView({ block: "start" });
 }
-for (const id of [
-  "set-show-peers",
-  "set-broadcast-blackhole",
-  "set-apply-cap-owner",
-  "set-restrict-3p",
-  "set-owner-reclaim-enabled",
-]) {
-  $(id)?.addEventListener("change", () => {
-    settingsFormDirty = true;
-  });
+function canLeaveGroup() {
+  if (savingRules) return false;
+  return !(settingsFormDirty || isolationFormDirty) || confirm("切换后会丢弃当前组未保存的更改，继续吗？");
 }
-document.querySelectorAll('input[name="ledger-mode"], input[name="tp-pricing-mode"], input[name="quota-authority"]').forEach((el) => {
-  el.addEventListener("change", () => {
-    settingsFormDirty = true;
-  });
+function getDraft() {
+  const rules = collectSettingsFormRules();
+  const { patch, willBumpRuleVersion } = computeTemplateDiff(draftBase, rules);
+  patch.family_name = $("set-family-name").value.trim() || "家庭组共享额度看板";
+  if (!rules.owner_reclaim_enabled) {
+    delete patch.owner_reclaim_hours;
+    delete patch.owner_reclaim_threshold_pct;
+  }
+  // 只提交主动更改，避免定时刷新后把其他窗口修改的显示设置、单价或组名写回去。
+  const changes = Object.fromEntries(Object.entries(patch).filter(([k,v]) => draftBase[k] !== v));
+  const numeric = document.querySelectorAll(".pref-pane.settings-panel input[type=number]");
+  const invalid = [...numeric].find(el => !el.closest(".sub-box[hidden], .field-pair[hidden], .form-field[hidden]") &&
+    (el.value === "" || !el.validity.valid));
+  const badPrice = rules.ledger_mode === "prepaid" && rules.third_party_pricing_mode === "linked_gemini" &&
+    rules.third_party_linked_sub_fen_per_pct > rules.third_party_linked_over_fen_per_pct;
+  const error = invalid ? "请检查" + $("view-settings").querySelector('label[for="' + invalid.id + '"]').textContent :
+    badPrice ? "补贴价不能高于超出部分的单价" : "";
+  return { changes, willBumpRuleVersion, error, invalid };
+}
+function renderDraft() {
+  const impact = $("pref-impact");
+  const save = $("btn-save-settings");
+  save.disabled = true;
+  if (!draftBase) {
+    impact.textContent = "等待连接家庭组";
+    return;
+  }
+  const { changes, willBumpRuleVersion, error, invalid } = getDraft();
+  const keys = Object.keys(changes);
+  const ver = Number(draftBase.rule_version || 1);
+  const stale = ver !== Number(currentDash.settings.rule_version || 1);
+  const sections = new Set(keys.map(k =>
+    /^(ledger_mode|gemini_|third_party_|default_low_balance)/.test(k) ? "billing" :
+    /^(pool_|member_|apply_cap|restrict_|owner_reclaim_|usage_rule_note)/.test(k) ? "usage" : "sync"));
+  if (invalid) sections.add(invalid.closest(".pref-pane").id.slice(5));
+  settingsFormDirty = Boolean(keys.length || error);
+  for (const nav of document.querySelectorAll("[data-pref]")) {
+    nav.toggleAttribute("data-dirty", sections.has(nav.dataset.pref) ||
+      (nav.dataset.pref === "account" && isolationFormDirty) || (nav.dataset.pref === "storage" && consoleCfgFormDirty));
+  }
+  $("billing-context").textContent = (currentDash.group?.name || draftBase.family_name) +
+    " · 规则 v" + ver + " · " + (draftBase.ledger_mode === "prepaid" ? "正在按量扣费" : "当前不扣费");
+  const warning = !dashboardReady ? "连接中断，请刷新后再保存。" :
+    stale ? "规则已更新，请放弃旧草稿并重新核对。" : error;
+  impact.dataset.impact = warning ? "warn" : settingsFormDirty ? "changed" : "";
+  impact.textContent = warning || (savingRules ? "正在保存…" :
+    !settingsFormDirty ? "规则 v" + ver + " · 暂无更改" :
+    willBumpRuleVersion ? "保存后升至 v" + (ver + 1) + "，普通成员需重新确认。" :
+      "规则仍为 v" + ver + "，成员无需重新确认。");
+  $("pref-reset").hidden = !settingsFormDirty && !stale;
+  $("pref-reset").disabled = savingRules;
+  save.disabled = !!warning || !settingsFormDirty || savingRules;
+  save.textContent = sections.size > 1 ? "保存 " + sections.size + " 个分区" : "保存看板规则";
+}
+document.querySelectorAll("[data-pref]").forEach(nav => {
+  nav.addEventListener("click", () => showPreference(nav.dataset.pref));
+});
+for (const evt of ["input", "change"]) $("view-settings").addEventListener(evt, renderDraft);
+$("pref-reset").addEventListener("click", () => {
+  if (savingRules || !currentDash) return;
+  settingsFormDirty = false;
+  applyDashboard(currentDash);
+  void refreshAll();
+});
+window.addEventListener("beforeunload", e => {
+  if (!settingsFormDirty && !isolationFormDirty && !consoleCfgFormDirty) return;
+  e.preventDefault();
+  e.returnValue = "";
 });
 document.querySelectorAll('input[name="account-isolation-mode"]').forEach((el) => {
   el.addEventListener("change", () => {
@@ -2768,47 +2862,42 @@ $("set-owner-reclaim-threshold")?.addEventListener("input", updateUsageRulePrevi
 $("set-usage-note").addEventListener("input", updateUsageRulePreview);
 
 $("btn-save-settings").addEventListener("click", async () => {
-  const btn = $("btn-save-settings");
-  const targetGroupId = currentDash?.group?.id || activeGroupId;
-  const rules = collectSettingsFormRules();
-  btn.disabled = true;
+  renderDraft();
+  if ($("btn-save-settings").disabled) return;
+  const { changes, willBumpRuleVersion } = getDraft();
+  const targetGroupId = currentDash.group.id;
+  if (targetGroupId !== activeGroupId) return;
+  const expectedRuleVersion = Number(draftBase.rule_version || 1);
+  if (willBumpRuleVersion && !confirm("将「" + currentDash.group.name + "」的规则更新至 v" +
+    (expectedRuleVersion + 1) + "？普通成员需要重新确认。")) return;
+  const panes = document.querySelectorAll(".pref-pane.settings-panel");
+  savingRules = true;
+  panes.forEach(el => { el.inert = true; });
+  renderDraft();
   try {
-    await api(withGroupQuery("/api/admin/settings", targetGroupId), {
+    const result = await api(withGroupQuery("/api/admin/settings", targetGroupId), {
       method: "PATCH",
-      body: JSON.stringify({
-        family_name: $("set-family-name").value.trim() || "家庭组共享额度看板",
-        ledger_mode: rules.ledger_mode,
-        quota_snapshot_authority: rules.quota_snapshot_authority,
-        show_peer_shares_to_members: rules.show_peer_shares_to_members,
-        broadcast_blackhole_to_members: rules.broadcast_blackhole_to_members,
-        gemini_fen_per_weekly_pct: rules.gemini_fen_per_weekly_pct,
-        third_party_pricing_mode: rules.third_party_pricing_mode,
-        third_party_fen_per_weekly_pct: rules.third_party_fen_per_weekly_pct,
-        third_party_linked_sub_fen_per_pct: rules.third_party_linked_sub_fen_per_pct,
-        third_party_linked_over_fen_per_pct: rules.third_party_linked_over_fen_per_pct,
-        pool_reserve_floor_pct: rules.pool_reserve_floor_pct,
-        member_weekly_cap_pct: rules.member_weekly_cap_pct,
-        apply_cap_to_owner: rules.apply_cap_to_owner,
-        restrict_3p_for_members: rules.restrict_3p_for_members,
-        owner_reclaim_enabled: rules.owner_reclaim_enabled,
-        owner_reclaim_hours: rules.owner_reclaim_hours,
-        owner_reclaim_threshold_pct: rules.owner_reclaim_threshold_pct,
-        usage_rule_note: rules.usage_rule_note,
-        blackhole_warn_missing_pct: rules.blackhole_warn_missing_pct,
-        blackhole_critical_missing_pct: rules.blackhole_critical_missing_pct,
-      }),
+      body: JSON.stringify({ ...changes, expectedRuleVersion }),
     });
-    settingsFormDirty = false;
+    if (currentDash.group.id === targetGroupId) {
+      settingsFormDirty = false;
+      applyDashboard({ ...currentDash, settings: result.settings });
+    }
     showToast("看板规则已保存");
-    await refreshAll({ forceRefillForms: true });
+    await refreshAll();
   } catch (err) {
     showToast(err.message);
+    await refreshAll();
   } finally {
-    btn.disabled = false;
+    panes.forEach(el => { el.inert = false; });
+    savingRules = false;
+    renderDraft();
   }
 });
 
+$("cfg-admin-secret").addEventListener("input", () => { consoleCfgFormDirty = true; });
 $("btn-save-console-cfg").addEventListener("click", async () => {
+  if (!canLeaveGroup()) return;
   const mode = document.querySelector('input[name="console-mode"]:checked')?.value || "local";
   try {
     await api("/api/console-config", {
@@ -2870,7 +2959,7 @@ $("btn-demo-seed").addEventListener("click", async () => {
 });
 
 function renderConsoleUpdateUi() {
-  const curVer = String(currentUpdateMeta?.version || "1.10.0");
+  const curVer = String(currentUpdateMeta?.version || "1.10.1");
   const fallbackRel = sanitizeGithubUpdateUrl(currentUpdateMeta?.releasesUrl, DEFAULT_RELEASES_URL);
   $("console-cur-ver-badge").textContent = "v" + curVer;
   $("console-releases-link").href = sanitizeGithubUpdateUrl(currentUpdateInfo?.releasesUrl, fallbackRel);
@@ -2975,7 +3064,7 @@ async function checkConsoleUpdates(force = false) {
       if (force) {
         if (!res.ok) showToast(res.error || "更新检查未连通");
         else if (res.updateAvailable) showToast("发现新版本 v" + res.latestVersion);
-        else showToast("当前已是最新版本 v" + (res.currentVersion || currentUpdateMeta?.version || "1.10.0"));
+        else showToast("当前已是最新版本 v" + (res.currentVersion || currentUpdateMeta?.version || "1.10.1"));
       }
     }
   } catch (err) {
@@ -2991,6 +3080,7 @@ async function checkConsoleUpdates(force = false) {
 $("btn-console-update-pill").addEventListener("click", () => {
   const settingsBtn = document.querySelector('.index-tab[data-tab="settings"]');
   if (settingsBtn) settingsBtn.click();
+  showPreference("storage");
   $("console-update-panel")?.scrollIntoView({ behavior: "smooth", block: "center" });
 });
 

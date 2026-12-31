@@ -153,6 +153,7 @@ export function maskEmailForLocalDisplay(rawEmail = "") {
 export function normalizeAccountTier(raw = "") {
   const s = String(raw || "").trim().toLowerCase();
   if (s === "ultra" || s === "pro" || s === "free") return s;
+  if (/^(?:google[ _-]+ai[ _-]+)?(?:free|plus|starter)$/.test(s)) return "free";
   return "";
 }
 

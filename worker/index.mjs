@@ -1,5 +1,5 @@
 /**
- * Cloudflare Workers 云端记账中转 (v1.10.0 · 组长小号/代理组长 · 付费组 Free 降档防污染自愈 · 多家庭组 · 规则模板库 · 联动分段计费 · 免费层 0 元运行)
+ * Cloudflare Workers 云端记账中转 (v1.10.1 · 组长小号/代理组长 · 付费组 Free 降档防污染自愈 · 多家庭组 · 规则模板库 · 联动分段计费 · 免费层 0 元运行)
  *
  * 环境变量：
  * - env.DB           : Cloudflare D1 数据库绑定
@@ -7,7 +7,7 @@
  */
 import { HttpError, LedgerStore, wrapD1Adapter } from "../shared/ledger-store.mjs";
 
-const WORKER_VERSION = "1.10.0";
+const WORKER_VERSION = "1.10.1";
 const MAX_BODY_BYTES = 512 * 1024;
 
 // 与 shared/schema.sql 保持 1:1 对齐，消除外键与列定义漂移
