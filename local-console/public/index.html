@@ -229,13 +229,14 @@
         <div class="rule-callout">
           <div class="rule-callout-title">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
-            <span>未统计消耗检测说明</span>
+            <span>如何核对异常</span>
           </div>
-          <p>系统按滚动时间窗口累计比对「官方剩余额度减少量」与「全组插件上报的合理可解释消耗」。当单次或持续累计出现明显未匹配的额度下降时，会在此记录差值，方便在群内确认是否有人在未安装插件的设备、命令行或第三方转发服务中使用了账号。</p>
+          <p>看到插件文件不符时，请先让成员检查版本、重启或重装后再同步。报告来自成员设备，无法证明故意修改。旧版未校验、设备离线与文件异常会分别显示。</p>
+          <p>如果全组余量下降幅度明显大于已统计的消耗，请核对是否有未安装插件的设备或其他使用途径。系统不会代你移除任何成员。</p>
         </div>
 
         <div class="section-bar" style="margin-top:18px;">
-          <h2>提醒、规则变更与配额重置记录</h2>
+          <h2>插件、用量与规则提醒</h2>
         </div>
         <div class="alert-list" id="alert-list"></div>
       </section>
@@ -278,6 +279,10 @@
             </div>
 
             <div class="sub-box" id="prepaid-price-box" hidden>
+              <div class="offer-hint">
+                <div><strong>单人临时价</strong><div>按入组当周的 Gemini 用量分三档收取总价。其他成员沿用组价。</div></div>
+                <button type="button" class="btn-pine-soft" id="offer-create">按临时价添加</button>
+              </div>
               <div class="field-pair">
                 <div class="form-field">
                   <label for="set-gem-price">Gemini 单价（元 / 1%）</label>
@@ -584,7 +589,7 @@
             <div class="settings-panel" id="console-update-panel">
               <div class="update-panel-head">
                 <h2 style="margin:0;">版本与更新</h2>
-                <span class="status-stamp" id="console-cur-ver-badge">v1.10.1</span>
+                <span class="status-stamp" id="console-cur-ver-badge">v1.11.0</span>
               </div>
               <div class="toggle-row" style="margin-top:12px;">
                 <div>
@@ -706,6 +711,7 @@
             <input id="add-low-yuan" type="number" min="0" step="0.01" required value="2"/>
           </div>
         </div>
+        <div id="offer-home"></div>
         <div class="form-field">
           <label for="add-note">备注（选填）</label>
           <input id="add-note" type="text" placeholder="可记录常用设备或备注说明"/>
@@ -720,6 +726,35 @@
         <button class="btn-ghost" data-close-modal="modal-add-member">取消</button>
         <button class="btn-ink" id="btn-confirm-add-member">确认添加</button>
       </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="modal-offer" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="offer-edit-title">
+      <div class="modal-head"><h3 id="offer-edit-title">调整待入组成员价格</h3></div>
+      <div class="modal-body modal-body-scroll">
+        <div id="offer-edit-home"></div>
+        <div class="price-hint-line">只允许修改从未同步的待入组成员。保存后原绑定码立即失效，请把新码私发给该成员。</div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn-ghost" data-close-modal="modal-offer">取消</button>
+        <button class="btn-ink" id="offer-update">保存并换码</button>
+      </div>
+    </div>
+  </div>
+  <div id="offer-box" hidden>
+    <label class="offer-toggle"><input type="checkbox" id="offer-on"/>仅此成员使用入组当周临时价</label>
+    <div id="offer-fields" hidden>
+      <p>按本人分摊的 Gemini 周额度累计。用量为零时免费，跨档只补差，周额度重置后恢复组价。</p>
+      <div class="offer-bounds">
+        <label>第二档起点（%）<input id="offer-lower" type="number" min="0.001" max="99.999" step="0.001" required value="10"/></label>
+        <label>第二档终点（%）<input id="offer-upper" type="number" min="0.001" max="99.999" step="0.001" required value="20"/></label>
+      </div>
+      <div class="offer-row"><span>累计占比</span><span>本周总价（元）</span></div>
+      <label class="offer-row"><span id="offer-first"></span><input id="offer-low" type="number" min="0" max="100000" step="0.01" required value="8"/></label>
+      <label class="offer-row"><span id="offer-second"></span><input id="offer-mid" type="number" min="0" max="100000" step="0.01" required value="12"/></label>
+      <label class="offer-row"><span id="offer-third"></span><input id="offer-high" type="number" min="0" max="100000" step="0.01" required value="21"/></label>
+      <div id="offer-preview" aria-live="polite"></div>
     </div>
   </div>
 
@@ -738,8 +773,8 @@
         </div>
 
         <div class="invite-step">
-          <div class="step-title">1. 让朋友自行从 GitHub 官方公开页面安装插件（无需私发压缩包）</div>
-          <div class="step-sub">推荐前往 GitHub Releases 下载自动构建的插件包并核对 SHA-256，或直接克隆公开源码仓库：</div>
+          <div class="step-title">1. 安装最新版插件</div>
+          <div class="step-sub">已安装最新版的成员可以直接绑定。</div>
           <div class="code-copy-row">
             <code id="inv-releases-url">https://github.com/Curelove/agy-family-ledger/releases/latest</code>
             <button class="btn-soft" id="btn-copy-releases-url">复制下载页</button>
@@ -750,9 +785,9 @@
         </div>
 
         <div class="invite-step" style="margin-top:14px;margin-bottom:0;">
-          <div class="step-title">2. 将下方纯文本绑定码发给「<span id="inv-member-name">--</span>」</div>
+          <div class="step-title">2. 将专属绑定码私发给「<span id="inv-member-name">--</span>」</div>
           <div class="step-sub">
-            绑定码内已锁定当前规则（<strong id="inv-terms-summary">--</strong>）。日后若更改规则，成员侧边栏会明显提示并需本人确认后生效：
+            <strong id="inv-terms-summary">--</strong>
           </div>
           <div class="code-copy-row">
             <code id="inv-code-text">--</code>

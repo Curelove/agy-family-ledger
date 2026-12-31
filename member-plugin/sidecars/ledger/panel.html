@@ -847,6 +847,20 @@
   .peer-tag.danger { background: #BF3826; color: #FFFDF9; font-weight: 700; }
 
   .week-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 9px; }
+  .week-grid.gemini-only { grid-template-columns: minmax(0, 1fr); }
+  @media (max-width: 329px) {
+    .week-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+  .tier-terms { margin: 7px 0; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+  .tier-terms .tier-row {
+    display: flex; justify-content: space-between; gap: 5px; flex-wrap: wrap;
+    padding: 3px 0; border-bottom: 1px dotted var(--border); font-variant-numeric: tabular-nums;
+  }
+  .tier-terms .tier-row.current { color: var(--pine); font-weight: 700; }
+  .tier-terms .tier-foot { margin-top: 5px; }
+  #unit-price-hint, #temporary-price { min-width: 0; overflow-wrap: anywhere; line-height: 1.55; }
+  #temporary-price { flex: 1 0 100%; }
+  #temporary-price .tier-terms { margin: 0; }
 
   .balance-strip {
     margin-top: 10px; padding-top: 9px; border-top: 1px dashed var(--border);
@@ -1282,6 +1296,13 @@
     color: var(--muted);
   }
   .sync-drawer-btn { padding: 3px 9px; font-size: 11.5px; }
+  .pay-body { padding:12px; font-size:13px; line-height:1.6; }
+  .pay-body input { display:block; box-sizing:border-box; width:100%; padding:7px; margin:4px 0 8px; }
+  .pay-actions { display:flex; gap:7px; flex-wrap:wrap; }
+  #pay-message { margin-top:8px; color:var(--muted); overflow-wrap:anywhere; }
+  .pay-viewport { overflow:auto; }
+  #pay-code { display:block; width:min(100%,256px); height:auto; margin:8px auto 0; cursor:zoom-in; image-rendering:pixelated; }
+  #pay-code.zoom { width:480px; max-width:none; cursor:zoom-out; }
 </style>
 </head>
 <body>
@@ -1496,7 +1517,7 @@
       </div>
     </div>
 
-    <div class="gauge-group" style="margin-top:14px;">
+    <div id="p3-pool-group" class="gauge-group" style="margin-top:14px;">
       <div class="gauge-head">
         <span class="gauge-name"><span class="swatch p3"></span>Claude 3P 池</span>
         <span class="gauge-val">周剩余 <strong id="p3-week-pct">--</strong></span>
@@ -1563,8 +1584,23 @@
         <span class="balance-val" id="balance-display">--</span>
       </div>
       <div style="color:var(--muted);" id="unit-price-hint"></div>
+      <div id="temporary-price" hidden></div>
     </div>
   </section>
+
+  <details id="pay-panel" hidden>
+    <summary>支付宝自动充值</summary>
+    <div class="pay-body">
+      <label for="pay-amount">预存金额（元）</label>
+      <input id="pay-amount" type="number" min="0.01" max="1000" step="0.01" required placeholder="0.01 至 1000"/>
+      <div class="pay-actions">
+        <button type="button" class="primary" id="pay-create" disabled>生成付款码</button>
+        <button type="button" id="pay-refresh">刷新订单</button>
+      </div>
+      <div id="pay-message" role="status"></div>
+      <div class="pay-viewport"><canvas id="pay-code" hidden title="支付宝扫码付款，点击放大或缩小"></canvas></div>
+    </div>
+  </details>
 
   <!-- 全组成员本周期用量与近 5 小时活跃度 -->
   <section class="sheet" id="peers-card" hidden>
@@ -1738,7 +1774,7 @@ function compareSemverClient(a, b) {
 
 function renderUpdateUi(state) {
   const meta = state?.pluginMeta || {};
-  const curVer = String(meta.version || state?.clientVersion || "1.10.1");
+  const curVer = String(meta.version || state?.clientVersion || "1.11.0");
   const fallbackReleasesUrl = sanitizeGithubUpdateUrl(meta.releasesUrl, DEFAULT_RELEASES_URL);
   const autoCheck = state?.config?.autoCheckUpdates !== false;
   const isOwnerInspecting = Boolean(state?.configured && state?.ownerInspect?.active);
@@ -2177,7 +2213,7 @@ function refreshConfigActions() {
   const locked = configBusy || profileSwitchBusy || ownerInspectBusy || latestStateCache?.ownerInspect?.active;
   for (const [field, , action] of inviteForms) {
     $(field).readOnly = configBusy;
-    $(action).disabled = Boolean(locked || !$(field).value.trim());
+    $(action).disabled = Boolean(locked || !parseInviteCodePreview($(field).value)?.valid);
   }
   for (const field of ["inp-proxy", "inp-onboard-proxy", "inp-owner-onboard-proxy"]) {
     $(field).readOnly = configBusy;
@@ -2232,6 +2268,48 @@ function openAddGroup() {
 }
 
 
+// 提示只供核对。已绑定后以服务端的个人累计值和实际扣费为准。
+function tierFromInvite(value) {
+  const parts = value.split(",");
+  if (parts.length !== 5 || !parts.every(p => /^\d+(?:\.\d{1,3})?$/.test(p))) return null;
+  const [lowerPct, upperPct, lowFen, midFen, highFen] = parts.map(Number);
+  if (!(0 < lowerPct && lowerPct < upperPct && upperPct < 100) ||
+      ![lowerPct, upperPct].every(p => Math.round(p * 1000) / 1000 === p) ||
+      ![lowFen, midFen, highFen].every(f => Number.isSafeInteger(f) && f <= 10_000_000) ||
+      lowFen > midFen || midFen > highFen) return null;
+  return { lowerPct, upperPct, lowFen, midFen, highFen };
+}
+
+function tierTermsHtml(tier) {
+  if (!tier) return "";
+  const lo = Number(tier.lowerPct), hi = Number(tier.upperPct);
+  const used = Number(tier.usedPct || 0);
+  const active = tier.status === "active" && used > 0 ? (used < lo ? 0 : used <= hi ? 1 : 2) : -1;
+  const rows = [
+    ["已使用，低于 " + lo + "%", tier.lowFen],
+    [lo + "% 至 " + hi + "%（含两端）", tier.midFen],
+    ["超过 " + hi + "%", tier.highFen],
+  ].map(([label, amount], index) => {
+    const selected = index === active;
+    return '<div class="tier-row' + (selected ? ' current' : '') + '"><span>' + esc(label) +
+      '</span><span>' + (selected ? '当前档 · ' : '') + yuan(amount) + '</span></div>';
+  }).join("");
+  const status = tier.status === "active"
+    ? "计费用量 " + used + "% · 已扣 " + yuan(tier.chargedFen) +
+      (tier.resetAtMs ? " · " + fmtReset(tier.resetAtMs) : "")
+    : tier.status === "pending" ? "等待入组或同步周额度" : "";
+  return '<div class="tier-terms"><strong>入组当周 Gemini 个人累计总价</strong>' + rows +
+    (status ? '<div class="tier-foot">' + esc(status) + '</div>' : '') +
+    '<div class="tier-foot">未使用不扣费，升档只补差额。周重置后恢复组价。</div></div>';
+}
+
+// 旧版服务器与本机约定记录使用全组摘要，仅精简自动生成的价格段，保留约定正文。
+function memberRuleSummary(summary, geminiOnly) {
+  const text = String(summary || "");
+  if (!geminiOnly) return text;
+  return text.replace(/(^|常规组价为 )按量记账模式（((?:按等效单位：)?Gemini ¥[\d.]+\/(?:1%|百万))，(?:Claude )?3P [^）]*）/, "$1$2");
+}
+
 function parseInviteCodePreview(raw) {
   const s = String(raw || "").trim();
   if (!s) return null;
@@ -2277,11 +2355,17 @@ function parseInviteCodePreview(raw) {
   const pp = parseNonNeg(params.has("p") ? "p" : "pp", 180);
   const ps = parseNonNeg("ps", 60);
   const po = parseNonNeg("po", pp);
-  const gu = parseNonNeg("gu", 400);
+  const gu = parseNonNeg("gu", 80);
   const pu = parseNonNeg("pu", 200);
   const rf = parseNonNeg("rf", 0);
   const cap = parseNonNeg(params.has("mc") ? "mc" : "cap", 0);
   const r3p = params.get("r3p") === "1";
+  const ownerLike = params.get("ol") === "1";
+  const tier = params.has("tp") ? tierFromInvite(params.get("tp")) : null;
+  if (params.has("tp") && (!tier || params.getAll("tp").length > 1 || !ruleVersion ||
+      mode !== "prepaid" || isWeighted || ownerLike)) {
+    return { valid: false, error: "临时价信息不完整，请让组长重新复制绑定码。" };
+  }
   const orEnabled = params.get("or") === "1" || params.get("or") === "true";
   const orh = parseNonNeg("orh", 24) || 24;
   const ort = parseNonNeg("ort", 20) || 20;
@@ -2290,29 +2374,30 @@ function parseInviteCodePreview(raw) {
   const details = [];
   if (!mode || !ruleVersion) {
     details.push("绑定码没有完整的计费信息，请向组长核对单价和使用约定。");
+  } else if (mode === "prepaid" && ownerLike) {
+    details.push("组长和组长小号免计费");
   } else if (mode === "prepaid") {
-    if (isWeighted) {
-      details.push("加权点数计费（Gemini ¥" + (gu / 100).toFixed(2) + " / 3P ¥" + (pu / 100).toFixed(2) + "）");
-    } else if (isLinked3p) {
-      details.push(
-        "Gemini ¥" + (gp / 100).toFixed(2) + "/1% · 3P 联动分段（≤Gemini ¥" + (ps / 100).toFixed(2) + " / 超出 ¥" + (po / 100).toFixed(2) + "）"
-      );
-    } else {
-      details.push("按比例单价 Gemini ¥" + (gp / 100).toFixed(2) + "/1% · 3P ¥" + (pp / 100).toFixed(2) + "/1%");
+    details.push(isWeighted ? "Gemini " + yuan(gu) + "/百万等效单位"
+      : (tier ? "下周期 Gemini " : "Gemini ") + yuan(gp) + "/1%");
+    if (!r3p) {
+      details.push(isWeighted ? "Claude 3P " + yuan(pu) + "/百万等效单位"
+        : isLinked3p ? "Claude 3P 联动分段，不超过本人 Gemini 用量的部分 " + yuan(ps) + "/1%，超出部分 " + yuan(po) + "/1%"
+        : "Claude 3P " + yuan(pp) + "/1%");
     }
   } else {
     details.push("仅统计并展示全组剩余额度与占比，不扣余额");
   }
   if (rf > 0) details.push("保留底线 " + rf + "%");
-  if (cap > 0) details.push("单人上限 " + cap + "%");
-  if (r3p) details.push("普通成员禁用 3P 池");
+  if (cap > 0 && (!ownerLike || params.get("ao") !== "0")) details.push("单人上限 " + cap + "%");
+  if (r3p && !ownerLike) details.push("仅限 Gemini，禁用 Claude 3P");
   if (orEnabled) details.push("重置前 " + orh + "h 余量超 " + ort + "% 组长回收");
 
   return {
     valid: true,
     hostLabel,
     mode,
-    modeLabel: !mode || !ruleVersion ? "规则待核对" : mode === "prepaid" ? "按量预存" : "只看用量",
+    modeLabel: !mode || !ruleVersion ? "规则待核对" : ownerLike ? "组长档案" : tier ? "临时总价" : mode === "prepaid" ? "按量预存" : "只看用量",
+    tier,
     ruleVersion,
     pendingJoin,
     detailText: details.join(" · "),
@@ -2343,7 +2428,7 @@ function renderInviteCodePreview(raw, boxEl) {
     (info.ruleVersion ? '<span class="invite-preview-tag">规则 v' + Number(info.ruleVersion) + "</span>" : "") +
     (info.pendingJoin ? '<span class="invite-preview-tag">待入组</span>' : "") +
     "</div>" +
-    '<div>' + esc(info.hostLabel) + "</div><div>" + esc(info.detailText) + "</div>" +
+    '<div>' + esc(info.hostLabel) + "</div>" + tierTermsHtml(info.tier) + "<div>" + esc(info.detailText) + "</div>" +
     pendingHtml;
 }
 
@@ -2412,7 +2497,7 @@ function renderOwnerInspectUi(state) {
 
   if (oi.active) {
     const diag = oi.diagnostics || {};
-    const curVer = String(state?.pluginMeta?.version || state?.clientVersion || "1.10.1");
+    const curVer = String(state?.pluginMeta?.version || state?.clientVersion || "1.11.0");
     const mVer = String(diag.lastClientVersion || "").trim();
     const isOutdated = Boolean(mVer && compareSemverClient(mVer, curVer) < 0);
     const verHtml = mVer
@@ -2937,6 +3022,12 @@ function resetEmptyMemberDom() {
   $("usage-rules-card").hidden = true;
   $("my-gem-pct").textContent = "0.00%";
   $("my-3p-pct").textContent = "0.00%";
+  $("p3-pool-group").hidden = true;
+  $("my-3p-cell").hidden = true;
+  $("my-gem-cell").parentElement.classList.add("gemini-only");
+  $("temporary-price").hidden = true;
+  $("temporary-price").textContent = "";
+  $("unit-price-hint").textContent = "";
   $("my-gem-cost").hidden = true;
   $("my-3p-cost").hidden = true;
   $("my-gem-cell").className = "stat-cell";
@@ -2948,6 +3039,123 @@ function resetEmptyMemberDom() {
   $("rule-log-details").hidden = true;
 }
 
+let payProfile = "", payOrder = null, payTimer = 0, paySeq = 0;
+
+function renderRecharge(state) {
+  const p = state.multiGroup || {}, m = state.memberView;
+  const active = state.configured && m?.onlineRecharge === true && m.role === "member" && m.status === "active" &&
+    m.joinStage === "active" && !state.ownerInspect?.active && !state.ruleMismatch?.mismatch &&
+    state.accountGuard?.collectionState === "ACTIVE_MATCH" && state.accountGuard.identityAvailable &&
+    state.accountGuard.currentLoggedIn && !state.accountBlocked && !p.isViewingBystander &&
+    p.viewedProfileId && p.viewedProfileId === p.activeCollectProfileId ? p.viewedProfileId : "";
+  if (payProfile !== active) {
+    payProfile = active;
+    $("pay-panel").open = false;
+    clearPayment();
+  }
+  $("pay-panel").hidden = !active;
+}
+
+function clearPayment() {
+  paySeq++;
+  clearTimeout(payTimer);
+  payOrder = null;
+  $("pay-code").hidden = true;
+  $("pay-code").width = 1;
+  $("pay-code").classList.remove("zoom");
+  $("pay-message").textContent = "";
+  $("pay-amount").value = "";
+  $("pay-amount").disabled = false;
+  $("pay-create").disabled = true;
+  $("pay-refresh").disabled = false;
+  $("pay-create").textContent = "生成付款码";
+}
+
+function paintCode(rows) {
+  if (!Array.isArray(rows) || rows.length < 21 || rows.length > 177 ||
+      rows.some(s => typeof s !== "string" || s.length !== rows.length || /[^01]/.test(s)))
+    throw new Error("未取得有效订单码，请重新查询。");
+  const canvas = $("pay-code"), scale = 8;
+  canvas.width = canvas.height = (rows.length + 8) * scale;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.fillStyle = "#000";
+  rows.forEach((row,y) => [...row].forEach((bit,x) => {
+    if (bit === "1") ctx.fillRect((x + 4)*scale, (y + 4)*scale, scale, scale);
+  }));
+  canvas.hidden = false;
+}
+
+async function paymentRequest(create = false, quiet = false) {
+  if (!payProfile || !$("pay-panel").open) return;
+  const input = $("pay-amount"), msg = $("pay-message");
+  const body = {profileId:payProfile};
+  if (create) {
+    if (!input.disabled && !input.reportValidity()) return;
+    body.amountFen = Math.round(input.valueAsNumber * 100);
+    if (!Number.isSafeInteger(body.amountFen) || body.amountFen < 1 || body.amountFen > 100000) return;
+  }
+  clearTimeout(payTimer);
+  const seq = ++paySeq;
+  $("pay-create").disabled = $("pay-refresh").disabled = true;
+  input.disabled = true;
+  if (!quiet) msg.textContent = create ? "正在获取本单付款码…" : "正在核对订单…";
+  try {
+    const res = await fetch("/api/recharge", { method:"POST", headers:postHeaders(), body:JSON.stringify(body) });
+    const result = await res.json();
+    if (seq !== paySeq) return;
+    if (!result.ok) throw new Error(result.error || "订单查询失败");
+    if (result.mode !== "alipay") {
+      clearPayment();
+      $("pay-panel").hidden = true;
+      return;
+    }
+    const order = result.order;
+    if (!order || order.status !== "created" || order.orderId !== payOrder?.orderId) {
+      $("pay-code").hidden = true;
+      $("pay-code").width = 1;
+    }
+    if (order?.status === "created") {
+      if (create && order.amountFen !== body.amountFen) throw new Error("订单金额已变化，请重新查询。");
+      payOrder = order;
+      input.value = (order.amountFen / 100).toFixed(2);
+      if (result.qrRows) paintCode(result.qrRows);
+      const end = new Date(order.expiresAt);
+      msg.textContent = "待付款 " + yuan(order.amountFen) + " · 单号尾号 " + order.code +
+        " · " + end.toLocaleTimeString() + " 到期。请核对支付宝收款人及金额，已付请勿再扫。";
+      $("pay-create").textContent = "查看原付款码";
+      $("pay-create").disabled = !$("pay-code").hidden;
+      if (Date.now() < end.getTime()) payTimer = setTimeout(() => paymentRequest(false,true), 8000);
+      else { $("pay-code").hidden = true; msg.textContent = "请核对系统时间并刷新订单。"; }
+    } else {
+      const paid = order?.status === "credited";
+      const justPaid = paid && payOrder?.orderId === order.orderId;
+      payOrder = null;
+      msg.textContent = paid ? "最近一笔 " + yuan(order.amountFen) + " 已入账 · 尾号 " + order.code :
+        order ? "上笔订单已到期。如已付款请先核对余额，勿重复支付。" : "付款后由支付宝通知云端，到账后自动更新余额。";
+      if (paid) input.value = "";
+      input.disabled = false;
+      $("pay-create").textContent = "生成付款码";
+      $("pay-create").disabled = false;
+      if (justPaid) void triggerManualSync();
+    }
+  } catch (err) {
+    if (seq !== paySeq) return;
+    $("pay-code").hidden = true;
+    msg.textContent = (err.message || "暂时无法查询订单") + "。请刷新订单，已付勿重复支付。";
+  } finally {
+    if (seq === paySeq) $("pay-refresh").disabled = false;
+  }
+}
+$("pay-panel").addEventListener("toggle", () => {
+  if ($("pay-panel").open) void paymentRequest();
+  else clearPayment();
+});
+$("pay-code").addEventListener("click", () => $("pay-code").classList.toggle("zoom"));
+$("pay-create").addEventListener("click", () => paymentRequest(true));
+$("pay-refresh").addEventListener("click", () => paymentRequest());
+
 function commitState(st) {
   stateRenderSeq++;
   render(st);
@@ -2956,6 +3164,7 @@ function commitState(st) {
 function render(state) {
   latestStateCache = state;
   renderUpdateUi(state);
+  renderRecharge(state);
 
   const mv = state.memberView;
   const dot = $("sync-dot");
@@ -3066,6 +3275,8 @@ function render(state) {
   }
 
   const rm = state.ruleMismatch;
+  const restrict3p = Boolean(mv?.usageRules?.restrict3pForMembers ?? mv?.pricing?.restrict3pForMembers);
+  const geminiOnly = restrict3p && !isOwnerLike(mv?.role);
   $("rule-change-card").hidden = !Boolean(state.configured && rm && rm.mismatch);
   const btnConfirmRules = $("btn-confirm-rules");
   const btnUnbindReject = $("btn-unbind-reject");
@@ -3085,8 +3296,8 @@ function render(state) {
       $("rule-alert-title").textContent = "看板规则或单价已更新，需要你确认";
       $("rule-alert-desc").textContent = "在你点击确认前，系统不会按新单价自动扣费。";
     }
-    $("rule-diff-old").textContent = rm.agreedSummary || "原约定规则";
-    $("rule-diff-new").textContent = rm.currentSummary || "云端新规则";
+    $("rule-diff-old").textContent = memberRuleSummary(rm.agreedSummary || "原约定规则", geminiOnly);
+    $("rule-diff-new").textContent = memberRuleSummary(rm.currentSummary || "云端新规则", geminiOnly);
   }
 
   if (!mv) {
@@ -3103,12 +3314,20 @@ function render(state) {
   const ur = mv.usageRules || {};
   const floorPct = Number(ur.poolReserveFloorPct || 0);
   const capPct = Number(ur.memberWeeklyCapPct || 0);
-  const restrict3p = Boolean(ur.restrict3pForMembers);
   const p3Violated = Boolean(ur.poolRestriction?.thirdPartyViolated);
   const fmtLimit = (v) => (Number.isInteger(v) ? v + "%" : v.toFixed(1) + "%");
 
   const isOwnerLikeSelf = isOwnerLike(mv.role);
   const isCoOwnerSelf = mv.role === "co_owner";
+  const temporary = isPrepaid && !isOwnerLikeSelf && ["pending", "active"].includes(mv.temporaryPricing?.status)
+    ? mv.temporaryPricing : null;
+  const keepPersonal3p = !geminiOnly || p3Violated || Number(mv.weekSummary?.thirdPartyPct || 0) > 0 ||
+    Number(mv.weekSummary?.thirdPartyChargeFen || 0) !== 0;
+  $("p3-pool-group").hidden = geminiOnly;
+  $("my-3p-cell").hidden = !keepPersonal3p;
+  $("my-gem-cell").parentElement.classList.toggle("gemini-only", !keepPersonal3p);
+  $("temporary-price").hidden = !temporary;
+  $("temporary-price").innerHTML = tierTermsHtml(temporary);
   $("family-title").textContent = mv.pricing?.familyName || "家庭组额度看板";
   const selfCleanName =
     String(mv.name || "").replace(/[（(]我自己[）)]$/, "").trim() ||
@@ -3124,7 +3343,11 @@ function render(state) {
           : selfCleanName + "（组长小号）"
         : selfCleanName;
 
-  $("my-gem-pct").textContent = (mv.weekSummary?.geminiPct || 0).toFixed(2) + "%";
+  // 周汇总为两位小数，临时价按三位判档。仅补足精度，不能抹去尚未确认规则期间的免扣用量。
+  const gemPct = Number(mv.weekSummary?.geminiPct || 0);
+  const ratedPct = temporary?.usedPct;
+  const showPrecise = Number.isFinite(ratedPct) && Math.round(ratedPct * 100) / 100 === gemPct && gemPct !== ratedPct;
+  $("my-gem-pct").textContent = (showPrecise ? ratedPct.toFixed(3) : gemPct.toFixed(2)) + "%";
   $("my-3p-pct").textContent = (mv.weekSummary?.thirdPartyPct || 0).toFixed(2) + "%";
 
   const capApplies = Boolean(ur.memberCap?.applies && capPct > 0);
@@ -3138,7 +3361,7 @@ function render(state) {
     gemSubParts.push(isOwnerLikeSelf ? ownerExemptLabel : yuan(mv.weekSummary?.geminiChargeFen));
     if (isOwnerLikeSelf) {
       p3SubParts.push(ownerExemptLabel);
-    } else if (linked3p?.enabled) {
+    } else if (!geminiOnly && linked3p?.enabled) {
       p3SubParts.push(yuan(mv.weekSummary?.thirdPartyChargeFen));
       p3LinkedDetail =
         "补贴 " +
@@ -3152,19 +3375,19 @@ function render(state) {
   }
   if (capApplies) {
     gemSubParts.push(ur.memberCap?.geminiReached ? "已达上限 " + fmtLimit(capPct) : "上限参考 " + fmtLimit(capPct));
-    if (!p3Violated) {
+    if (!geminiOnly && !p3Violated) {
       p3SubParts.push(ur.memberCap?.thirdPartyReached ? "已达上限 " + fmtLimit(capPct) : "上限参考 " + fmtLimit(capPct));
     }
   }
   if (p3Violated) {
-    p3SubParts.push("违反禁用 3P");
+    p3SubParts.push("约定外使用");
   }
   $("my-gem-cost").hidden = gemSubParts.length === 0;
   $("my-3p-cost").hidden = p3SubParts.length === 0 && !p3LinkedDetail;
   $("my-gem-cost").textContent = gemSubParts.join(" · ");
   if (p3LinkedDetail) {
     $("my-3p-cost").innerHTML =
-      "<div>" + esc(p3SubParts.join(" · ")) + '</div><div style="white-space:nowrap;">' + esc(p3LinkedDetail) + "</div>";
+      "<div>" + esc(p3SubParts.join(" · ")) + "</div><div>" + esc(p3LinkedDetail) + "</div>";
   } else {
     $("my-3p-cost").textContent = p3SubParts.join(" · ");
   }
@@ -3198,8 +3421,11 @@ function render(state) {
     balEl.textContent = yuan(mv.balanceFen);
     balEl.className = "balance-val" + (mv.isDepleted ? " depleted" : mv.isLowBalance ? " low" : "");
     $("prepaid-strip").className = "balance-strip" + (mv.isDepleted ? " depleted" : "");
+    const gemRate = (temporary ? "下周期 Gemini " : "Gemini ") + yuan(mv.pricing?.geminiFenPerWeeklyPct) + "/1%";
     if (mv.pricing?.pricingMode === "weighted_units") {
-      $("unit-price-hint").textContent = mv.pricing?.summaryText || "";
+      $("unit-price-hint").textContent = memberRuleSummary(mv.pricing?.summaryText, geminiOnly).split("｜约定：")[0];
+    } else if (geminiOnly) {
+      $("unit-price-hint").textContent = gemRate;
     } else if (isLinked3pActive) {
       const subFen = mv.pricing?.thirdPartyLinkedSubFenPerPct ?? linked3p?.subFenPerPct ?? 60;
       const overFen =
@@ -3208,10 +3434,10 @@ function render(state) {
         mv.pricing?.thirdPartyFenPerWeeklyPct ??
         120;
       $("unit-price-hint").textContent =
-        "Gemini " + yuan(mv.pricing?.geminiFenPerWeeklyPct) + "/1% · 3P ≤Gemini " + yuan(subFen) + " / 超出 " + yuan(overFen);
+        gemRate + " · 3P ≤Gemini " + yuan(subFen) + " / 超出 " + yuan(overFen);
     } else {
       $("unit-price-hint").textContent =
-        "Gemini " + yuan(mv.pricing?.geminiFenPerWeeklyPct) + "/1% · 3P " + yuan(mv.pricing?.thirdPartyFenPerWeeklyPct) + "/1%";
+        gemRate + " · 3P " + yuan(mv.pricing?.thirdPartyFenPerWeeklyPct) + "/1%";
     }
 
     if (mv.isDepleted) {
@@ -3279,12 +3505,12 @@ function render(state) {
   }
 
   // 4) 全组总池触及保留底线（琥珀强提醒）
-  if (ur.poolFloor?.geminiReached || ur.poolFloor?.thirdPartyReached) {
+  if (ur.poolFloor?.geminiReached || (!geminiOnly && ur.poolFloor?.thirdPartyReached)) {
     const floorParts = [];
     if (ur.poolFloor?.geminiReached) {
       floorParts.push("Gemini 4 周剩余 " + pctText(ur.poolFloor.geminiRemainingPct));
     }
-    if (ur.poolFloor?.thirdPartyReached) {
+    if (!geminiOnly && ur.poolFloor?.thirdPartyReached) {
       floorParts.push("Claude 3P 周剩余 " + pctText(ur.poolFloor.thirdPartyRemainingPct));
     }
     alertCards.push({
@@ -3314,6 +3540,10 @@ function render(state) {
         icon = "clock";
         badge = "余量回收";
         fallbackTitle = "距重置临近且剩余额度充足，可切号回收";
+      } else if (kind === "plugin_integrity") {
+        icon = "shield";
+        badge = "插件待核对";
+        fallbackTitle = "成员插件校验异常";
       } else if (kind === "tier_degraded") {
         level = "warning";
         icon = "shield";
@@ -3371,7 +3601,7 @@ function render(state) {
 
   // 全组使用约定卡片（仅当组长配置了至少一项约定时显示）
   const hasReclaimRule = Boolean(ur.ownerReclaim?.enabled);
-  const showUsageRulesCard = Boolean(ur.hasUsageRules || hasReclaimRule);
+  const showUsageRulesCard = Boolean(ur.hasUsageRules || hasReclaimRule || restrict3p);
   $("usage-rules-card").hidden = !showUsageRulesCard;
   if (showUsageRulesCard) {
     const rVer = Number(mv.pricing?.ruleVersion || 1);
@@ -3392,7 +3622,7 @@ function render(state) {
     }
     if (restrict3p) {
       ruleItems.push(
-        '<div class="rule-item"><strong>模型池限制：</strong>仅限使用 <strong>Gemini 池</strong><span class="scope-pill danger">普通成员禁用 3P</span></div>'
+        '<div class="rule-item">普通成员仅限 <strong>Gemini</strong>，禁用 Claude 3P</div>'
       );
     }
     if (hasReclaimRule) {
@@ -3490,8 +3720,8 @@ function render(state) {
       .slice(0, 6)
       .map(
         (r) =>
-          '<div class="tx-row"><div><div>v' + Number(r.rule_version) + "：" + esc(r.next_summary) +
-          '</div><div style="color:var(--muted)">' + fmtShortTime(r.created_at) + " · 原为：" + esc(r.prev_summary) + "</div></div></div>"
+          '<div class="tx-row"><div><div>v' + Number(r.rule_version) + "：" + esc(memberRuleSummary(r.next_summary, geminiOnly)) +
+          '</div><div style="color:var(--muted)">' + fmtShortTime(r.created_at) + " · 原为：" + esc(memberRuleSummary(r.prev_summary, geminiOnly)) + "</div></div></div>"
       )
       .join("");
   }
@@ -3516,11 +3746,13 @@ function render(state) {
             const feeCls = isRebate ? "tx-pos" : chargeFen > 0 ? "tx-neg" : "tx-zero";
             const feeText = isRebate ? "+" + yuan(-chargeFen) : chargeFen > 0 ? "-" + yuan(chargeFen) : "¥0.00";
             const pricingNote = String(a.pricing_note || "").trim();
+            const temporaryBill = pricingNote.startsWith("[临时总价]");
             const titleLine = isRebate
               ? poolLabel + " 补贴退差返还"
-              : poolLabel + " 分摊 " + Number(a.attributed_pct || 0).toFixed(2) + "%（当次占 " + sharePct + "%）";
+              : poolLabel + " 分摊 " + Number(a.attributed_pct || 0).toFixed(temporaryBill ? 3 : 2) + "%（当次占 " + sharePct + "%）";
             const metaLine = isRebate
               ? fmtShortTime(a.created_at) + " · 联动补贴退差"
+              : temporaryBill ? fmtShortTime(a.created_at)
               : fmtShortTime(a.created_at) + " · 单价 " + yuan(a.unit_price_fen_per_pct) + "/1%";
             const noteHtml = pricingNote ? '<div class="tx-note">' + esc(pricingNote) + "</div>" : "";
             return (
@@ -3562,7 +3794,7 @@ function render(state) {
         rcs
           .slice(0, 4)
           .map((r) => (
-            '<div class="tx-row"><div><div>v' + Number(r.rule_version) + "：" + esc(r.next_summary) +
+            '<div class="tx-row"><div><div>v' + Number(r.rule_version) + "：" + esc(memberRuleSummary(r.next_summary, geminiOnly)) +
             '</div><div style="color:var(--muted)">' + fmtShortTime(r.created_at) + "</div></div></div>"
           ))
           .join("")
@@ -4090,7 +4322,7 @@ for (const [field, preview, action] of inviteForms) {
   });
   $(action).addEventListener("click", () => {
     const payload = { inviteCode: $(field).value.trim() };
-    if (!payload.inviteCode) return;
+    if (!parseInviteCodePreview(payload.inviteCode)?.valid) return;
     if (field === "inp-add-profile") return submitConfig(action, payload, field, "/api/profile/add");
     if (field === "inp-invite") {
       payload.expectedProfileId = editingProfileId;

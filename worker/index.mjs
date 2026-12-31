@@ -1,5 +1,5 @@
 /**
- * Cloudflare Workers 云端记账中转 (v1.10.1 · 组长小号/代理组长 · 付费组 Free 降档防污染自愈 · 多家庭组 · 规则模板库 · 联动分段计费 · 免费层 0 元运行)
+ * Cloudflare Workers 云端记账中转 (v1.11.0 · 组长小号/代理组长 · 付费组 Free 降档防污染自愈 · 多家庭组 · 规则模板库 · 联动分段计费 · 免费层 0 元运行)
  *
  * 环境变量：
  * - env.DB           : Cloudflare D1 数据库绑定
@@ -7,7 +7,19 @@
  */
 import { HttpError, LedgerStore, wrapD1Adapter } from "../shared/ledger-store.mjs";
 
-const WORKER_VERSION = "1.10.1";
+import { getMemberRecharge, getAdminRecharge, createRecharge, getAlipayRecharge, saveAlipayQrCode } from "../shared/recharge.mjs";
+import { getAlipayMerchant, precreateAlipay, handleAlipayNotify } from "./alipay.mjs";
+import { qrRows } from "./qr.mjs";
+
+async function attachRechargeState(member, resolver) {
+  if (member?.role === "member" && member.status === "active" && member.joinStage === "active" &&
+      member.pricing?.ledgerMode === "prepaid" && member.accountLock?.collectionStatus === "active" &&
+      (member.accountLock.boundAccountHash || member.accountLock.sharedAccountHash) && await resolver(member.groupId)) {
+    member.onlineRecharge = true;
+  }
+}
+
+const WORKER_VERSION = "1.11.0";
 const MAX_BODY_BYTES = 512 * 1024;
 
 // 与 shared/schema.sql 保持 1:1 对齐，消除外键与列定义漂移
@@ -16,7 +28,7 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS rule_templates (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', rules_json TEXT NOT NULL, is_builtin INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS group_settings (group_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (group_id, key));
-CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member', member_token TEXT NOT NULL UNIQUE, balance_fen INTEGER NOT NULL DEFAULT 0, low_balance_fen INTEGER NOT NULL DEFAULT 200, status TEXT NOT NULL DEFAULT 'active', join_stage TEXT NOT NULL DEFAULT 'active', joined_at_ms INTEGER NOT NULL DEFAULT 0, join_probe_json TEXT NOT NULL DEFAULT '{}', accepted_rule_version INTEGER NOT NULL DEFAULT 1, bound_account_hash TEXT NOT NULL DEFAULT '', bound_account_locked_by_admin INTEGER NOT NULL DEFAULT 0, account_tier TEXT NOT NULL DEFAULT '', collection_status TEXT NOT NULL DEFAULT 'active', devices_json TEXT NOT NULL DEFAULT '{}', note TEXT NOT NULL DEFAULT '', last_seen_at TEXT, last_client_version TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member', member_token TEXT NOT NULL UNIQUE, balance_fen INTEGER NOT NULL DEFAULT 0, low_balance_fen INTEGER NOT NULL DEFAULT 200, status TEXT NOT NULL DEFAULT 'active', join_stage TEXT NOT NULL DEFAULT 'active', joined_at_ms INTEGER NOT NULL DEFAULT 0, temporary_pricing_json TEXT NOT NULL DEFAULT '', join_probe_json TEXT NOT NULL DEFAULT '{}', accepted_rule_version INTEGER NOT NULL DEFAULT 1, bound_account_hash TEXT NOT NULL DEFAULT '', bound_account_locked_by_admin INTEGER NOT NULL DEFAULT 0, account_tier TEXT NOT NULL DEFAULT '', collection_status TEXT NOT NULL DEFAULT 'active', devices_json TEXT NOT NULL DEFAULT '{}', note TEXT NOT NULL DEFAULT '', last_seen_at TEXT, last_client_version TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_members_group ON members (group_id, status, created_at);
 CREATE TABLE IF NOT EXISTS usage_reports (id TEXT PRIMARY KEY, group_id TEXT NOT NULL DEFAULT 'default', member_id TEXT NOT NULL, slice_start_ms INTEGER NOT NULL, event_ts_ms INTEGER NOT NULL DEFAULT 0, pool_key TEXT NOT NULL, model_name TEXT NOT NULL DEFAULT '', request_count INTEGER NOT NULL DEFAULT 0, uncached_input_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, weighted_units REAL NOT NULL DEFAULT 0, settled_snapshot_id INTEGER DEFAULT NULL, reported_at TEXT NOT NULL, FOREIGN KEY (member_id) REFERENCES members(id));
 CREATE INDEX IF NOT EXISTS idx_usage_reports_slice_pool ON usage_reports (slice_start_ms, pool_key);
@@ -149,6 +161,8 @@ function safeDecodeUriSegment(raw) {
 }
 
 function matchRoute(pathname, method) {
+  if (pathname === "/api/member/recharge" && (method === "GET" || method === "POST")) return { kind: "member_recharge" };
+  if (pathname === "/api/admin/recharge" && method === "GET") return { kind: "admin_recharge" };
   if (pathname === "/api/member/heartbeat" && method === "POST") return { kind: "member_heartbeat" };
   if (pathname === "/api/member/confirm-rules" && method === "POST") return { kind: "member_confirm_rules" };
   if (pathname === "/api/member/me" && method === "GET") return { kind: "member_me" };
@@ -224,6 +238,11 @@ export default {
       });
     }
 
+    if (pathname === "/api/alipay/notify" && request.method === "POST" && env?.DB) {
+      // 通知只认已有订单，在收到付款时不执行数据库初始化。
+      return handleAlipayNotify(request, env, new LedgerStore(wrapD1Adapter(env.DB)));
+    }
+
     // 1. 先匹配已知路由：未命中直接 404，非法 URL 编码直接 400，绝不触发冷启动 ensureSchema 或读体
     const route = matchRoute(pathname, request.method);
     if (!route) {
@@ -269,10 +288,21 @@ export default {
       }
 
       // ========== 成员端 API（持专属 X-Member-Token 自动路由所属家庭组，URL 零变更） ==========
+      const resolver = gid => getAlipayMerchant(env, gid);
+      if (route.kind === "member_recharge") {
+        if (request.method === "GET") return jsonResp(await getMemberRecharge(store, memberToken, resolver));
+        const body = await readJsonBodyBounded(request, 1024);
+        const out = await createRecharge(store, memberToken, {amountFen:body.amountFen}, resolver);
+        const order = await getAlipayRecharge(store, out.order.orderId);
+        const { qrCode } = await precreateAlipay(env, order);
+        const saved = await saveAlipayQrCode(store, order.orderId, qrCode);
+        return jsonResp({ ...out, qrRows: qrRows(saved) });
+      }
       if (route.kind === "member_heartbeat") {
         const body = await readJsonBodyBounded(request);
         const { nowMs: _ignoredNowMs, ...safeBody } = body;
         const res = await store.ingestHeartbeat(memberToken, safeBody);
+        await attachRechargeState(res?.member, resolver);
         return jsonResp(res);
       }
 
@@ -286,6 +316,7 @@ export default {
         const row = await store.db.first("SELECT id FROM members WHERE member_token = ?", [memberToken]);
         if (!row) return jsonResp({ ok: false, error: "无效的成员凭证" }, 401);
         const member = await store.getMemberSelfView(row.id);
+        await attachRechargeState(member, resolver);
         return jsonResp({ ok: true, member });
       }
 
@@ -335,6 +366,7 @@ export default {
         const group = await store.updateGroup(route.param, body);
         return jsonResp({ ok: true, group });
       }
+      if (route.kind === "admin_recharge") return jsonResp(await getAdminRecharge(store, groupId, resolver));
       if (route.kind === "admin_dashboard") {
         return jsonResp(await store.getAdminDashboard(undefined, groupId));
       }

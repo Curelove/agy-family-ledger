@@ -12,6 +12,8 @@
  * 7. 支持主组长（owner）与组长小号/代理组长（co_owner）同享豁免与权威水位容灾；付费组自动拦截降档 Free（送中/失订）账号以防毒化水位。
  */
 
+import { formatTemporaryPricing } from "./temporary-pricing.mjs";
+
 export const SLICE_MS = 5 * 60 * 1000; // 5 分钟统计切片
 
 export const ULTRA_EXPECTED_UNITS_PER_PCT = {
@@ -773,12 +775,22 @@ export function evaluateUsageRulesStatus({
 /**
  * 格式化可读规则摘要（用于审计日志、邀请说明与成员端变更对比）
  */
-export function formatPricingRuleSummary(settings = DEFAULT_SETTINGS) {
+export function formatPricingRuleSummary(settings = DEFAULT_SETTINGS, { memberRole, temporaryPricing } = {}) {
   const s = { ...DEFAULT_SETTINGS, ...(settings || {}) };
-  const convSummary = formatUsageConventionSummary(s);
+  const owner = isOwnerLikeRole(memberRole);
+  const restricted = memberRole === "member" && Boolean(s.restrict_3p_for_members);
+  const convSummary = formatUsageConventionSummary(owner ? { ...s, restrict_3p_for_members: false,
+    member_weekly_cap_pct: s.apply_cap_to_owner ? s.member_weekly_cap_pct : 0 } : s);
+  if (owner) return ["组长账号，免计费", convSummary].filter(Boolean).join("。");
+  const offer = s.ledger_mode === "prepaid" ? formatTemporaryPricing(temporaryPricing) : "";
   let base = "";
   if (s.ledger_mode !== "prepaid") {
     base = convSummary ? "纯看板模式" : "纯看板模式（仅统计用量占比，不计费用）";
+  } else if (restricted) {
+    const weighted = s.pricing_mode === "weighted_units";
+    const price = weighted ? nonNegNumOrDefault(s.gemini_fen_per_million_units, 80)
+      : nonNegNumOrDefault(s.gemini_fen_per_weekly_pct, 100);
+    base = "Gemini 每" + (weighted ? "百万等效单位" : " 1%") + " ¥" + (price / 100).toFixed(2);
   } else if (s.pricing_mode === "weighted_units") {
     const gm = (nonNegNumOrDefault(s.gemini_fen_per_million_units, 80) / 100).toFixed(2);
     const pm = (nonNegNumOrDefault(s.third_party_fen_per_million_units, 200) / 100).toFixed(2);
@@ -793,6 +805,7 @@ export function formatPricingRuleSummary(settings = DEFAULT_SETTINGS) {
     const pYuan = (nonNegNumOrDefault(s.third_party_fen_per_weekly_pct, 180) / 100).toFixed(2);
     base = `按量记账模式（Gemini ¥${gYuan}/1%，Claude 3P ¥${pYuan}/1%）`;
   }
+  if (offer) base = offer + " 常规组价为 " + base;
   return convSummary ? `${base}｜约定：${convSummary}` : base;
 }
 

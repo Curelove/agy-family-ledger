@@ -1,5 +1,5 @@
 /**
- * Antigravity 家庭组共享额度看板 · 本地管理控制台后端 (v1.10.1)
+ * Antigravity 家庭组共享额度看板 · 本地管理控制台后端 (v1.11.0)
  *
  * 特性：
  * - 支持 Cloudflare Workers 云端同步与本机 SQLite 离线存储切换（懒加载 node:sqlite，Node 20 可正常运行云端模式），原生支持多家庭组切换、建组、重命名、规则模板库与归档。
@@ -33,7 +33,7 @@ const CONFIG_FILE = path.join(DATA_DIR, "console_config.json");
 const LOCAL_DB_FILE = path.join(DATA_DIR, "local_ledger.sqlite");
 const GITHUB_REPO_URL = "https://github.com/Curelove/agy-family-ledger";
 const SESSION_TOKEN = crypto.randomBytes(24).toString("hex");
-const CONSOLE_VERSION = "1.10.1";
+const CONSOLE_VERSION = "1.11.0";
 const MAX_CONSOLE_BODY_BYTES = 256 * 1024;
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -874,6 +874,8 @@ async function buildMemberInviteInfo(memberId, serverPort, groupId = "default") 
 
   const inviteCode = buildInviteCode({
     serverUrl: targetUrl,
+    ownerLike: member.role === "owner" || member.role === "co_owner",
+    temporaryPricing: member.temporaryPricing,
     memberToken: member.memberToken,
     ruleVersion,
     ledgerMode,
@@ -913,7 +915,8 @@ async function buildMemberInviteInfo(memberId, serverPort, groupId = "default") 
     ruleVersion,
     accountIsolationMode,
     targetAccountHash,
-    termsSummary: formatPricingRuleSummary(s),
+    termsSummary: formatPricingRuleSummary(s, { memberRole: member.role, temporaryPricing: member.temporaryPricing }),
+    hasTemporaryPricing: Boolean(member.temporaryPricing && member.temporaryPricing.status !== "expired"),
     isLocalOnly,
     repoUrl: GITHUB_REPO_URL,
     releasesUrl: `${GITHUB_REPO_URL}/releases/latest`,
@@ -1000,7 +1003,7 @@ async function seedLocalDemoScenario(groupId = "default") {
     owner.memberToken,
     {
       nowMs: t0,
-      clientVersion: CONSOLE_VERSION,
+      clientVersion: "1.10.1", // 隔离演示数据不伪造新版程序校验结果。
       deviceId: "dev_owner000001",
       accountHash: demoOwnerHash,
       accountTier: "ultra",
@@ -1019,7 +1022,7 @@ async function seedLocalDemoScenario(groupId = "default") {
     alice.member_token || alice.memberToken,
     {
       nowMs: t1 - 2000,
-      clientVersion: CONSOLE_VERSION,
+      clientVersion: "1.10.1", // 隔离演示数据不伪造新版程序校验结果。
       deviceId: "dev_alice000001",
       accountHash: demoAliceHash,
       accountTier: "ultra",
@@ -1034,7 +1037,7 @@ async function seedLocalDemoScenario(groupId = "default") {
     bob.member_token || bob.memberToken,
     {
       nowMs: t1 - 1000,
-      clientVersion: CONSOLE_VERSION,
+      clientVersion: "1.10.1", // 隔离演示数据不伪造新版程序校验结果。
       deviceId: "dev_bob00000001",
       accountHash: demoBobHash,
       accountTier: "ultra",
@@ -1049,7 +1052,7 @@ async function seedLocalDemoScenario(groupId = "default") {
     charlie.member_token || charlie.memberToken,
     {
       nowMs: t2 - 3000,
-      clientVersion: CONSOLE_VERSION,
+      clientVersion: "1.10.1", // 隔离演示数据不伪造新版程序校验结果。
       deviceId: "dev_charlie01",
       accountHash: demoCharlieHash,
       accountTier: "free",
@@ -1068,7 +1071,7 @@ async function seedLocalDemoScenario(groupId = "default") {
     owner.memberToken,
     {
       nowMs: t1,
-      clientVersion: CONSOLE_VERSION,
+      clientVersion: "1.10.1", // 隔离演示数据不伪造新版程序校验结果。
       deviceId: "dev_owner000001",
       accountHash: demoOwnerHash,
       accountTier: "ultra",
@@ -1088,7 +1091,7 @@ async function seedLocalDemoScenario(groupId = "default") {
     alice.member_token || alice.memberToken,
     {
       nowMs: t2 - 1000,
-      clientVersion: CONSOLE_VERSION,
+      clientVersion: "1.10.1", // 隔离演示数据不伪造新版程序校验结果。
       deviceId: "dev_alice000002",
       accountHash: demoAliceHash,
       accountTier: "ultra",
@@ -1103,7 +1106,7 @@ async function seedLocalDemoScenario(groupId = "default") {
     bob.member_token || bob.memberToken,
     {
       nowMs: t2 - 500,
-      clientVersion: CONSOLE_VERSION,
+      clientVersion: "1.10.1", // 隔离演示数据不伪造新版程序校验结果。
       deviceId: "dev_bob00000001",
       accountHash: "d4e5f60123456789abcd",
       collectionStatus: "paused_account_mismatch",
@@ -1116,7 +1119,7 @@ async function seedLocalDemoScenario(groupId = "default") {
     owner.memberToken,
     {
       nowMs: t2,
-      clientVersion: CONSOLE_VERSION,
+      clientVersion: "1.10.1", // 隔离演示数据不伪造新版程序校验结果。
       deviceId: "dev_owner000001",
       accountHash: demoOwnerHash,
       accountTier: "ultra",

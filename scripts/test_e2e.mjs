@@ -2919,7 +2919,7 @@ try {
     await storeM.ensureSchema(SCHEMA_SQL);
 
     const verRow = await storeM.db.first("SELECT value FROM settings WHERE key = '_internal_schema_ver'");
-    assert.equal(Number(verRow?.value), 190, "迁移后 _internal_schema_ver 必须平滑直升至 190");
+    assert.equal(Number(verRow?.value), 191, "迁移后 _internal_schema_ver 必须平滑直升至 191");
 
     const dashM = await storeM.getAdminDashboard(t, "default");
     assert.equal(dashM.settings.family_name, "一号生产家庭组");
@@ -3834,7 +3834,7 @@ try {
     await store180.ensureSchema(SCHEMA_SQL);
 
     const verRow = await store180.db.first("SELECT value FROM settings WHERE key = '_internal_schema_ver'");
-    assert.equal(Number(verRow?.value), 190, "迁移完成后 _internal_schema_ver 必须为 190");
+    assert.equal(Number(verRow?.value), 191, "迁移完成后 _internal_schema_ver 必须为 191");
 
     const phRows = await store180.db.all("SELECT id, pool_key FROM usage_reports WHERE id IN ('yu_ph_1', 'yu_ph_2')");
     assert.equal(phRows.length, 2);
@@ -5138,7 +5138,7 @@ try {
     await store190.ensureSchema(SCHEMA_SQL);
 
     const verRow = await store190.db.first("SELECT value FROM settings WHERE key = '_internal_schema_ver'");
-    assert.equal(Number(verRow?.value), 190, "v180 升级后 _internal_schema_ver 必须为 190");
+    assert.equal(Number(verRow?.value), 191, "v180 升级后 _internal_schema_ver 必须为 191");
 
     // 校验 'default' 组零改动
     const gsAfter = db180.prepare("SELECT key, value, updated_at FROM group_settings WHERE group_id = 'default' ORDER BY key").all();

@@ -1,3 +1,4 @@
+import { RECHARGE_SCHEMA_SQL } from "./recharge-schema.mjs";
 /**
  * Antigravity 家庭组共享额度看板 · 统一数据存储层 (v1.10.0)
  *
@@ -41,6 +42,10 @@ import {
   computeLinked3pTargetCharge,
   sanitizeTemplateRules,
 } from "./billing-engine.mjs";
+import { checkPluginIntegrity, summarizePluginIntegrity, pluginIntegrityAlert } from "./plugin-integrity.mjs";
+import {
+  bindTemporaryPricing, makeTemporaryPricing, settleTemporaryPricing, viewTemporaryPricing,
+} from "./temporary-pricing.mjs";
 
 const DEFAULT_GROUP_ID = "default";
 const BLACKHOLE_BUFFER_KEY = "_internal_blackhole_buffer";
@@ -53,7 +58,7 @@ const QUOTA_LEASE_KEY = "_internal_quota_lease";
 const CONFIRMED_PAID_TIER_KEY = "_internal_confirmed_paid_tier";
 const SCHEMA_VER_KEY = "_internal_schema_ver";
 const LEGACY_DROP_EXCLUDED_KEY = "__blackhole_recent_drops_json";
-const CURRENT_SCHEMA_VER = 190;
+const CURRENT_SCHEMA_VER = 191;
 const PRIMARY_OWNER_PRIORITY_MS = 120_000; // 主组长健康且 2 分钟内上报过水位时优先由主组长落库，避免双机抖动
 
 const BUILTIN_RULE_TEMPLATES = [
@@ -180,7 +185,7 @@ function isVersionAtLeast(ver = "", minMajor = 1, minMinor = 6) {
 
 function sanitizeDeviceId(raw = "") {
   const s = String(raw || "").trim();
-  if (!s || s.length > 32) return "";
+  if (!s || s === "__proto__" || s.length > 32) return "";
   return /^[A-Za-z0-9_-]{4,32}$/.test(s) ? s : "";
 }
 
@@ -219,6 +224,7 @@ function formatDevicesList(rawJson, nowMs, offlineGraceMs) {
         lastSeenAt: v?.lastSeenAt || (lastSeenMs > 0 ? new Date(lastSeenMs).toISOString() : null),
         lastSeenMs,
         clientVersion: String(v?.clientVersion || ""),
+        integrity: v?.integrity || null,
         collectionStatus: normalizeCollectionStatus(v?.collectionStatus || "active"),
         online: Boolean(lastSeenMs > 0 && nowMs - lastSeenMs <= offlineGraceMs),
       };
@@ -234,6 +240,25 @@ function randomHex(bytes = 12) {
 
 function formatYuan(fen) {
   return ((Number(fen) || 0) / 100).toFixed(2);
+}
+
+function createTemporaryJson(raw, settings, role, joinStage, nowMs) {
+  if (raw == null) return "";
+  if (role !== "member") throw new HttpError(400, "临时价仅适用于普通成员");
+  if (settings.ledger_mode !== "prepaid" || settings.calibration_dry_run || settings.pricing_mode !== "weekly_pct") {
+    throw new HttpError(400, "临时价需要启用按周额度占比预存记账");
+  }
+  const plan = makeTemporaryPricing(raw);
+  return JSON.stringify(joinStage === "pending_join" ? plan :
+    bindTemporaryPricing(plan, settings._cycleWatermarks?.gemini, nowMs));
+}
+
+function activateTemporaryJson(member, settings, nowMs) {
+  if (!member.temporary_pricing_json) return null;
+  const plan = JSON.parse(member.temporary_pricing_json);
+  // 重新暂停、恢复或换绑都不能重开首周价或覆盖并发结算写入的进度。
+  if (plan.startedAtMs) return null;
+  return JSON.stringify(bindTemporaryPricing(plan, settings._cycleWatermarks?.gemini, nowMs));
 }
 
 /**
@@ -364,6 +389,22 @@ export class LedgerStore {
       // 首次空库尚未建 settings 表时自然落入完整初始化流程
     }
 
+    if (prevSchemaVer === 190) {
+      // 只增加本次的新字段与空表，避免对正在使用的组重做历史回填。
+      const columns = await this.db.all("PRAGMA table_info(members)");
+      if (!columns.some(row => row.name === "temporary_pricing_json")) {
+        try {
+          await this.db.run("ALTER TABLE members ADD COLUMN temporary_pricing_json TEXT NOT NULL DEFAULT ''");
+        } catch (err) {
+          if (!/duplicate column name.*temporary_pricing_json/i.test(String(err.message))) throw err;
+        }
+      }
+      await this.db.exec(RECHARGE_SCHEMA_SQL);
+      await this.db.run("UPDATE settings SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
+        [JSON.stringify(CURRENT_SCHEMA_VER), new Date(this.nowFn()).toISOString(), SCHEMA_VER_KEY, "190"]);
+      return;
+    }
+    schemaSql = (schemaSql || "") + "\n" + RECHARGE_SCHEMA_SQL;
     // 拆离表定义与索引定义：确保旧库升级时先执行 CREATE TABLE 与 ALTER TABLE ADD COLUMN，再创建引用新增列的索引
     const deferredIndexStmts = [];
     if (schemaSql) {
@@ -440,6 +481,7 @@ export class LedgerStore {
       "ALTER TABLE members ADD COLUMN join_stage TEXT NOT NULL DEFAULT 'active'",
       "ALTER TABLE members ADD COLUMN joined_at_ms INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE members ADD COLUMN join_probe_json TEXT NOT NULL DEFAULT '{}'",
+      "ALTER TABLE members ADD COLUMN temporary_pricing_json TEXT NOT NULL DEFAULT ''",
       "ALTER TABLE usage_reports ADD COLUMN group_id TEXT NOT NULL DEFAULT 'default'",
       "ALTER TABLE pool_snapshots ADD COLUMN group_id TEXT NOT NULL DEFAULT 'default'",
       "ALTER TABLE slice_allocations ADD COLUMN group_id TEXT NOT NULL DEFAULT 'default'",
@@ -2052,6 +2094,7 @@ export class LedgerStore {
     boundAccountLockedByAdmin = undefined,
     joinStage = "active",
     expectedRuleVersion = null,
+    temporaryPricing = null,
   } = {}) {
     const gid = normalizeGroupId(groupId);
     const groupRow = await this.assertGroupExists(gid);
@@ -2089,6 +2132,7 @@ export class LedgerStore {
       throw new HttpError(409, "家庭组规则已更新，请刷新后重新添加成员");
     }
     const initColStatus = cleanJoinStage === "pending_join" ? "pending_join" : "active";
+    const temporaryJson = createTemporaryJson(temporaryPricing, settings, cleanRole, cleanJoinStage, Date.parse(nowIso));
 
     const createStmts = [];
     // 预检查与写入之间另一台设备可能已经占用相同账号，或组长已更改规则。
@@ -2111,9 +2155,9 @@ export class LedgerStore {
          id, group_id, name, role, member_token, balance_fen, low_balance_fen, status,
          join_stage, joined_at_ms, join_probe_json,
          accepted_rule_version, bound_account_hash, bound_account_locked_by_admin,
-         collection_status, note, created_at, updated_at
+         collection_status, note, created_at, updated_at, temporary_pricing_json
        )
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 0, '{}', ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?)`,
       params: [
         memberId,
         gid,
@@ -2123,6 +2167,7 @@ export class LedgerStore {
         initFen,
         lowFen,
         cleanJoinStage,
+        temporaryJson && cleanJoinStage === "active" ? Date.parse(nowIso) : 0,
         ruleVer,
         cleanHash,
         lockedByAdmin,
@@ -2130,6 +2175,7 @@ export class LedgerStore {
         String(note || "").trim(),
         nowIso,
         nowIso,
+        temporaryJson,
       ],
     });
 
@@ -2149,7 +2195,15 @@ export class LedgerStore {
       throw err;
     }
 
-    return await this.db.first("SELECT * FROM members WHERE id = ?", [memberId]);
+    return await this.adminMemberRow(memberId, settings);
+  }
+
+  async adminMemberRow(memberId, settings) {
+    const row = await this.db.first("SELECT * FROM members WHERE id = ?", [memberId]);
+    if (!row) throw new HttpError(404, "未找到成员");
+    const { temporary_pricing_json, ...member } = row;
+    return { ...member,
+      temporaryPricing: viewTemporaryPricing(temporary_pricing_json, settings._cycleWatermarks?.gemini, this.nowFn()) };
   }
 
   async updateMember(memberId, patch = {}, expectedGroupId = null) {
@@ -2213,6 +2267,35 @@ export class LedgerStore {
     }
 
     const groupSettings = await this.getSettings(targetGid);
+    if (Object.hasOwn(patch, "temporaryPricing")) {
+      if (patch.rotateToken !== true ||
+          Object.keys(patch).some(k => !["temporaryPricing", "expectedRuleVersion", "rotateToken", "groupId"].includes(k))) {
+        throw new HttpError(400, "请单独修改临时价并确认重置绑定码，旧码将立即失效");
+      }
+      const ruleVer = groupSettings.rule_version;
+      if (Number(patch.expectedRuleVersion) !== ruleVer) {
+        throw new HttpError(409, "请刷新家庭组规则后重新设置临时价");
+      }
+      const json = createTemporaryJson(patch.temporaryPricing, groupSettings, curRole, cur.join_stage, this.nowFn());
+      // 与第一次绑定、手动转正互斥。旧码已发出时，不能保留旧码并悄悄改变其报价。
+      const changed = await this.db.run(
+        `UPDATE members SET temporary_pricing_json = ?, member_token = ?, updated_at = ?
+         WHERE id = ? AND group_id = ? AND member_token = ?
+           AND role = 'member' AND status = 'active' AND join_stage = 'pending_join'
+           AND last_seen_at IS NULL AND joined_at_ms = 0
+           AND (bound_account_hash = '' OR bound_account_locked_by_admin = 1)
+           AND EXISTS (SELECT 1 FROM groups g WHERE g.id = members.group_id AND g.status = 'active')
+           AND COALESCE((SELECT CAST(value AS INTEGER) FROM group_settings
+                         WHERE group_id = members.group_id AND key = 'rule_version'), 1) = ?
+           AND NOT EXISTS (SELECT 1 FROM usage_reports WHERE member_id = members.id)
+           AND NOT EXISTS (SELECT 1 FROM slice_allocations WHERE member_id = members.id)`,
+        [json, nextToken, new Date(this.nowFn()).toISOString(), memberId, targetGid, cur.member_token, ruleVer]
+      );
+      if ((changed?.changes ?? changed?.meta?.changes) !== 1) {
+        throw new HttpError(409, "仅可为尚未同步、无使用记录的待入组普通成员修改临时价，请刷新后核对");
+      }
+      return this.adminMemberRow(memberId, groupSettings);
+    }
     if (nextBoundHash && nextStatus !== "archived") {
       const grpRow = await this.db.first("SELECT status FROM groups WHERE id = ?", [targetGid]);
       if (!grpRow || grpRow.status === "active") {
@@ -2253,6 +2336,7 @@ export class LedgerStore {
               bound_account_hash = ?, bound_account_locked_by_admin = ?,
               join_probe_json = CASE WHEN bound_account_hash != ? OR join_stage != ? THEN '{}' ELSE join_probe_json END,
               join_stage = ?, joined_at_ms = ?, collection_status = ?,
+              temporary_pricing_json = COALESCE(?, temporary_pricing_json),
               accepted_rule_version = MAX(COALESCE(accepted_rule_version, 1), ?), updated_at = ?
         WHERE id = ? AND member_token = ? AND status = ? AND role = ?
           AND bound_account_hash = ? AND bound_account_locked_by_admin = ?
@@ -2277,6 +2361,7 @@ export class LedgerStore {
         nextJoinStage,
         nextJoinedAtMs,
         nextCollectionStatus,
+        manuallyPromoted ? activateTemporaryJson(cur, groupSettings, nowMs) : null,
         nextAcceptedRuleVer,
         nowIso,
         memberId, cur.member_token, cur.status, cur.role,
@@ -2302,7 +2387,7 @@ export class LedgerStore {
       });
     }
 
-    return await this.db.first("SELECT * FROM members WHERE id = ?", [memberId]);
+    return this.adminMemberRow(memberId, groupSettings);
   }
 
   /**
@@ -2329,7 +2414,8 @@ export class LedgerStore {
 
     const txCnt = await this.db.first("SELECT COUNT(*) AS cnt FROM transactions WHERE member_id = ?", [memberId]);
     const allocCnt = await this.db.first("SELECT COUNT(*) AS cnt FROM slice_allocations WHERE member_id = ?", [memberId]);
-    const hasHistory = Number(txCnt?.cnt || 0) > 0 || Number(allocCnt?.cnt || 0) > 0;
+    const hasHistory = Number(txCnt?.cnt || 0) > 0 || Number(allocCnt?.cnt || 0) > 0 ||
+      Boolean(await this.db.first("SELECT 1 AS found FROM recharge_orders WHERE member_id = ? LIMIT 1", [memberId]));
 
     if (hasHistory) {
       const nowIso = new Date(this.nowFn()).toISOString();
@@ -2881,6 +2967,7 @@ export class LedgerStore {
     const gid = normalizeGroupId(groupId);
     const unsettledRows = await this.db.all(
       `SELECT u.id, u.member_id AS memberId, m.role AS role, m.balance_fen, m.low_balance_fen,
+              m.temporary_pricing_json AS temporaryJson,
               COALESCE(m.accepted_rule_version, 1) AS acceptedRuleVersion,
               u.model_name AS modelName,
               u.weighted_units AS weightedUnits, u.event_ts_ms AS eventTsMs, u.slice_start_ms AS sliceStartMs
@@ -2919,6 +3006,7 @@ export class LedgerStore {
         memberId: r.memberId,
         role: r.role,
         acceptedRuleVersion: Number(r.acceptedRuleVersion || 1),
+        temporaryJson: r.temporaryJson,
         balance_fen: r.balance_fen,
         low_balance_fen: r.low_balance_fen,
         weightedUnits: 0,
@@ -2977,10 +3065,20 @@ export class LedgerStore {
       let finalUnitPrice = a.unitPriceFenPerPct;
       let pricingNote = "";
       const isOwnerLikeAlloc = isOwnerLikeRole(a.role);
+      const temporaryJson = byMember.get(a.memberId)?.temporaryJson;
+      const tier = poolKey === "gemini" && temporaryJson && isPrepaidBilling && !settings.calibration_dry_run &&
+        !isOwnerLikeAlloc && !a.ruleUnconfirmed && a.attributedPct > 0
+        ? settleTemporaryPricing(temporaryJson, settings._cycleWatermarks?.gemini ||
+            { weekBucket, resetAtMs: Date.parse(resetAt) || null }, a.attributedPct, capturedAtMs)
+        : null;
 
       if (a.ruleUnconfirmed && !isOwnerLikeAlloc) {
         finalChargeFen = 0;
         pricingNote = "待确认新规则（免扣费）";
+      } else if (tier) {
+        finalChargeFen = tier.chargeFen;
+        finalUnitPrice = 0;
+        pricingNote = tier.note;
       } else if (
         poolKey === "3p" &&
         isLinked3pMode &&
@@ -3042,7 +3140,17 @@ export class LedgerStore {
       });
 
       const targetBefore = finalChargeFen > 0 ? byMember.get(a.memberId) : null;
-      if (finalChargeFen > 0) {
+      if (tier) {
+        // 同档未扣钱时也要推进累计占比。旧状态若已变化，通过非空约束回滚本批，连同水位一起重算。
+        writes.push({
+          sql: `UPDATE members
+                   SET balance_fen = balance_fen - ?, updated_at = ?,
+                       temporary_pricing_json = CASE WHEN role = 'member' AND temporary_pricing_json = ?
+                         AND accepted_rule_version >= ? THEN ? END
+                 WHERE id = ? AND group_id = ?`,
+          params: [finalChargeFen, nowIso, temporaryJson, currentRuleVersion, tier.json, a.memberId, gid],
+        });
+      } else if (finalChargeFen > 0) {
         // 成员在分摊和提交之间被提升为组长时，利用余额非空约束回滚整批，下一次按新身份重算。
         writes.push({
           sql: `UPDATE members
@@ -3229,7 +3337,8 @@ export class LedgerStore {
     const clientVer = String(payload.clientVersion || "1.2.0").slice(0, 32);
     const accountHash = normalizeAccountHash(payload.accountHash || "");
     const accountTier = normalizeAccountTier(payload.accountTier || "");
-    const deviceId = sanitizeDeviceId(payload.deviceId || "");
+    const integrity = checkPluginIntegrity(clientVer, payload.pluginIntegrity, nowIso);
+    const deviceId = sanitizeDeviceId(payload.deviceId || "") || (integrity.status !== "unverified" ? "unidentified" : "");
     const rawCollectionStatus = normalizeCollectionStatus(payload.collectionStatus || "active");
     const rebindAccount = Boolean(payload.rebindAccount);
     const hasSeparateArgonPool =
@@ -3448,19 +3557,16 @@ export class LedgerStore {
         ? accountTier
         : prevMemberTier;
 
+    const deviceEntry = {
+      lastSeenAt: nowIso,
+      lastSeenMs: nowMs,
+      clientVersion: clientVer,
+      collectionStatus: deviceReportedStatus,
+      integrity,
+      ...(accountTier ? { accountTier } : {}),
+    };
     const nextDevicesJson = deviceId
-      ? mergeMemberDevices(
-          member.devices_json || "{}",
-          deviceId,
-          {
-            lastSeenAt: nowIso,
-            lastSeenMs: nowMs,
-            clientVersion: clientVer,
-            collectionStatus: deviceReportedStatus,
-            ...(accountTier ? { accountTier } : {}),
-          },
-          nowMs
-        )
+      ? mergeMemberDevices(member.devices_json || "{}", deviceId, deviceEntry, nowMs)
       : String(member.devices_json || "{}");
 
     // 同成员多设备状态聚合（v1.7.0）：任意在线设备 active 即有效 active
@@ -3469,6 +3575,7 @@ export class LedgerStore {
         ? deviceReportedStatus
         : resolveEffectiveMemberStatus(nextDevicesJson, deviceReportedStatus, nowMs, offlineGraceMs);
 
+    // 在写入当刻按设备键合并，避免两台设备同时上报时覆盖另一台的异常。与 mergeMemberDevices 同为 30 天、6 台。
     const memberWrite = await this.db.run(
       `UPDATE members
           SET last_seen_at = ?,
@@ -3476,10 +3583,19 @@ export class LedgerStore {
               bound_account_hash = ?,
               account_tier = ?,
               collection_status = ?,
-              devices_json = ?,
+              devices_json = CASE WHEN ? = '' THEN devices_json ELSE (
+                SELECT json_group_object(key, json(value)) FROM (
+                  SELECT key, value FROM json_each(json_set(
+                    CASE WHEN json_valid(members.devices_json) THEN members.devices_json ELSE '{}' END, ?, json(?)
+                  ))
+                  WHERE type = 'object' AND json_extract(value, '$.lastSeenMs') >= ?
+                  ORDER BY json_extract(value, '$.lastSeenMs') DESC LIMIT 6
+                )
+              ) END,
               join_stage = ?,
               joined_at_ms = ?,
               join_probe_json = ?,
+              temporary_pricing_json = COALESCE(?, temporary_pricing_json),
               updated_at = ?
         WHERE id = ? AND member_token = ? AND status = 'active'
           AND bound_account_hash = ? AND bound_account_locked_by_admin = ?
@@ -3496,10 +3612,11 @@ export class LedgerStore {
         nextBoundHash,
         nextAccountTier,
         effectiveMemberCollectionStatus,
-        nextDevicesJson,
+        deviceId, '$."' + deviceId + '"', JSON.stringify(deviceEntry), nowMs - 30 * 86400000,
         effectiveJoinStage,
         effectiveJoinedAtMs,
         nextJoinProbeJson,
+        promotedFromPendingJoin ? activateTemporaryJson(member, settings, nowMs) : null,
         nowIso,
         member.id, token, existingBoundHash, lockedByAdmin ? 1 : 0,
         member.join_stage, member.joined_at_ms,
@@ -3508,6 +3625,11 @@ export class LedgerStore {
     );
     if ((memberWrite?.changes ?? memberWrite?.meta?.changes) === 0) {
       throw new HttpError(409, "绑定或入组状态刚刚变更，请重新同步");
+    }
+    const integrityNotice = pluginIntegrityAlert(integrity, member, nowMs);
+    if (integrityNotice) {
+      const saved = await this.insertAlertDedup(integrityNotice);
+      if (saved) newAlerts.push(saved);
     }
 
     if (promotedFromPendingJoin) {
@@ -4941,6 +5063,7 @@ export class LedgerStore {
               COALESCE(join_stage, 'active') AS join_stage,
               COALESCE(joined_at_ms, 0) AS joined_at_ms,
               COALESCE(join_probe_json, '{}') AS join_probe_json,
+              temporary_pricing_json,
               COALESCE(accepted_rule_version, 1) AS accepted_rule_version,
               COALESCE(bound_account_hash, '') AS bound_account_hash,
               COALESCE(bound_account_locked_by_admin, 0) AS bound_account_locked_by_admin,
@@ -5266,6 +5389,7 @@ export class LedgerStore {
           online: im.status === "active" && Boolean(seenMs && nowMs - seenMs <= offlineGraceMs),
           collectionStatus: imColStatus,
           lastClientVersion: String(im.last_client_version || "").trim(),
+          integrity: summarizePluginIntegrity(formatDevicesList(im.devices_json, nowMs, offlineGraceMs)),
           needsRuleConfirm: im.status === "active" && imAcceptedVer < currentRuleVersion,
         };
       });
@@ -5275,6 +5399,8 @@ export class LedgerStore {
 
     const joinStage = member.role === "owner" ? "active" : normalizeJoinStage(member.join_stage || "active");
     const joinProbe = parseJsonObjectSafe(member.join_probe_json || "{}");
+    const temporaryPricing = isOwnerLike ? null :
+      viewTemporaryPricing(member.temporary_pricing_json, settings._cycleWatermarks?.gemini, nowMs);
     const effectiveSelfCollectionStatus =
       joinStage === "pending_join"
         ? normalizeCollectionStatus(member.collection_status || "pending_join")
@@ -5309,6 +5435,7 @@ export class LedgerStore {
       joinStage,
       joinedAtMs: Number(member.joined_at_ms || 0),
       joinProbe,
+      temporaryPricing,
       acceptedRuleVersion,
       needsRuleConfirm,
       balanceFen: Number(member.balance_fen || 0),
@@ -5316,6 +5443,7 @@ export class LedgerStore {
       isLowBalance: isPrepaid && !isOwnerLike && Number(member.balance_fen || 0) <= Number(member.low_balance_fen || 0),
       isDepleted: isPrepaid && !isOwnerLike && Number(member.balance_fen || 0) <= 0,
       lastSeenAt: member.last_seen_at || null,
+      integrity: summarizePluginIntegrity(formatDevicesList(member.devices_json, nowMs, offlineGraceMs)),
       accountLock: {
         isolationMode: settings.account_isolation_mode === "shared_owner_account" ? "shared_owner_account" : "per_member_lock",
         sharedAccountHash: normalizeAccountHash(settings.shared_account_hash || ""),
@@ -5362,7 +5490,7 @@ export class LedgerStore {
         effectivePlanTier,
         hasSeparateArgonPool: Boolean(settings.has_separate_argon_pool),
         quotaSnapshotAuthority: normalizeQuotaAuthority(settings.quota_snapshot_authority),
-        summaryText: formatPricingRuleSummary(settings),
+        summaryText: formatPricingRuleSummary(settings, { memberRole: member.role, temporaryPricing }),
         calibrationDryRun: !isPrepaid,
       },
     };
@@ -5622,6 +5750,8 @@ export class LedgerStore {
         joinStage,
         joinedAtMs: Number(m.joined_at_ms || 0),
         joinProbe,
+        temporaryPricing: mIsOwnerLike ? null :
+          viewTemporaryPricing(m.temporary_pricing_json, settings._cycleWatermarks?.gemini, nowMs),
         acceptedRuleVersion: acceptedVer,
         needsRuleConfirm: m.status === "active" && !mIsOwnerLike && acceptedVer < currentRuleVersion,
         boundAccountHash: normalizeAccountHash(m.bound_account_hash || ""),
@@ -5629,6 +5759,7 @@ export class LedgerStore {
         accountTier: normalizeAccountTier(m.account_tier || ""),
         collectionStatus: effColStatus,
         devices,
+        integrity: summarizePluginIntegrity(devices),
         onlineDeviceCount,
         isLegacyClient,
         capReached,

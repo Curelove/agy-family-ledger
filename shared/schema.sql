@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS members (
   status TEXT NOT NULL DEFAULT 'active',          -- 'active' | 'paused' | 'archived'
   join_stage TEXT NOT NULL DEFAULT 'active',      -- 'active' | 'pending_join'
   joined_at_ms INTEGER NOT NULL DEFAULT 0,        -- 正式入组转正时间戳 (UTC ms)
+  temporary_pricing_json TEXT NOT NULL DEFAULT '',
   join_probe_json TEXT NOT NULL DEFAULT '{}',     -- 待入组探针观测记录
   accepted_rule_version INTEGER NOT NULL DEFAULT 1, -- 成员最近一次确认同意的规则版本号
   bound_account_hash TEXT NOT NULL DEFAULT '',    -- 成员锁定的 20 位账号指纹（空表示未锁）

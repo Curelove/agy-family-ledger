@@ -1,5 +1,5 @@
 /**
- * 成员端零隐私侵入数据采集器 (v1.10.1 · 组长小号/代理组长 / 付费组 Free 降档防污染 / 联动分段计费 / 组长预览 / 全平台零依赖)
+ * 成员端零隐私侵入数据采集器 (v1.11.0 · 程序文件自检 / 组长小号 / 联动分段计费 / 组长预览 / 全平台零依赖)
  *
  * 严格隐私与安全边界：
  * 1. 读取本机 Antigravity 会话日志 transcript.jsonl 时，仅读取顶层纯数字 Token 计数、模型名、步数索引与时间戳，
@@ -17,8 +17,42 @@ import os from "node:os";
 import http from "node:http";
 import tls from "node:tls";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 
-export const CLIENT_VERSION = "1.10.1";
+export const CLIENT_VERSION = "1.11.0";
+
+// 固定白名单。每轮同步只报六个程序文件的摘要或固定的不可读标记，不报路径、配置、文件内容或错误栈。
+// 此自检只是一种排查信号，服务端独立比对。它不构成远程证明，也不能成为更改余额的依据。
+const PROGRAM_FILES = [
+  "plugin.json", "sidecars/ledger/collector.mjs", "sidecars/ledger/main.mjs",
+  "sidecars/ledger/panel.html", "sidecars/ledger/update-service.mjs", "sidecars/ledger/sidecar.json",
+];
+const PLUGIN_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+
+export function collectPluginIntegrity(root = PLUGIN_ROOT) {
+  const hashes = {};
+  for (const relative of PROGRAM_FILES) {
+    const name = path.basename(relative);
+    try {
+      const file = path.join(root, relative);
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.size > 2 * 1024 * 1024) throw new Error("invalid_program_file");
+      let text = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+      if (name === "sidecar.json") {
+        // macOS / Linux 安装器把 node 替换为本机绝对路径，且重排 JSON 缩进。
+        const data = JSON.parse(text.replace(/^\uFEFF/, ""));
+        if (typeof data.command === "string" && /^\/(?:[^/]+\/)*(?:node|nodejs)$/.test(data.command)) {
+          data.command = "node";
+        }
+        text = JSON.stringify(data);
+      }
+      hashes[name] = crypto.createHash("sha256").update(text, "utf8").digest("hex");
+    } catch {
+      hashes[name] = "unreadable";
+    }
+  }
+  return hashes;
+}
 const MAX_PENDING_QUEUE = 1500;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_SCAN_BYTES_PER_POLL = 8 * 1024 * 1024;
@@ -198,6 +232,7 @@ function buildAgreedRulesFromServerPricing(
       : usageRules?.ownerReclaim?.thresholdPct
   );
   return {
+    ...(tierKey(p.temporaryPricing) ? { temporaryPricing: p.temporaryPricing } : {}),
     ruleVersion: Math.max(1, Math.round(Number(ruleVersion ?? p.ruleVersion) || 1)),
     ledgerMode: p.ledgerMode === "prepaid" ? "prepaid" : "board_only",
     geminiFenPerWeeklyPct: Math.round(nonNegNumOrDefault(p.geminiFenPerWeeklyPct, 100)),
@@ -245,6 +280,8 @@ export function formatAgreedRuleSummary(rules) {
   let base = "";
   if (rules.ledgerMode !== "prepaid") {
     base = convSummary ? "纯看板模式" : "纯看板模式（仅统计用量占比，不计费用）";
+  } else if (restrict3p) {
+    base = "Gemini 每 1% ¥" + (nonNegNumOrDefault(rules.geminiFenPerWeeklyPct, 100) / 100).toFixed(2);
   } else if (normalizeThirdPartyPricingMode(rules.thirdPartyPricingMode) === "linked_gemini") {
     const g = (nonNegNumOrDefault(rules.geminiFenPerWeeklyPct, 100) / 100).toFixed(2);
     const sub = (nonNegNumOrDefault(rules.thirdPartyLinkedSubFenPerPct, 60) / 100).toFixed(2);
@@ -262,6 +299,10 @@ export function formatAgreedRuleSummary(rules) {
     const p = (nonNegNumOrDefault(rules.thirdPartyFenPerWeeklyPct, 180) / 100).toFixed(2);
     base = `按量记账模式（Gemini ¥${g}/1%，Claude 3P ¥${p}/1%）`;
   }
+  if (tierKey(rules.temporaryPricing)) {
+    const t = rules.temporaryPricing;
+    base = `入组当周 Gemini 总价，0 不收费，低于 ${t.lowerPct}% 收 ${t.lowFen/100} 元，${t.lowerPct}% 到 ${t.upperPct}% 含两端收 ${t.midFen/100} 元，超过 ${t.upperPct}% 收 ${t.highFen/100} 元。常规组价为 ${base}`;
+  }
   return convSummary ? `${base}｜约定：${convSummary}` : base;
 }
 
@@ -269,7 +310,13 @@ export function formatAgreedRuleSummary(rules) {
  * 构造含初始规则、联动分段单价、全组使用约定（含 24h 组长回收）、可选账号锁指纹与待入组标记的纯文本绑定码：
  * https://<domain>#<token>&v=<ruleVersion>&m=<board|prepaid>&g=<gemFen>&p=<3pFen>[&pm=lg&ps=<subFen>&po=<overFen>][&rf=...][&or=1&orh=24&ort=20][&ah=<20hex>][&js=pending]
  */
+function tierKey(p) {
+  if (!p || p.status === "expired") return "";
+  return [p.lowerPct, p.upperPct, p.lowFen, p.midFen, p.highFen].join(",");
+}
+
 export function buildInviteCode({
+  temporaryPricing = null, ownerLike = false,
   serverUrl = "",
   memberToken = "",
   ruleVersion = 1,
@@ -329,6 +376,8 @@ export function buildInviteCode({
   if (isPendingJoin) {
     frag += `&js=pending`;
   }
+  if (ownerLike) frag += "&ol=1";
+  else if (modeShort === "prepaid" && tierKey(temporaryPricing)) frag += "&tp=" + tierKey(temporaryPricing);
   return `${cleanUrl}#${frag}`;
 }
 
@@ -403,10 +452,23 @@ export function parseInviteCode(raw = "") {
     const ownerReclaimThresholdPct = ownerReclaimEnabled ? normalizeReclaimThresholdPct(params.get("ort")) : 20;
     const rawNh = String(params.get("nh") || "").trim().toLowerCase();
     if (Number.isFinite(rawV) && rawV >= 1 && (rawM === "board" || rawM === "prepaid")) {
+      let temporaryPricing = null;
+      if (params.has("tp")) {
+        const parts = params.get("tp").split(",");
+        const [lowerPct, upperPct, lowFen, midFen, highFen] = parts.map(Number);
+        if (parts.length !== 5 || parts.some(x => !/^\d+(?:\.\d{1,3})?$/.test(x))
+            || !(lowerPct > 0 && lowerPct < upperPct && upperPct < 100)
+            || ![lowFen, midFen, highFen].every(Number.isSafeInteger)
+            || lowFen > midFen || midFen > highFen || highFen > 10000000 || rawM !== "prepaid") {
+          return { ok: false, error: "临时价信息不完整，请让组长重新复制绑定码。" };
+        }
+        temporaryPricing = { lowerPct, upperPct, lowFen, midFen, highFen };
+      }
       const parsedP = Number.isFinite(rawP) && rawP >= 0 ? Math.round(rawP) : 180;
       const parsedSub = Number.isFinite(rawPs) && rawPs >= 0 ? Math.round(rawPs) : 60;
       const parsedOver = Number.isFinite(rawPo) && rawPo >= 0 ? Math.round(rawPo) : isLinked3p ? parsedP : 120;
       agreedRules = {
+        ...(temporaryPricing ? { temporaryPricing } : {}),
         ruleVersion: Math.round(rawV),
         ledgerMode: rawM === "prepaid" ? "prepaid" : "board_only",
         geminiFenPerWeeklyPct: Number.isFinite(rawG) && rawG >= 0 ? Math.round(rawG) : 100,
@@ -540,7 +602,9 @@ export function evaluateRuleMismatch(agreedRules, memberView) {
     reclaimDiff ||
     localNoteHash !== serverNoteHash;
 
-  if (serverNeedsConfirm || modeDiff || priceDiff || conventionDiff || serverVersion > localVer) {
+  const offerDiff = memberView.temporaryPricing?.status !== "expired" &&
+    tierKey(agreedRules.temporaryPricing) !== tierKey(memberView.temporaryPricing);
+  if (serverNeedsConfirm || modeDiff || priceDiff || offerDiff || conventionDiff || serverVersion > localVer) {
     return {
       mismatch: true,
       isBoardOnlyChange: !modeDiff && serverPricing.ledgerMode !== "prepaid",
@@ -3798,6 +3862,32 @@ export class MemberLedgerCollector {
     };
   }
 
+  async recharge({ profileId, amountFen } = {}) {
+    this.maybeReloadConfig();
+    const vp = this._getViewedProfile();
+    const current = this.getPublicState();
+    if (!vp || vp.profileId !== profileId || current.multiGroup?.activeCollectProfileId !== profileId ||
+        current.ownerInspect?.active || current.accountGuard?.collectionState !== COLLECTION_STATES.ACTIVE_MATCH ||
+        !current.accountGuard?.identityAvailable || !current.accountGuard?.currentLoggedIn ||
+        !current.memberView?.onlineRecharge || current.memberView.role !== "member" ||
+        current.memberView.joinStage !== "active" || current.memberView.status !== "active" ||
+        current.ruleMismatch?.mismatch || vp.manualPaused || current.accountBlocked) {
+      throw new Error("当前档案暂不能充值，请核对登录账号和规则并重新同步。");
+    }
+    const create = amountFen !== undefined;
+    if (create && (!Number.isSafeInteger(amountFen) || amountFen < 1 || amountFen > 100000))
+      throw new Error("单笔金额应为 0.01 到 1000 元。");
+    const endpoint = vp.serverUrl.replace(/\/+$/, "") + "/api/member/recharge";
+    const { ok, status, data } = await requestJson(create ? "POST" : "GET", endpoint, {
+      "User-Agent": "AgyFamilyLedger/" + CLIENT_VERSION, "Content-Type": "application/json",
+      "X-Member-Token": vp.memberToken,
+    }, create ? {amountFen} : null, { proxyUrl: this.config.proxyUrl, timeoutMs: 14000 });
+    if (!ok || !data?.ok) throw new Error(data?.error || "无法读取订单，请稍后重试 (" + status + ")");
+    if (this._getViewedProfile()?.profileId !== profileId || data.groupId !== current.memberView.groupId)
+      throw new Error("家庭组已切换，请重新打开。");
+    return {ok:true, mode:data.mode, order:data.order, qrRows:data.qrRows};
+  }
+
   async confirmRules() {
     this.maybeReloadConfig();
     const vp = this._getViewedProfile();
@@ -3828,7 +3918,7 @@ export class MemberLedgerCollector {
       ps.lastMemberView = data.member;
       const p = data.member.pricing;
       if (p) {
-        vp.agreedRules = buildAgreedRulesFromServerPricing(p, {
+        vp.agreedRules = buildAgreedRulesFromServerPricing({ ...p, temporaryPricing: data.member.temporaryPricing }, {
           ruleVersion: Number(p.ruleVersion) || 1,
           agreedAt: new Date(this.nowFn()).toISOString(),
           source: "member_confirmed",
@@ -3876,6 +3966,7 @@ export class MemberLedgerCollector {
         },
         {
           clientVersion: CLIENT_VERSION,
+          pluginIntegrity: collectPluginIntegrity(),
           deviceId: this.state.deviceId,
           // 切离旧组通知绝不携带刚切入的新账号指纹或档位，彻底消除跨组账号信息泄露
           accountHash: "",
@@ -4037,10 +4128,12 @@ export class MemberLedgerCollector {
     try {
       let lastData = null;
       const sentEventsThisRun = [];
+      const pluginIntegrity = collectPluginIntegrity();
 
       if (!isActiveMatch) {
         const bodyPayload = {
           clientVersion: CLIENT_VERSION,
+          pluginIntegrity,
           deviceId: this.state.deviceId,
           // 切号暂停态严禁向旧组泄露刚切入的新个人账号指纹或档位
           accountHash: verifiedTarget ? guard.accountHash : "",
@@ -4100,6 +4193,7 @@ export class MemberLedgerCollector {
           const attachQuota = !quotaSent && eligibleNow.length === rawBatch.length;
           const bodyPayload = {
             clientVersion: CLIENT_VERSION,
+            pluginIntegrity,
             deviceId: this.state.deviceId,
             accountHash: guard.accountHash || "",
             accountTier: guard.accountTier || "",
@@ -4191,7 +4285,7 @@ export class MemberLedgerCollector {
         // 首次规则快照与同版本绑定码自动确认对齐（组长与组长小号均免规则确认阻断）
         if (!profile.agreedRules && data.member.pricing && !isOwnerLikeRole(data.member.role)) {
           const p = data.member.pricing;
-          profile.agreedRules = buildAgreedRulesFromServerPricing(p, {
+          profile.agreedRules = buildAgreedRulesFromServerPricing({ ...p, temporaryPricing: data.member.temporaryPricing }, {
             ruleVersion: Number(data.member.acceptedRuleVersion || p.ruleVersion || 1),
             agreedAt: syncedAtIso,
             source: "first_sync_snapshot",

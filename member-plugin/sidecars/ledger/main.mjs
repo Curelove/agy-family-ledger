@@ -371,6 +371,11 @@ if (IS_HOSTED_SIDECAR) {
     "POST"
   );
 
+  app.api("/api/recharge", async (data) => {
+    try { return jsonResp(await collector.recharge(data || {})); }
+    catch (err) { return jsonResp({ok:false, error:String(err?.message || "暂时无法读取订单")}); }
+  }, "POST");
+
   app.api(
     "/api/confirm-rules",
     async () => {
@@ -669,6 +674,10 @@ if (IS_HOSTED_SIDECAR) {
         } catch (err) {
           return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
         }
+      }
+      if (u.pathname === "/api/recharge" && req.method === "POST") {
+        try { return sendJson(await collector.recharge(body)); }
+        catch (err) { return sendJson({ok:false, error:String(err?.message || "暂时无法读取订单")}, 400); }
       }
       if (u.pathname === "/api/confirm-rules" && req.method === "POST") {
         try {

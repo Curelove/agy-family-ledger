@@ -84,6 +84,7 @@ function fmtAlertKindBadge(kind) {
   if (k === "tier_degraded") return { label: "账号降档暂停", cls: "warn" };
   if (k === "member_cap_reached") return { label: "单人超上限参考", cls: "warn" };
   if (k === "pool_violation" || k === "rule_violation_3p") return { label: "3P 使用违规", cls: "danger" };
+  if (k === "plugin_integrity") return { label: "插件待核对", cls: "warn" };
   if (k === "blackhole_critical") return { label: "严重未统计掉量", cls: "danger" };
   if (k === "blackhole_warn") return { label: "未统计掉量提醒", cls: "warn" };
   if (k === "low_balance") return { label: "余额偏低", cls: "warn" };
@@ -264,7 +265,7 @@ async function computeAccountFingerprintLocal(rawEmail = "") {
 }
 
 function fmtCollectionStatusLabel(status) {
-  if (status === "pending_join") return "待入组验身中（个人消耗不计入本组）";
+  if (status === "pending_join") return "待入组中（个人消耗不计入本组）";
   if (status === "paused_account_mismatch") return "切号已暂停";
   if (status === "paused_manual") return "手动已暂停";
   if (status === "paused_identity_unavailable") return "本地接口未连通";
@@ -430,7 +431,7 @@ function renderMemberList(members) {
       const isPaused = m.status === "paused";
       const isArchived = m.status === "archived";
       const isPendingJoin = !isPrimaryOwner && !isArchived && m.joinStage === "pending_join";
-      const gPct = (m.week?.geminiPct || 0).toFixed(1);
+      const gPct = m.temporaryPricing?.status === "active" ? String(m.temporaryPricing.usedPct) : (m.week?.geminiPct || 0).toFixed(1);
       const pPct = (m.week?.thirdPartyPct || 0).toFixed(1);
       const h5G = Number(m.recent5h?.geminiSharePct || 0);
       const h5P = Number(m.recent5h?.thirdPartySharePct || 0);
@@ -487,9 +488,18 @@ function renderMemberList(members) {
       }
 
       const tags = [];
+      const integrity = m.integrity || { status: "unverified" };
+      const verification = ({ ok: "文件自检一致", mismatch: "插件文件不符", missing: "缺少自检报告",
+        unreadable: "程序读取异常" })[integrity.status] || "未校验";
+      if (!isArchived && m.lastSeenAt) {
+        const tone = integrity.status === "unverified" ? "muted" : integrity.status === "ok" ? "pine" : "warn";
+        tags.push(`<span class="role-tag ${tone}" title="${escapeHtml(integrity.reason || "自检结果仅供核对")}">${verification}</span>`);
+      }
+      const offer = m.temporaryPricing;
+      if (offer && !isOwnerLike && !isArchived && offer.status !== "expired") tags.push('<span class="role-tag pine">入组当周临时价</span>');
       if (isPrimaryOwner) tags.push('<span class="role-tag">我自己</span>');
       if (isCoOwner) tags.push('<span class="role-tag pine">组长小号</span>');
-      if (isPendingJoin) tags.push('<span class="role-tag">待入组验身</span>');
+      if (isPendingJoin) tags.push('<span class="role-tag">待入组</span>');
       if (isPaused) tags.push('<span class="role-tag warn">已暂停</span>');
       if (!isArchived && !isPendingJoin && m.collectionStatus === "paused_tier_degraded") {
         tags.push('<span class="role-tag warn">降档暂停(Free)</span>');
@@ -504,7 +514,7 @@ function renderMemberList(members) {
         tags.push(`<span class="role-tag pine">${Number(m.onlineDeviceCount)} 台设备</span>`);
       }
       if (!isArchived && m.isLegacyClient) {
-        tags.push(`<span class="role-tag muted" title="升级到 v1.10.1 后支持组长小号、Free 降档保护、切号防混账与一键安全更新">v${escapeHtml(m.lastClientVersion)}</span>`);
+        tags.push(`<span class="role-tag muted" title="升级到 v1.11.0 后支持组长小号、Free 降档保护、切号防混账与一键安全更新">v${escapeHtml(m.lastClientVersion)}</span>`);
       }
       if (!isArchived && m.needsRuleConfirm) tags.push('<span class="role-tag warn">待确认新规则</span>');
       if (!isArchived && m.poolViolated) tags.push('<span class="role-tag warn">误用 3P</span>');
@@ -613,6 +623,8 @@ function renderMemberList(members) {
             <div class="drawer-meta-strip">
               <span>账号锁：<strong>${escapeHtml(lockDesc)}</strong>${tierStr ? ` · ${escapeHtml(tierStr)}` : ""}</span>
               <span>采集状态：<strong>${escapeHtml(fmtCollectionStatusLabel(m.collectionStatus))}</strong></span>
+              ${m.lastSeenAt ? `<span>上次插件自检 <strong>${verification}</strong> · ${escapeHtml(integrity.reason || "未提供校验信息")}${integrity.checkedAt ? " · " + escapeHtml(fmtTime(integrity.checkedAt)) : ""}。仅供核对，离线或旧版不能据此判断为篡改。</span>` : ""}
+              ${offer && !isOwnerLike ? `<span><strong>${offer.status === "expired" ? "临时价已结束" : "入组当周总价"}</strong> · 低于 ${offer.lowerPct}% ${yuan(offer.lowFen)}，${offer.lowerPct}%–${offer.upperPct}% ${yuan(offer.midFen)}，超过 ${offer.upperPct}% ${yuan(offer.highFen)} · 累计 ${offer.usedPct}% · 已扣 ${yuan(offer.chargedFen)}</span>` : ""}
               ${probeDrawerHtml}
               ${devicesList.length > 0 ? `<span>设备：${Number(m.onlineDeviceCount || 0)} / ${devicesList.length} 台</span>` : ""}
               ${devicePillsHtml}
@@ -621,6 +633,7 @@ function renderMemberList(members) {
             <div class="drawer-token-bar">
               <span class="token-code">规则已确认 v${Number(m.acceptedRuleVersion || 1)} · 近 7 天 ${req7dCount} 次请求${m.lastClientVersion ? ` · v${escapeHtml(m.lastClientVersion)}` : ""}</span>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                ${isPendingJoin && offersAvailable() && !isOwnerLike && !m.lastSeenAt && m.status === "active" ? `<button class="btn-soft" data-op="edit-offer" data-id="${escapeHtml(m.id)}">调整临时价</button>` : ""}
                 ${isPendingJoin ? `<button class="btn-pine-soft" data-op="confirm-joined" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">确认已入组</button>` : ""}
                 ${isPendingJoin && prepaid && !isOwnerLike ? `<button class="btn-soft" data-op="topup" data-id="${escapeHtml(m.id)}">记录余额</button>` : ""}
                 ${!isArchived ? `<button class="btn-soft" data-op="invite" data-id="${escapeHtml(m.id)}">查看绑定码</button>` : ""}
@@ -803,6 +816,11 @@ function updatePricePreview() {
   const rules = collectSettingsFormRules();
   const linked = rules.third_party_pricing_mode === "linked_gemini";
   const gem = 4 * rules.gemini_fen_per_weekly_pct;
+  if (rules.restrict_3p_for_members) {
+    preview.innerHTML = '<span>普通成员费用示例</span><span>Gemini 4%</span><strong>' + yuan(gem) +
+      '</strong><small>普通成员仅限 Gemini，邀请中不显示其他模型报价。</small>';
+    return;
+  }
   const cost = linked ? 4 * rules.third_party_linked_sub_fen_per_pct + 2 * rules.third_party_linked_over_fen_per_pct :
     6 * rules.third_party_fen_per_weekly_pct;
   preview.innerHTML = '<span>费用示例</span><span>Gemini 4% · ' + yuan(gem) +
@@ -1114,6 +1132,8 @@ async function refreshAll({ showLoading = false, forceRefillForms = false } = {}
     const groupChanged = currentDash && currentDash.group?.id !== dash.group?.id;
     if (groupChanged || sourceChanged) {
       $("modal-add-member").hidden = true;
+      editingOffer = null;
+      $("modal-offer").hidden = $("modal-invite").hidden = true;
       addingToGroup = null;
       if (settingsFormDirty || isolationFormDirty) showToast("数据源或家庭组已切换，旧组草稿未写入新组。");
     }
@@ -1755,7 +1775,9 @@ async function openApplyTemplateModal(tplId) {
 
 async function openInviteModal(memberId) {
   try {
-    const info = await api(withGroupQuery(`/api/invite-info/${encodeURIComponent(memberId)}`));
+    const gid = activeGroupId;
+    const info = await api(withGroupQuery(`/api/invite-info/${encodeURIComponent(memberId)}`, gid));
+    if (gid !== activeGroupId || info.groupId !== gid || info.memberId !== memberId) return;
     activeInviteInfo = info;
     $("inv-member-name").textContent = info.memberName;
     $("inv-releases-url").textContent = sanitizeGithubUpdateUrl(info.releasesUrl, DEFAULT_RELEASES_URL);
@@ -1768,7 +1790,7 @@ async function openInviteModal(memberId) {
       if (info.joinStage === "pending_join") {
         pendingNote.hidden = false;
         pendingNote.textContent =
-          "此绑定码已附带「待入组验身」标记：成员可先安装插件并粘贴待命，期间个人消耗绝不计入本组；拉入家庭组后系统自动检测并开始统计，也可在看板一键确认入组。";
+          "对方可以先绑定。确认入组后开始统计，入组前的个人用量不计入本组。";
       } else {
         pendingNote.hidden = true;
       }
@@ -1793,16 +1815,13 @@ async function openInviteModal(memberId) {
 
 function buildPlainInviteMessage(info) {
   const lines = [
-    `家庭组额度看板插件已公开在 GitHub，直接从官方页面下载安装即可（无需接收私人压缩包）：`,
-    `1. 官方构建包下载与 SHA-256 核验：${info.releasesUrl}`,
-    `   公开源码仓库：${info.repoUrl}`,
-    `2. 解压后运行对应系统的安装脚本（Windows 运行 install_windows.cmd，macOS / Linux 运行 bash install_macos_linux.sh），重启 Antigravity App 并在扩展设置中确认启用。`,
-    `3. 打开右侧边栏「家庭组额度看板」，粘贴下方纯文本绑定码即可连接（所属分组：${info.familyName || "家庭组"}；当前规则：${info.termsSummary}）：`,
-    info.inviteCode,
+    `邀请你加入「${info.familyName || "家庭组"}」额度看板`,
+    info.termsSummary,
   ];
-  if (info.joinStage === "pending_join") {
-    lines.push("提示：当前处于「待入组验身」阶段，先绑定好即可，拉入家庭组前的个人消耗不会计入本组。");
-  }
+  if (info.joinStage === "pending_join") lines.push("可以先绑定，确认入组后才开始统计。");
+  lines.push("", `下载${info.hasTemporaryPricing ? " v1.11.0 或更新版" : "最新版"}插件 · ${info.releasesUrl}`,
+    "解压后，Windows 运行 install_windows.cmd，macOS / Linux 运行 bash install_macos_linux.sh。重启 Antigravity 并启用插件。",
+    "打开右侧「家庭组额度看板」，粘贴最后一行并核对规则。绑定码仅供本人使用，请勿转发。", info.inviteCode);
   return lines.join("\n");
 }
 
@@ -1839,6 +1858,7 @@ $("create-group-copy-from")?.addEventListener("change", updateCreateGroupRulePre
 document.querySelectorAll("[data-close-modal]").forEach((btn) => {
   btn.addEventListener("click", () => {
     $(btn.dataset.closeModal).hidden = true;
+    $("toast").classList.remove("show");
   });
 });
 
@@ -1964,6 +1984,13 @@ document.addEventListener("click", async (e) => {
       $("btn-clear-member-lock").hidden = !Boolean(m.boundAccountHash);
       $("modal-account-lock").hidden = false;
       $("edit-lock-email").focus();
+    } else if (op === "edit-offer") {
+      const m = currentDash?.members.find(x => x.id === id);
+      if (!m || !dashboardReady || activeGroupId !== currentDash.group.id || m.lastSeenAt) return showToast("请刷新成员状态。");
+      editingOffer = { id, group: activeGroupId, version: currentDash.settings.rule_version };
+      $("offer-edit-title").textContent = "调整临时价 · " + m.name;
+      prepareOffer("offer-edit-home", m.temporaryPricing, true);
+      $("modal-offer").hidden = false;
     } else if (op === "topup") {
       const m = (currentDash?.members || []).find((x) => x.id === id);
       if (!m) return;
@@ -2290,9 +2317,73 @@ $("btn-confirm-apply-template")?.addEventListener("click", async () => {
 $("btn-sync-all-owners")?.addEventListener("click", () => handleInstallOwner($("btn-sync-all-owners")));
 $("btn-retry-load")?.addEventListener("click", () => refreshAll({ showLoading: true }));
 
+let editingOffer = null;
+function offersAvailable() {
+  return Boolean(currentDash?.members.some(m => Object.hasOwn(m, "temporaryPricing"))) &&
+    isPrepaidMode() && currentDash.settings.pricing_mode !== "weighted_units";
+}
+function prepareOffer(target, p = null, enabled = false) {
+  $(target).appendChild($("offer-box"));
+  $("offer-box").hidden = false;
+  $("offer-on").checked = enabled;
+  $("offer-lower").value = p?.lowerPct ?? 10;
+  $("offer-upper").value = p?.upperPct ?? 20;
+  $("offer-low").value = p ? p.lowFen / 100 : 8;
+  $("offer-mid").value = p ? p.midFen / 100 : 12;
+  $("offer-high").value = p ? p.highFen / 100 : 21;
+  previewOffer();
+}
+function previewOffer() {
+  $("offer-fields").hidden = !$("offer-on").checked;
+  if ($("offer-fields").hidden) return null;
+  const inputs = [...$("offer-fields").querySelectorAll("input")];
+  const [lowerPct, upperPct, low, mid, high] = inputs.map(el => el.valueAsNumber);
+  const [lowFen, midFen, highFen] = [low, mid, high].map(v => Math.round(100 * v));
+  const err = inputs.some(el => !el.validity.valid) ? "请检查占比和金额。占比最多三位小数，金额最多两位小数。" :
+    lowerPct >= upperPct ? "第二档终点要高于起点。" :
+    lowFen > midFen || midFen > highFen ? "后一档总价不能低于前一档。" : "";
+  $("offer-first").textContent = err ? "第一档" : `大于 0，低于 ${lowerPct}%`;
+  $("offer-second").textContent = err ? "第二档" : `${lowerPct}% 至 ${upperPct}%（含两端）`;
+  $("offer-third").textContent = err ? "第三档" : `超过 ${upperPct}%`;
+  $("offer-preview").classList.toggle("invalid", !!err);
+  $("offer-preview").textContent = err ||
+    `首次进入第一档收 ${yuan(lowFen)}，升到第二档补 ${yuan(midFen-lowFen)}，再升档补 ${yuan(highFen-midFen)}。`;
+  return err ? false : {lowerPct, upperPct, lowFen, midFen, highFen};
+}
+$("offer-box").addEventListener("input", previewOffer);
+$("offer-create").addEventListener("click", () => {
+  if (!isPrepaidMode() || settingsFormDirty) return showToast("请先保存按周占比计费的组规则。");
+  if (!offersAvailable()) return showToast("请使用按周占比计费，并将云端升级到 v1.11.0 或更新版。");
+  $("btn-open-add-member").click();
+  if ($("modal-add-member").hidden) return;
+  $("offer-on").checked = true;
+  previewOffer();
+  $("offer-box").scrollIntoView({ block: "center" });
+});
+
+$("offer-update").addEventListener("click", async () => {
+  const edit = editingOffer;
+  const temporaryPricing = previewOffer();
+  if (temporaryPricing === false || $("offer-update").disabled) return;
+  if (!edit || !dashboardReady || !offersAvailable() || edit.group !== activeGroupId || edit.group !== currentDash?.group?.id ||
+      edit.version !== currentDash.settings.rule_version) return showToast("家庭组或规则已变化，请刷新后重新打开。");
+  if (!confirm("保存后旧绑定码立即失效。确认调整这位成员的价格并生成新码？")) return;
+  $("offer-update").disabled = true;
+  try {
+    await api(withGroupQuery("/api/admin/members/" + encodeURIComponent(edit.id), edit.group),
+      { method:"PATCH", body: JSON.stringify({ temporaryPricing, rotateToken:true, expectedRuleVersion:edit.version }) });
+    $("modal-offer").hidden = true;
+    await refreshAll();
+    if (activeGroupId === edit.group) await openInviteModal(edit.id);
+  } catch(err) { showToast(err.message); }
+  finally { $("offer-update").disabled = false; }
+});
+
 function syncAddMemberRoleUi(role, { adjustJoinStage = false } = {}) {
   const isCoOwner = role === "co_owner";
   $("add-prepaid-fields").hidden = isCoOwner || !isPrepaidMode();
+  $("offer-box").hidden = isCoOwner || !offersAvailable();
+  if (isCoOwner) { $("offer-on").checked = false; previewOffer(); }
   $("add-name").placeholder = isCoOwner ? "例如：组长小号、备用号" : "例如：林屿、小明";
   $("add-lock-email").placeholder = isCoOwner
     ? "建议填入小号邮箱，避免首次切号混绑（留空则首次同步时自动锁定）"
@@ -2324,9 +2415,11 @@ $("btn-open-add-member").addEventListener("click", () => {
   for (const r of document.querySelectorAll('input[name="add-member-role"]')) {
     r.checked = r.value === "member";
   }
+  prepareOffer("offer-home");
   syncAddMemberRoleUi("member", { adjustJoinStage: true });
   $("modal-add-member").hidden = false;
   $("add-name").focus();
+  $("modal-add-member").querySelector(".modal-body").scrollTop = 0;
 });
 
 function findCrossGroupHashConflictLocal(hash, excludeGroupId = "", { checkSameGroupMembers = false, excludeMemberId = "" } = {}) {
@@ -2554,6 +2647,9 @@ $("btn-confirm-add-member").addEventListener("click", async () => {
     return showToast("家庭组或规则有变化，请刷新后重新添加。");
   }
   const prepaid = isPrepaidMode() && role !== "co_owner";
+  const temporaryPricing = prepaid && !$("offer-box").hidden ? previewOffer() : null;
+  if (temporaryPricing === false) return $("offer-preview").scrollIntoView({ block: "nearest" });
+  if (temporaryPricing && !offersAvailable()) return showToast("云端版本或计费模式已变化，请重新打开。");
   if (prepaid && (!$("add-init-yuan").reportValidity() || !$("add-low-yuan").reportValidity())) return;
   btn.disabled = true;
   try {
@@ -2564,6 +2660,7 @@ $("btn-confirm-add-member").addEventListener("click", async () => {
         role,
         joinStage,
         expectedRuleVersion: addingToGroup.version,
+        ...(temporaryPricing ? { temporaryPricing } : {}),
         initialBalanceFen: prepaid ? Math.round(Number($("add-init-yuan").value) * 100) : 0,
         lowBalanceFen: prepaid ? Math.round(Number($("add-low-yuan").value) * 100) : role === "co_owner" ? 0 : 200,
         note: $("add-note").value.trim(),
@@ -2856,7 +2953,7 @@ $("set-3p-linked-over")?.addEventListener("input", updatePricePreview);
 $("set-pool-floor").addEventListener("input", updateUsageRulePreview);
 $("set-member-cap").addEventListener("input", updateUsageRulePreview);
 $("set-apply-cap-owner").addEventListener("change", updateUsageRulePreview);
-$("set-restrict-3p").addEventListener("change", updateUsageRulePreview);
+$("set-restrict-3p").addEventListener("change", () => { updateUsageRulePreview(); updatePricePreview(); });
 $("set-owner-reclaim-hours")?.addEventListener("input", updateUsageRulePreview);
 $("set-owner-reclaim-threshold")?.addEventListener("input", updateUsageRulePreview);
 $("set-usage-note").addEventListener("input", updateUsageRulePreview);
@@ -2959,7 +3056,7 @@ $("btn-demo-seed").addEventListener("click", async () => {
 });
 
 function renderConsoleUpdateUi() {
-  const curVer = String(currentUpdateMeta?.version || "1.10.1");
+  const curVer = String(currentUpdateMeta?.version || "1.11.0");
   const fallbackRel = sanitizeGithubUpdateUrl(currentUpdateMeta?.releasesUrl, DEFAULT_RELEASES_URL);
   $("console-cur-ver-badge").textContent = "v" + curVer;
   $("console-releases-link").href = sanitizeGithubUpdateUrl(currentUpdateInfo?.releasesUrl, fallbackRel);
@@ -3064,7 +3161,7 @@ async function checkConsoleUpdates(force = false) {
       if (force) {
         if (!res.ok) showToast(res.error || "更新检查未连通");
         else if (res.updateAvailable) showToast("发现新版本 v" + res.latestVersion);
-        else showToast("当前已是最新版本 v" + (res.currentVersion || currentUpdateMeta?.version || "1.10.1"));
+        else showToast("当前已是最新版本 v" + (res.currentVersion || currentUpdateMeta?.version || "1.11.0"));
       }
     }
   } catch (err) {
