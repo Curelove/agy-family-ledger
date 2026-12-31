@@ -784,6 +784,10 @@ button:disabled { opacity: 0.56; cursor: not-allowed; transform: none; }
   color: var(--pine);
   font-weight: 600;
 }
+.hash-preview-line.warn {
+  color: var(--vermilion);
+  font-weight: 700;
+}
 
 .drawer-token-bar {
   display: flex;
@@ -1336,6 +1340,29 @@ input.switch:checked::after { transform: translateX(18px); }
   padding: 9px 12px;
   font-size: 12px;
   margin-bottom: 12px;
+}
+.owner-sync-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.owner-sync-banner.is-danger {
+  background: var(--vermilion-soft);
+  color: #8F3022;
+  border-color: #E7B8AF;
+}
+.owner-sync-banner-body {
+  flex: 1 1 320px;
+  line-height: 1.55;
+}
+.owner-sync-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
 }
 .invite-step {
   background: var(--paper-bg);

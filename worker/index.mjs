@@ -1,5 +1,5 @@
 /**
- * Cloudflare Workers 云端记账中转 (v1.9.0 · 多家庭组 · 规则模板库 · 联动分段计费 · 末期余量回收 · 免费层 0 元运行)
+ * Cloudflare Workers 云端记账中转 (v1.10.0 · 组长小号/代理组长 · 付费组 Free 降档防污染自愈 · 多家庭组 · 规则模板库 · 联动分段计费 · 免费层 0 元运行)
  *
  * 环境变量：
  * - env.DB           : Cloudflare D1 数据库绑定
@@ -7,7 +7,7 @@
  */
 import { HttpError, LedgerStore, wrapD1Adapter } from "../shared/ledger-store.mjs";
 
-const WORKER_VERSION = "1.9.0";
+const WORKER_VERSION = "1.10.0";
 const MAX_BODY_BYTES = 512 * 1024;
 
 // 与 shared/schema.sql 保持 1:1 对齐，消除外键与列定义漂移
@@ -298,7 +298,9 @@ export default {
       if (route.kind === "member_ack_alert") {
         const body = await readJsonBodyBounded(request);
         const out = await store.acknowledgeAlertByOwnerToken(memberToken, body?.alertId || "");
-        return jsonResp(out);
+        const row = await store.db.first("SELECT id FROM members WHERE member_token = ?", [memberToken]);
+        const member = row ? await store.getMemberSelfView(row.id) : null;
+        return jsonResp({ ...out, member });
       }
 
       // ========== 管理员多组与模板 API（已通过 ADMIN_SECRET 鉴权） ==========

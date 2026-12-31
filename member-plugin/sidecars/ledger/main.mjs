@@ -111,15 +111,21 @@ function enrichOut(out) {
 }
 
 function startSyncLoop() {
-  // 1. 12 秒本地零流量账号守卫（切号即时停采 + 待入组快检 + 持续快进 EOF）
+  // 1. 12 秒本地零流量账号守卫（切号即时停采 + 外部配置热重载即刻切组 + 待入组快检 + 持续快进 EOF）
+  const runGuardAndMaybeSync = async () => {
+    const res = await collector.tickAccountGuard().catch(() => null);
+    if (res && (res.configReloaded || res.activeProfileChanged)) {
+      collector.syncOnce().catch(() => {});
+    }
+  };
   const initGuard = setTimeout(() => {
-    collector.tickAccountGuard().catch(() => {});
+    void runGuardAndMaybeSync();
   }, 800);
   if (typeof initGuard.unref === "function") initGuard.unref();
   registerTimer(initGuard);
 
   const guardLoop = setInterval(() => {
-    collector.tickAccountGuard().catch(() => {});
+    void runGuardAndMaybeSync();
   }, 12_000);
   if (typeof guardLoop.unref === "function") guardLoop.unref();
   registerTimer(guardLoop);
@@ -235,7 +241,20 @@ if (IS_HOSTED_SIDECAR) {
     "GET"
   );
 
-  app.api("/api/state", () => jsonResp(buildFullState()), "GET");
+  app.api(
+    "/api/state",
+    () => {
+      const reloaded = collector.maybeReloadConfig();
+      if (reloaded) {
+        collector
+          .tickAccountGuard()
+          .then(() => collector.syncOnce())
+          .catch(() => {});
+      }
+      return jsonResp(buildFullState());
+    },
+    "GET"
+  );
 
   app.api(
     "/api/sync-now",
@@ -275,9 +294,10 @@ if (IS_HOSTED_SIDECAR) {
 
   app.api(
     "/api/profile/remove",
-    (data) => {
+    async (data) => {
       try {
         collector.removeProfile(String(data?.profileId || ""));
+        await collector.tickAccountGuard().catch(() => {});
         return jsonResp({ ok: true, state: buildFullState() });
       } catch (err) {
         return jsonResp({ ok: false, error: String(err?.message || err), state: buildFullState() });
@@ -291,7 +311,9 @@ if (IS_HOSTED_SIDECAR) {
     async (data) => {
       try {
         const paused = Boolean(data?.paused);
-        collector.setManualPaused(paused);
+        const profileId = String(data?.profileId || "").trim();
+        collector.setManualPaused(paused, profileId);
+        await collector.tickAccountGuard().catch(() => {});
         const out = collector._isConfigured() ? await collector.syncOnce() : { ok: true };
         return jsonResp(enrichOut(out));
       } catch (err) {
@@ -303,11 +325,18 @@ if (IS_HOSTED_SIDECAR) {
 
   app.api(
     "/api/rebind-account",
-    async () => {
+    async (data) => {
       try {
-        await collector.rebindToCurrentAccount();
+        await collector.rebindToCurrentAccount({
+          confirmOwnerRebind: Boolean(data?.confirmOwnerRebind),
+        });
         const out = await collector.syncOnce();
-        return jsonResp(enrichOut(out));
+        const fullState = buildFullState();
+        const conflict = fullState?.accountGuard?.accountConflict;
+        if (conflict && conflict.message) {
+          return jsonResp({ ok: false, error: conflict.message, state: fullState });
+        }
+        return jsonResp({ ...out, state: fullState });
       } catch (err) {
         return jsonResp({ ok: false, error: String(err?.message || err), state: buildFullState() });
       }
@@ -533,6 +562,13 @@ if (IS_HOSTED_SIDECAR) {
       }
 
       if (u.pathname === "/api/state" && req.method === "GET") {
+        const reloaded = collector.maybeReloadConfig();
+        if (reloaded) {
+          collector
+            .tickAccountGuard()
+            .then(() => collector.syncOnce())
+            .catch(() => {});
+        }
         return sendJson(buildFullState());
       }
       if (u.pathname === "/api/sync-now" && req.method === "POST") {
@@ -559,6 +595,7 @@ if (IS_HOSTED_SIDECAR) {
       if (u.pathname === "/api/profile/remove" && req.method === "POST") {
         try {
           collector.removeProfile(String(body?.profileId || ""));
+          await collector.tickAccountGuard().catch(() => {});
           return sendJson({ ok: true, state: buildFullState() });
         } catch (err) {
           return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
@@ -592,7 +629,8 @@ if (IS_HOSTED_SIDECAR) {
       }
       if (u.pathname === "/api/pause-toggle" && req.method === "POST") {
         try {
-          collector.setManualPaused(Boolean(body?.paused));
+          collector.setManualPaused(Boolean(body?.paused), String(body?.profileId || "").trim());
+          await collector.tickAccountGuard().catch(() => {});
           const out = collector._isConfigured() ? await collector.syncOnce() : { ok: true };
           return sendJson(enrichOut(out));
         } catch (err) {
@@ -601,9 +639,16 @@ if (IS_HOSTED_SIDECAR) {
       }
       if (u.pathname === "/api/rebind-account" && req.method === "POST") {
         try {
-          await collector.rebindToCurrentAccount();
+          await collector.rebindToCurrentAccount({
+            confirmOwnerRebind: Boolean(body?.confirmOwnerRebind),
+          });
           const out = await collector.syncOnce();
-          return sendJson(enrichOut(out));
+          const fullState = buildFullState();
+          const conflict = fullState?.accountGuard?.accountConflict;
+          if (conflict && conflict.message) {
+            return sendJson({ ok: false, error: conflict.message, state: fullState }, 409);
+          }
+          return sendJson({ ...out, state: fullState });
         } catch (err) {
           return sendJson({ ok: false, error: String(err?.message || err), state: buildFullState() }, 400);
         }

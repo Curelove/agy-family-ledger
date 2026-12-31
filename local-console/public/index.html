@@ -88,8 +88,9 @@
 
       <!-- 视图 1：看板总览 -->
       <section class="tab-view active" id="view-overview">
-        <div class="local-warn-box" id="owner-sync-warn" style="margin-bottom:16px;" hidden>
-          <span>检测到本机已安装的组长插件当前指向（<strong id="owner-old-url">--</strong>），与当前管理台存储位置不一致。若需同步切换，请点击上方「同步全部组长档案到本机」或组长行右侧的「装到本机」更新配置，无需重启即可生效。</span>
+        <div class="local-warn-box owner-sync-banner" id="owner-sync-warn" style="margin-bottom:16px;" hidden>
+          <div class="owner-sync-banner-body" id="owner-sync-warn-text"></div>
+          <div class="owner-sync-banner-actions" id="owner-sync-warn-actions"></div>
         </div>
 
         <div class="waterline-band">
@@ -553,7 +554,7 @@
             <div class="settings-panel" id="console-update-panel">
               <div class="update-panel-head">
                 <h2 style="margin:0;">版本与 GitHub 更新</h2>
-                <span class="status-stamp" id="console-cur-ver-badge">v1.9.0</span>
+                <span class="status-stamp" id="console-cur-ver-badge">v1.10.0</span>
               </div>
               <div class="toggle-row" style="margin-top:12px;">
                 <div>
@@ -630,6 +631,25 @@
         <div class="form-field">
           <label for="add-name">成员称呼</label>
           <input id="add-name" type="text" placeholder="例如：林屿、小明"/>
+        </div>
+        <div class="form-field">
+          <label>成员身份</label>
+          <div class="choice-rail" role="radiogroup" aria-label="成员身份">
+            <label class="choice-item">
+              <input type="radio" name="add-member-role" value="member" checked/>
+              <div>
+                <div class="choice-title">普通成员</div>
+                <div class="choice-sub">正常参与家庭组用量占比与按量记账，支持预存余额、规则确认与单人上限提醒。</div>
+              </div>
+            </label>
+            <label class="choice-item">
+              <input type="radio" name="add-member-role" value="co_owner"/>
+              <div>
+                <div class="choice-title">组长小号 / 代理组长（免计费）</div>
+                <div class="choice-sub">组长本人备用号加入本家庭组时选用：豁免扣费、3P 禁令与规则阻断，主号送中或离线时自动接管权威水位，并自动同步到本机侧边栏。</div>
+              </div>
+            </label>
+          </div>
         </div>
         <div class="form-field">
           <label>入组起算方式</label>

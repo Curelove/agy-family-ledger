@@ -1,6 +1,6 @@
 /**
- * Antigravity 家庭组共享额度看板 · 全链路自动化端到端与红队安全回归验证 (v1.9.0)
- * 覆盖既有 53 组回归测试 + 7 组 v1.9.0 模板/联动分段退差/24h余量回收/跨组后台感知/纯zlib一键更新与DLP安全测试（合计 60 组）。
+ * Antigravity 家庭组共享额度看板 · 全链路自动化端到端与红队安全回归验证 (v1.10.0)
+ * 覆盖全链路采集、计费、安全红线、v1.9.0 模板/联动分段/纯zlib更新，以及 v1.10.0 组长小号、Free/Plus 降档防污染与 Antigravity v2.43+ 兼容回归测试（合计 70 组）。
  */
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -44,6 +44,7 @@ import {
   isExplicit3pModel as collectorIsExplicit3p,
   SidecarLease,
   COLLECTION_STATES,
+  deriveProfileId,
   MemberLedgerCollector,
 } from "../member-plugin/sidecars/ledger/collector.mjs";
 import {
@@ -6745,6 +6746,1203 @@ try {
       { DB: {}, ADMIN_SECRET: "sec" }
     );
     assert.equal(badUriRes.status, 400, "非法 URL 编码路径必须返回 400 JSON");
+  });
+
+  // =========================================================================
+  // v1.9.0 多家庭组组长全链路防撞号、热同步与防误改绑专项回归（62 ~ 64）
+  // =========================================================================
+
+  // 62. 服务端跨家庭组账号指纹唯一性 + 历史脏数据冲突熔断 + owner_paused 水位状态
+  await test("multi-group:cross-group-account-uniqueness-dirty-collision-and-owner-paused-source", async () => {
+    let t = Date.parse("2026-12-04T10:00:00Z");
+    const dbMg = new DatabaseSync(":memory:");
+    const storeMg = new LedgerStore(wrapNodeSqliteAdapter(dbMg), { nowFn: () => t });
+    await storeMg.ensureSchema(SCHEMA_SQL);
+
+    const h1 = engineAccountHash("owner-one@example.com");
+    const h2 = engineAccountHash("owner-two@example.com");
+    const reset1 = "2026-12-10T10:00:00Z";
+    const reset2 = "2026-12-11T10:00:00Z";
+
+    const d1 = await storeMg.getAdminDashboard(t, "default");
+    const owner1 = d1.members.find((m) => m.role === "owner");
+    // 组 1 组长首次心跳自动绑定 h1（非管理员预锁）
+    await storeMg.ingestHeartbeat(owner1.memberToken, {
+      clientVersion: "1.9.0",
+      accountHash: h1,
+      accountTier: "ultra",
+      collectionStatus: "active",
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 90.0, resetAt: reset1, capturedAtMs: t }],
+    });
+
+    // 新建组 2 并预锁 h2
+    const g2Out = await storeMg.createGroup({ name: "二号家庭组", ownerAccountHash: h2 });
+    const g2Id = g2Out.group.id;
+    const owner2Token = g2Out.owner.member_token;
+
+    // 1) 各类跨活跃组写入口必须拒绝复用已被其他活跃组占用的账号指纹
+    await assert.rejects(
+      () => storeMg.createGroup({ name: "冲突新建组", ownerAccountHash: h2 }),
+      /已绑定在活跃家庭组/
+    );
+    await assert.rejects(
+      () => storeMg.createMember({ groupId: "default", name: "跨组重复成员", boundAccountHash: h2, boundAccountLockedByAdmin: true }),
+      /已绑定在活跃家庭组/
+    );
+    await assert.rejects(
+      () => storeMg.updateMember(owner1.id, { boundAccountHash: h2, boundAccountLockedByAdmin: true }, "default"),
+      /已绑定在活跃家庭组/
+    );
+    await assert.rejects(
+      () => storeMg.updateSettings({ account_isolation_mode: "shared_owner_account", shared_account_hash: h2 }, "default"),
+      /已绑定在活跃家庭组/
+    );
+
+    // 2) 归档组 2 后，h2 可绑定给组 3；此时尝试恢复组 2 必须被唯一性检查拦截；归档组 3 后再恢复组 2 放行
+    await storeMg.updateGroup(g2Id, { status: "archived" });
+    const g3Out = await storeMg.createGroup({ name: "临时三号组", ownerAccountHash: h2 });
+    await assert.rejects(
+      () => storeMg.updateGroup(g2Id, { status: "active" }),
+      /已绑定在活跃家庭组/
+    );
+    await storeMg.updateGroup(g3Out.group.id, { status: "archived" });
+    await storeMg.updateGroup(g2Id, { status: "active" });
+
+    // 3) 心跳拦截：组 1 组长（未预锁）尝试把账号改绑为组 2 的 h2 -> 必须拒绝入账、保持原 h1、返回 accountConflict
+    t += 60_000;
+    const rebindRes = await storeMg.ingestHeartbeat(owner1.memberToken, {
+      clientVersion: "1.9.0",
+      accountHash: h2,
+      accountTier: "ultra",
+      collectionStatus: "active",
+      rebindAccount: true,
+      usageEvents: [{ id: "ev_cross_rebind", modelName: "gemini-4-neon-xhigh", uncachedInputTokens: 100000, outputTokens: 20000, timestampMs: t - 5000 }],
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 55.0, resetAt: reset2, capturedAtMs: t }],
+    });
+    assert.equal(rebindRes.accountMismatch, true, "跨组冲突换绑必须标记 accountMismatch");
+    assert.equal(rebindRes.accountConflict?.kind, "cross_group_rebind_conflict");
+    assert.equal(rebindRes.acceptedEvents, 0, "跨组冲突换绑绝不得接收事件");
+    assert.equal(rebindRes.acceptedQuotaSnapshots, 0, "跨组冲突换绑绝不得接收快照");
+    const owner1Row = await storeMg.db.first("SELECT bound_account_hash FROM members WHERE id = ?", [owner1.id]);
+    assert.equal(owner1Row.bound_account_hash, h1, "冲突换绑失败后组 1 必须保留原指纹 h1");
+    const d1Check = await storeMg.getAdminDashboard(t, "default");
+    assert.equal(d1Check.pools.gemini.weekly.remainingPct, 90.0, "组 1 水位绝不得被组 2 快照 55% 污染");
+
+    // 4) 历史脏库兜底拦截：即使旧库已被误改绑成与组 2 预锁同指纹，心跳也必须 Fail-Closed 拒绝快照
+    await storeMg.db.run(
+      "UPDATE members SET bound_account_hash = ?, bound_account_locked_by_admin = 0 WHERE id = ?",
+      [h2, owner1.id]
+    );
+    t += 60_000;
+    const dirtyRes = await storeMg.ingestHeartbeat(owner1.memberToken, {
+      clientVersion: "1.9.0",
+      accountHash: h2,
+      accountTier: "ultra",
+      collectionStatus: "active",
+      quotaSnapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 40.0, resetAt: reset2, capturedAtMs: t }],
+    });
+    assert.equal(dirtyRes.accountMismatch, true);
+    assert.equal(dirtyRes.accountConflict?.kind, "cross_group_duplicate_hash");
+    assert.equal(dirtyRes.acceptedQuotaSnapshots, 0, "历史脏撞号心跳绝不得写入快照");
+    // 复原组 1 指纹
+    await storeMg.db.run(
+      "UPDATE members SET bound_account_hash = ?, bound_account_locked_by_admin = 1 WHERE id = ?",
+      [h1, owner1.id]
+    );
+
+    // 5) 水位来源状态精准反映 owner_paused（组长在线但处于手动/切号暂停，不再误报 owner_active）
+    t += 60_000;
+    await storeMg.ingestHeartbeat(owner2Token, {
+      clientVersion: "1.9.0",
+      accountHash: h2,
+      accountTier: "ultra",
+      collectionStatus: "paused_manual",
+      quotaSnapshots: [],
+    });
+    const d2Paused = await storeMg.getAdminDashboard(t, g2Id);
+    assert.equal(d2Paused.quotaSource.state, "owner_paused", "组长手动暂停时水位来源必须报告 owner_paused");
+    assert.equal(d2Paused.quotaSource.ownerCollectionStatus, "paused_manual");
+
+    const groupsList = await storeMg.listGroups();
+    const g2Meta = groupsList.find((g) => g.id === g2Id);
+    assert.equal(g2Meta.ownerBoundAccountLockedByAdmin, true, "listGroups 必须携带 ownerBoundAccountLockedByAdmin");
+    assert.equal(g2Meta.ownerCollectionStatus, "paused_manual", "listGroups 必须携带 ownerCollectionStatus");
+  });
+
+  // 63. 客户端多组冲突 Fail-Closed、外部配置热重载自动切焦、精准暂停与组长改绑护栏
+  await test("collector:duplicate-hash-fail-closed-external-hot-reload-clear-lock-and-owner-rebind-guard", async () => {
+    const h1 = collectorAccountHash("grp-owner-1@example.com");
+    const h2 = collectorAccountHash("grp-owner-2@example.com");
+    let serverLockHash = h1;
+    let serverLockedByAdmin = false;
+
+    const mockSrv = http.createServer((req, res) => {
+      const tok = String(req.headers["x-member-token"] || "");
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const view = {
+          id: `m_${tok}`,
+          name: tok === "tok_o1" ? "组长一号" : "组长二号",
+          role: "owner",
+          status: "active",
+          joinStage: "active",
+          acceptedRuleVersion: 1,
+          needsRuleConfirm: false,
+          balanceFen: 0,
+          accountLock: {
+            isolationMode: "per_member_lock",
+            boundAccountHash: tok === "tok_o1" ? serverLockHash : h2,
+            lockedByAdmin: tok === "tok_o1" ? serverLockedByAdmin : true,
+          },
+          pools: { gemini: { weekly: { remainingPct: 88.0, resetAt: "2026-12-10T10:00:00Z" } } },
+          pricing: { familyName: tok === "tok_o1" ? "家庭组一" : "家庭组二", ruleVersion: 1, ledgerMode: "board_only" },
+        };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, member: view }));
+      });
+    });
+    await new Promise((r) => mockSrv.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${mockSrv.address().port}`;
+    const cDir = fs.mkdtempSync(path.join(tmpDir, "col-v190-guard-"));
+    const cfgPath = path.join(cDir, "config.json");
+    const statePath = path.join(cDir, "state.json");
+    const brainDir = path.join(cDir, "brain");
+    fs.mkdirSync(brainDir, { recursive: true });
+
+    let curEmail = "grp-owner-1@example.com";
+    const col = new MemberLedgerCollector({
+      configPath: cfgPath,
+      defaultConfigPath: path.join(cDir, "config.default.json"),
+      statePath,
+      transcriptRoots: [brainDir],
+      fetchUserStatusImpl: async () => ({
+        ok: true,
+        loggedIn: true,
+        accountHash: collectorAccountHash(curEmail),
+        accountMasked: maskEmailForLocalDisplay(curEmail),
+        accountTier: "ultra",
+      }),
+      fetchQuotaSnapshotsImpl: async () => ({
+        ok: true,
+        snapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 88.0, resetAt: "2026-12-10T10:00:00Z", capturedAtMs: Date.now() }],
+      }),
+    });
+
+    try {
+      // 1) 双档案同指纹 Fail-Closed：两档案均锁 h1 时，登录 h1 绝不激活任一档案且上报冲突
+      const p1 = col.addOrUpdateProfile({ serverUrl: baseUrl, memberToken: "tok_o1", label: "家庭组一", boundAccountHash: h1, targetAccountHash: h1 });
+      const pDup = col.addOrUpdateProfile({ serverUrl: baseUrl, memberToken: "tok_o2", label: "家庭组二", boundAccountHash: h1, targetAccountHash: h1 });
+      const gDup = await col.tickAccountGuard();
+      assert.equal(gDup.activeProfileId, "", "双档案同指纹必须 Fail-Closed，不得静默激活其一");
+      assert.equal(col.getPublicState().accountGuard.accountConflict?.kind, "local_duplicate_hash");
+
+      // 移除重复冲突档案，恢复为仅单档案 p1（锁 h1），并切到新号 h2（模拟用户已切号登录但本机侧边栏还未同步组 2）
+      col.removeProfile(pDup.profileId);
+      curEmail = "grp-owner-2@example.com";
+      const gPre = await col.tickAccountGuard();
+      assert.equal(gPre.activeProfileId, "", "单档案 p1 锁 h1，登录 h2 时必须暂停不采");
+      assert.equal(col.config.selectedViewProfileId, p1.profileId);
+
+      // 2) 外部管理台写入 config.json 新增组 2（锁 h2），用户未再切号 -> 热重载必须自动聚焦到组 2！
+      const diskCfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+      const p2Id = deriveProfileId(baseUrl, "tok_o2");
+      diskCfg.profiles.push({
+        profileId: p2Id,
+        serverUrl: baseUrl,
+        memberToken: "tok_o2",
+        label: "家庭组二",
+        memberName: "组长二号",
+        boundAccountHash: h2,
+        targetAccountHash: h2,
+        boundAccountMasked: "",
+        manualPaused: false,
+      });
+      fs.writeFileSync(cfgPath, JSON.stringify(diskCfg, null, 2), "utf8");
+      const futureTime = new Date(Date.now() + 5000);
+      fs.utimesSync(cfgPath, futureTime, futureTime);
+
+      const gHot = await col.tickAccountGuard();
+      assert.equal(gHot.configReloaded, true, "外部修改 config.json 必须被热重载");
+      assert.equal(gHot.activeProfileChanged, true, "新匹配组生效必须返回 activeProfileChanged=true");
+      assert.equal(gHot.activeProfileId, p2Id, "热重载后必须立即激活组 2 采集");
+      assert.equal(col.config.selectedViewProfileId, p2Id, "即使登录号未变，新组生效也必须自动聚焦展示组 2");
+
+      // 3) 定向手动暂停与恢复：在旁观组 1 时暂停组 1，绝不误暂停正在采集的组 2，且恢复后绝不卡死 PAUSED_MANUAL
+      await col.selectProfile({ profileId: p1.profileId });
+      col.setManualPaused(true, p1.profileId);
+      assert.equal(col.config.profiles.find((p) => p.profileId === p1.profileId).manualPaused, true);
+      assert.equal(col.config.profiles.find((p) => p.profileId === p2Id).manualPaused, false, "暂停旁观组 1 绝不得误伤活跃组 2");
+      col.setManualPaused(false, p1.profileId);
+      assert.equal(col.config.profiles.find((p) => p.profileId === p1.profileId).manualPaused, false);
+      assert.notEqual(
+        col.state.profileStates[p1.profileId].collectionState,
+        "PAUSED_MANUAL",
+        "取消手动暂停后绝不得继续停留在 PAUSED_MANUAL"
+      );
+
+      // 4) 组长改绑护栏 + 服务端清除锁同步清理本机旧指纹
+      col.removeProfile(p2Id);
+      await col.syncOnce(); // 让 p1 拿到 role=owner 视图
+      await assert.rejects(
+        () => col.rebindToCurrentAccount(),
+        /高危操作/,
+        "组长未经 confirmOwnerRebind 确认绝不允许一键覆盖旧组账号"
+      );
+      await col.rebindToCurrentAccount({ confirmOwnerRebind: true });
+      assert.equal(col.config.profiles[0].boundAccountHash, h2);
+
+      // 服务端管理台清除账号锁 -> 下次 syncOnce 必须同步清空本机旧 boundAccountHash 与 boundAccountMasked
+      serverLockHash = "";
+      serverLockedByAdmin = false;
+      await col.syncOnce();
+      assert.equal(col.config.profiles[0].boundAccountHash, "", "服务端清除锁后本机 boundAccountHash 必须同步清空");
+      assert.equal(col.config.profiles[0].boundAccountMasked, "", "服务端清除锁后本机旧脱敏邮箱必须同步清空");
+    } finally {
+      await new Promise((r) => mockSrv.close(r));
+    }
+  });
+
+  // 64. 本地控制台新建/归档/改锁自动联动本机插件 + 保留第三方档案 + hostPluginHealth 诊断
+  await test("console:auto-sync-host-plugin-on-create-archive-lock-change-and-health-audit", async () => {
+    const consoleDataDir = path.join(tmpDir, "auto-sync-console-data");
+    const fakePluginDir = path.join(tmpDir, "auto-sync-host-plugin");
+    const fakeCfgPath = path.join(fakePluginDir, "sidecars", "ledger", "config.json");
+    fs.mkdirSync(path.dirname(fakeCfgPath), { recursive: true });
+    fs.mkdirSync(consoleDataDir, { recursive: true });
+
+    const spawnConsole = () =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [path.join(PROJECT_ROOT, "local-console", "server.mjs")], {
+          cwd: PROJECT_ROOT,
+          env: {
+            ...process.env,
+            FAMILY_LEDGER_PORT: "0",
+            FAMILY_LEDGER_DATA_DIR: consoleDataDir,
+            FAMILY_LEDGER_HOST_PLUGIN_DIR: fakePluginDir,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let buf = "";
+        const timer = setTimeout(() => {
+          child.kill();
+          reject(new Error("console 启动超时"));
+        }, 12000);
+        child.stdout.on("data", (d) => {
+          buf += d.toString("utf8");
+          for (const line of buf.split(/\r?\n/)) {
+            if (line.trim().startsWith("{")) {
+              try {
+                const obj = JSON.parse(line.trim());
+                if (obj.port) {
+                  clearTimeout(timer);
+                  resolve({ child, port: obj.port });
+                }
+              } catch {}
+            }
+          }
+        });
+      });
+
+    const { child, port } = await spawnConsole();
+    try {
+      const base = `http://127.0.0.1:${port}`;
+      const idxHtml = await (await fetch(`${base}/`)).text();
+      const tok = /meta name="console-token" content="([^"]+)"/.exec(idxHtml)?.[1];
+      assert.ok(tok);
+      const reqApi = async (p, method = "GET", body = null) => {
+        const resp = await fetch(`${base}${p}`, {
+          method,
+          headers: {
+            "X-Console-Token": tok,
+            "Content-Type": "application/json",
+            Origin: base,
+          },
+          ...(body !== null ? { body: JSON.stringify(body) } : {}),
+        });
+        const data = await resp.json();
+        return { status: resp.status, data };
+      };
+
+      // 先将组 1 装到隔离的假本机插件，再手动加入一条第三方朋友的外部家庭组档案
+      const initInstall = await reqApi("/api/install-owner-local", "POST", {});
+      assert.equal(initInstall.status, 200);
+      const extUrl = "https://agy-family-ledger.example.workers.dev";
+      const extTok = "agf_ext_third_party_friend_token_001";
+      const extId = deriveProfileId(extUrl, extTok);
+      const cfgAfterInit = JSON.parse(fs.readFileSync(fakeCfgPath, "utf8"));
+      cfgAfterInit.profiles.push({
+        profileId: extId,
+        serverUrl: extUrl,
+        memberToken: extTok,
+        label: "外部朋友家庭组",
+        memberName: "朋友组员",
+        boundAccountHash: "",
+        boundAccountMasked: "",
+        targetAccountHash: "",
+        manualPaused: false,
+      });
+      fs.writeFileSync(fakeCfgPath, JSON.stringify(cfgAfterInit, null, 2), "utf8");
+
+      // 1) 新建家庭组 2（预锁 h2）-> 自动联动写入本机插件 config.json，且完整保留外部朋友组
+      const h2 = engineAccountHash("console-owner-2@example.com");
+      const createRes = await reqApi("/api/admin/groups", "POST", { name: "自动同步二组", ownerAccountHash: h2 });
+      assert.equal(createRes.status, 200);
+      assert.equal(createRes.data.hostPluginSynced, true, "新建家庭组必须自动同步写入本机插件");
+      const g2Id = createRes.data.group.id;
+      const g2OwnerId = createRes.data.owner.id;
+      const g2OwnerTok = createRes.data.owner.member_token || createRes.data.owner.memberToken;
+
+      const cfgAfterCreate = JSON.parse(fs.readFileSync(fakeCfgPath, "utf8"));
+      assert.equal(cfgAfterCreate.profiles.length, 3, "应含组 1 + 组 2 + 保留的外部第三方组");
+      const localG2 = cfgAfterCreate.profiles.find((p) => p.memberToken === g2OwnerTok);
+      assert.ok(localG2, "本机插件必须立即出现新建的组 2 档案");
+      assert.equal(localG2.targetAccountHash, h2, "组 2 预锁指纹必须同步写入本机插件");
+      assert.ok(cfgAfterCreate.profiles.some((p) => p.profileId === extId), "必须 100% 保留外部第三方家庭组");
+
+      const grpHealth1 = (await reqApi("/api/admin/groups")).data.hostPluginHealth;
+      assert.equal(grpHealth1.needsSync, false, "自动联动后健康检查应为 needsSync=false");
+      assert.equal(grpHealth1.missingGroups.length, 0);
+
+      // 2) 清除组 2 组长账号锁 -> 自动清空本机插件中组 2 的 targetAccountHash / boundAccountHash
+      const clearLockRes = await reqApi(
+        `/api/admin/members/${encodeURIComponent(g2OwnerId)}?groupId=${encodeURIComponent(g2Id)}`,
+        "PATCH",
+        { clearAccountLock: true }
+      );
+      assert.equal(clearLockRes.status, 200);
+      assert.equal(clearLockRes.data.hostPluginSynced, true);
+      const cfgAfterClear = JSON.parse(fs.readFileSync(fakeCfgPath, "utf8"));
+      const localG2Cleared = cfgAfterClear.profiles.find((p) => p.memberToken === g2OwnerTok);
+      assert.equal(localG2Cleared.targetAccountHash, "", "清除组长锁后本机 targetAccountHash 必须清空");
+      assert.equal(localG2Cleared.boundAccountHash, "", "清除组长锁后本机 boundAccountHash 必须清空");
+
+      // 3) 归档组 2 -> 自动从本机插件移除已归档自有组，但外部第三方组毫发无损
+      const archRes = await reqApi(`/api/admin/groups/${encodeURIComponent(g2Id)}`, "PATCH", { status: "archived" });
+      assert.equal(archRes.status, 200);
+      assert.equal(archRes.data.hostPluginSynced, true);
+      const cfgAfterArch = JSON.parse(fs.readFileSync(fakeCfgPath, "utf8"));
+      assert.equal(cfgAfterArch.profiles.some((p) => p.memberToken === g2OwnerTok), false, "归档组必须从本机插件清理");
+      assert.equal(cfgAfterArch.profiles.some((p) => p.profileId === extId), true, "外部第三方组必须完好保留");
+
+      // 4) 模拟本机插件组 1 被手动暂停 -> hostPluginHealth 必须检出 pausedOwnerGroups，且 clearManualPaused 一键解除
+      cfgAfterArch.profiles[0].manualPaused = true;
+      fs.writeFileSync(fakeCfgPath, JSON.stringify(cfgAfterArch, null, 2), "utf8");
+      const grpHealthPaused = (await reqApi("/api/admin/groups")).data.hostPluginHealth;
+      assert.equal(grpHealthPaused.pausedOwnerGroups.length, 1, "健康检查必须检出手动暂停的组长档案");
+
+      const resumeSync = await reqApi("/api/install-owner-local", "POST", { clearManualPaused: true });
+      assert.equal(resumeSync.status, 200);
+      const grpHealthClean = (await reqApi("/api/admin/groups")).data.hostPluginHealth;
+      assert.equal(grpHealthClean.pausedOwnerGroups.length, 0, "一键同步并解除暂停后 pausedOwnerGroups 必须归零");
+      assert.equal(grpHealthClean.needsSync, false);
+    } finally {
+      await new Promise((resolve) => {
+        if (child.exitCode !== null || child.killed) return resolve();
+        child.once("exit", resolve);
+        child.kill();
+        setTimeout(resolve, 1500);
+      });
+    }
+  });
+
+  // 65 (v1.10.0 #1). 组长小号/代理组长（co_owner）完整生命周期：豁免计费/3P禁令/规则阻断、合并上限公平校验、RBAC 与 Worker ack-alert 返回更新视图
+  await test("co-owner:full-lifecycle-exemptions-cap-fairness-rbac-and-worker-ack", async () => {
+    let t = Date.parse("2026-12-06T10:00:00Z");
+    const dbCo = new DatabaseSync(":memory:");
+    const storeCo = new LedgerStore(wrapNodeSqliteAdapter(dbCo), { nowFn: () => t });
+    await storeCo.ensureSchema(SCHEMA_SQL);
+
+    const hOwner = engineAccountHash("co-main-owner@example.com");
+    const hAlt = engineAccountHash("co-alt-owner@example.com");
+    const hMem = engineAccountHash("co-regular-mem@example.com");
+    const dash0 = await storeCo.getAdminDashboard(t, "default");
+    const owner = dash0.members.find((m) => m.role === "owner");
+    await storeCo.updateMember(owner.id, { boundAccountHash: hOwner, boundAccountLockedByAdmin: true }, "default");
+
+    await storeCo.updateSettings(
+      {
+        ledger_mode: "prepaid",
+        gemini_fen_per_weekly_pct: 100,
+        third_party_pricing_mode: "linked_gemini",
+        third_party_linked_sub_fen_per_pct: 60,
+        third_party_linked_over_fen_per_pct: 120,
+        restrict_3p_for_members: true,
+        member_weekly_cap_pct: 30,
+        apply_cap_to_owner: true,
+      },
+      "default"
+    );
+
+    const coOwner = await storeCo.createMember({
+      groupId: "default",
+      name: "组长小号",
+      role: "co_owner",
+      boundAccountHash: hAlt,
+      boundAccountLockedByAdmin: true,
+      joinStage: "active",
+    });
+    assert.equal(coOwner.role, "co_owner");
+    assert.equal(coOwner.join_stage, "active");
+
+    const mem = await storeCo.createMember({
+      groupId: "default",
+      name: "普通组员",
+      role: "member",
+      initialBalanceFen: 5000,
+      lowBalanceFen: 500,
+      boundAccountHash: hMem,
+      boundAccountLockedByAdmin: true,
+      joinStage: "active",
+    });
+
+    // 规则版本递增后，主组长与组长小号必须同步免确认，普通成员则需确认
+    const sAfter = await storeCo.updateSettings({ usage_rule_note: "每周合理分配" }, "default");
+    const coSelf0 = await storeCo.getMemberSelfView(coOwner.id, t);
+    const memSelf0 = await storeCo.getMemberSelfView(mem.id, t);
+    assert.equal(coSelf0.needsRuleConfirm, false, "组长小号规则版本应自动同步免确认");
+    assert.equal(coSelf0.acceptedRuleVersion, sAfter.rule_version);
+    assert.equal(memSelf0.needsRuleConfirm, true);
+    await storeCo.confirmMemberRules(mem.member_token, sAfter.rule_version);
+
+    const resetIso = new Date(t + 5 * 86400_000).toISOString();
+    // 建锚基线
+    await storeCo.ingestHeartbeat(owner.memberToken, {
+      clientVersion: "1.10.0",
+      accountHash: hOwner,
+      accountTier: "ultra",
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 100.0, resetAt: resetIso, capturedAtMs: t },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 100.0, resetAt: resetIso, capturedAtMs: t },
+      ],
+    });
+
+    // 组长小号使用 Gemini + Claude 3P，普通组员使用 Claude 3P（触发误用 3P 告警）
+    t += 60_000;
+    await storeCo.ingestHeartbeat(coOwner.member_token, {
+      clientVersion: "1.10.0",
+      accountHash: hAlt,
+      accountTier: "ultra",
+      usageEvents: [
+        { id: "co_gem_1", modelName: "gemini-2.5-pro", uncachedInputTokens: 1_500_000, outputTokens: 1_500_000, timestampMs: t },
+        { id: "co_3p_1", modelName: "claude-sonnet-4-5", uncachedInputTokens: 1_000_000, outputTokens: 1_000_000, timestampMs: t },
+      ],
+    });
+    await storeCo.ingestHeartbeat(mem.member_token, {
+      clientVersion: "1.10.0",
+      accountHash: hMem,
+      accountTier: "ultra",
+      usageEvents: [
+        { id: "mem_3p_1", modelName: "claude-sonnet-4-5", uncachedInputTokens: 1_000_000, outputTokens: 1_000_000, timestampMs: t },
+      ],
+    });
+
+    // 主组长同时产生 Gemini 消耗并上报掉量：主组长 18% + 组长小号 15% = 合计 33% (>= 30% 上限)
+    t += 60_000;
+    await storeCo.ingestHeartbeat(owner.memberToken, {
+      clientVersion: "1.10.0",
+      accountHash: hOwner,
+      accountTier: "ultra",
+      usageEvents: [
+        { id: "ow_gem_1", modelName: "gemini-2.5-pro", uncachedInputTokens: 1_800_000, outputTokens: 1_800_000, timestampMs: t },
+      ],
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 67.0, resetAt: resetIso, capturedAtMs: t },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 90.0, resetAt: resetIso, capturedAtMs: t },
+      ],
+    });
+
+    const dash1 = await storeCo.getAdminDashboard(t, "default");
+    const ownerView = dash1.members.find((m) => m.id === owner.id);
+    const coView = dash1.members.find((m) => m.id === coOwner.id);
+    const memView = dash1.members.find((m) => m.id === mem.id);
+
+    // 1) co_owner 计费豁免 + 3P 禁令豁免
+    assert.equal(coView.balanceFen, 0, "组长小号绝不可扣减余额");
+    assert.equal(coView.week.geminiChargeFen, 0);
+    assert.equal(coView.week.thirdPartyChargeFen, 0);
+    assert.equal(coView.isLowBalance, false);
+    assert.equal(coView.poolViolated, false, "组长小号必须豁免普通成员禁用 3P 限制");
+    assert.equal(memView.poolViolated, true, "普通成员使用 3P 仍必须触发违规标记");
+    assert.ok(memView.balanceFen < 5000, "普通成员 3P 消耗必须正常扣费");
+
+    // 2) 开启 apply_cap_to_owner 时，主组长与小号独立显示各自占比，但合并计算上限达到 33% >= 30%
+    assert.ok(ownerView.week.geminiPct > 17 && ownerView.week.geminiPct < 19, `主组长各自占比应约 18%，实得 ${ownerView.week.geminiPct}`);
+    assert.ok(coView.week.geminiPct > 14 && coView.week.geminiPct < 16, `组长小号各自占比应约 15%，实得 ${coView.week.geminiPct}`);
+    assert.equal(ownerView.capReached, true, "合并达标后主组长应标 capReached=true");
+    assert.equal(coView.capReached, true, "合并达标后组长小号应标 capReached=true");
+    const capAlerts = dash1.alerts.filter((a) => a.kind === "member_cap_reached");
+    assert.equal(capAlerts.length, 1, "主小号合并超上限仅应产生 1 条去重告警");
+    assert.ok(capAlerts[0].title.includes("合计"), "合并告警标题应明确提示主号+小号合计");
+
+    // 关闭 apply_cap_to_owner 后，主组长与小号均豁免上限
+    await storeCo.updateSettings({ apply_cap_to_owner: false }, "default");
+    const dashNoOwnerCap = await storeCo.getAdminDashboard(t, "default");
+    assert.equal(dashNoOwnerCap.members.find((m) => m.id === coOwner.id).capReached, false);
+    assert.equal(dashNoOwnerCap.members.find((m) => m.id === owner.id).capReached, false);
+
+    // 3) co_owner 继承 ownerAlerts、inspectableMembers（不含 owner/co_owner 自己）、owner-inspect 与 Worker ack-alert
+    const coSelf1 = await storeCo.getMemberSelfView(coOwner.id, t);
+    assert.ok(Array.isArray(coSelf1.ownerAlerts) && coSelf1.ownerAlerts.length >= 1, "组长小号必须收到组长告警流");
+    assert.ok(Array.isArray(coSelf1.inspectableMembers), "组长小号必须具备组员预览清单");
+    assert.equal(
+      coSelf1.inspectableMembers.some((x) => x.id === owner.id || x.id === coOwner.id),
+      false,
+      "可预览清单不得包含主组长或组长小号自己"
+    );
+    assert.equal(coSelf1.inspectableMembers.some((x) => x.id === mem.id), true);
+
+    const coInsp = await storeCo.getOwnerInspectedMemberView(coOwner.member_token, mem.id, t);
+    assert.equal(coInsp.ok, true);
+    assert.equal(coInsp.member.id, mem.id);
+
+    const envCo = { DB: createMockD1FromSqlite(dbCo), ADMIN_SECRET: "sec-co-test" };
+    const targetAlertId = coSelf1.ownerAlerts[0].id;
+    const ackResp = await workerHandler.fetch(
+      new Request("https://ledger.example/api/member/ack-alert", {
+        method: "POST",
+        headers: { "X-Member-Token": coOwner.member_token, "Content-Type": "application/json" },
+        body: JSON.stringify({ alertId: targetAlertId }),
+      }),
+      envCo
+    );
+    assert.equal(ackResp.status, 200);
+    const ackJson = await ackResp.json();
+    assert.equal(ackJson.ok, true);
+    assert.ok(ackJson.member && ackJson.member.id === coOwner.id, "Worker /api/member/ack-alert 必须返回最新 member 对象");
+    assert.equal(
+      ackJson.member.ownerAlerts.some((a) => a.id === targetAlertId),
+      false,
+      "已读告警必须立即从返回的 member.ownerAlerts 中移除"
+    );
+
+    // 4) 主组长防误操作护栏 vs 组长小号可自由降级、暂停、升级与移除
+    await assert.rejects(() => storeCo.updateMember(owner.id, { role: "member" }, "default"), /主组长账号不能降级/);
+    await assert.rejects(() => storeCo.updateMember(owner.id, { status: "paused" }, "default"), /主组长账号不能暂停/);
+
+    const demoted = await storeCo.updateMember(coOwner.id, { role: "member" }, "default");
+    assert.equal(demoted.role, "member");
+    await assert.rejects(
+      () => storeCo.getOwnerInspectedMemberView(coOwner.member_token, mem.id, t),
+      (err) => err instanceof HttpError && err.status === 403,
+      "降级为普通成员后必须立即失去预览组员权限"
+    );
+
+    const promotedBack = await storeCo.updateMember(coOwner.id, { role: "co_owner" }, "default");
+    assert.equal(promotedBack.role, "co_owner");
+    const pausedCo = await storeCo.updateMember(coOwner.id, { status: "paused" }, "default");
+    assert.equal(pausedCo.status, "paused");
+    const delCo = await storeCo.deleteMember(coOwner.id, "default");
+    assert.equal(delCo.ok, true);
+    assert.equal(delCo.archived, true, "已有分摊记录的组长小号移除时必须软归档保留历史");
+  });
+
+  // 66 (v1.10.0 #2). 付费组 Free 降档防污染（paused_tier_degraded）+ 组长小号 0 延迟接管 + 历史 Free 污染水位自动解毒自愈
+  await test("tier-degraded:paid-group-free-anti-poisoning-co-owner-takeover-and-legacy-self-heal", async () => {
+    let t = Date.parse("2026-12-06T09:00:00Z");
+    const dbTd = new DatabaseSync(":memory:");
+    const storeTd = new LedgerStore(wrapNodeSqliteAdapter(dbTd), { nowFn: () => t });
+    await storeTd.ensureSchema(SCHEMA_SQL);
+
+    const hOwner = engineAccountHash("td-main@example.com");
+    const hAlt = engineAccountHash("td-alt@example.com");
+    const owner = (await storeTd.getAdminDashboard(t, "default")).members.find((m) => m.role === "owner");
+    await storeTd.updateMember(owner.id, { boundAccountHash: hOwner, boundAccountLockedByAdmin: true }, "default");
+    const coOwner = await storeTd.createMember({
+      groupId: "default",
+      name: "备用小号",
+      role: "co_owner",
+      boundAccountHash: hAlt,
+      boundAccountLockedByAdmin: true,
+    });
+
+    const paidResetIso = new Date(t + 4 * 86400_000).toISOString();
+    const freePoisonResetIso = new Date(t + 7 * 86400_000).toISOString();
+
+    // 1) 主组长正常 Ultra 建锚基线（80%）
+    await storeTd.ingestHeartbeat(owner.memberToken, {
+      clientVersion: "1.10.0",
+      accountHash: hOwner,
+      accountTier: "ultra",
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 80.0, resetAt: paidResetIso, capturedAtMs: t },
+        { poolKey: "3p", windowKey: "weekly", remainingPct: 90.0, resetAt: paidResetIso, capturedAtMs: t },
+      ],
+    });
+
+    // 2) 主组长遭遇送中，档位降为 free，报出 0% / T+7d + 个人对话事件 -> 必须彻底拦截且不降级 effectivePlanTier
+    t += 60_000;
+    const degRes = await storeTd.ingestHeartbeat(owner.memberToken, {
+      clientVersion: "1.10.0",
+      accountHash: hOwner,
+      accountTier: "free",
+      usageEvents: [{ id: "free_ev_1", modelName: "gemini-2.5-pro", outputTokens: 50000, timestampMs: t }],
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 0.0, resetAt: freePoisonResetIso, capturedAtMs: t },
+      ],
+    });
+    assert.equal(degRes.tierDegraded, true, "付费组收到 free 心跳必须返回 tierDegraded=true");
+    assert.equal(degRes.expectedPlanTier, "ultra");
+    assert.equal(degRes.acceptedEvents, 0, "Free 降档期间绝不可采纳个人对话消耗");
+    assert.equal(degRes.acceptedQuotaSnapshots, 0, "Free 降档期间绝不可采纳个人 Free 配额水位");
+    assert.equal(degRes.member.accountLock.collectionStatus, "paused_tier_degraded");
+    assert.equal(degRes.member.accountLock.accountTier, "free");
+    assert.equal(degRes.member.pricing.effectivePlanTier, "ultra", "组长送中降为 Free 绝不可拖垮付费组的 effectivePlanTier");
+    assert.equal(degRes.member.pools.gemini.weekly.remainingPct, 80.0, "全组水位必须完好保持 80% 不被 0% 覆盖");
+
+    const dashDeg = await storeTd.getAdminDashboard(t, "default");
+    assert.equal(dashDeg.alerts.some((a) => a.kind === "tier_degraded"), true, "首次从付费降档为 Free 必须产生 tier_degraded 提醒");
+    assert.equal(dashDeg.quotaSource.state, "owner_paused");
+    assert.equal(dashDeg.quotaSource.ownerCollectionStatus, "paused_tier_degraded");
+
+    // 3) 仅过 10 秒，组长小号（ultra）上报 76% -> 0 延迟接管权威水位！
+    t += 10_000;
+    const altRes = await storeTd.ingestHeartbeat(coOwner.member_token, {
+      clientVersion: "1.10.0",
+      accountHash: hAlt,
+      accountTier: "ultra",
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 76.0, resetAt: paidResetIso, capturedAtMs: t },
+      ],
+    });
+    assert.equal(altRes.acceptedQuotaSnapshots, 1, "主号降档暂停时组长小号必须 0 延迟接管水位");
+    assert.equal(altRes.member.pools.gemini.weekly.remainingPct, 76.0);
+    assert.equal(altRes.member.quotaSource.state, "owner_active");
+    assert.equal(altRes.member.quotaSource.reporterRole, "co_owner");
+
+    // 4) 模拟 v1.9.0 历史生产故障现场（无 confirmedTier 字段，主组长 free 把 pool_snapshots 污染为 0% / T+7d，把 confirmedResetFloorMs 顶到 T+7d）
+    t += 60_000;
+    await storeTd.db.run(
+      `INSERT INTO pool_snapshots (group_id, pool_key, window_key, remaining_pct, reset_at, reporter_member_id, captured_at_ms, account_hash)
+       VALUES ('default', 'gemini', 'weekly', 0, ?, ?, ?, ?)`,
+      [freePoisonResetIso, owner.id, t, hOwner]
+    );
+    await storeTd.saveCycleWatermarks(
+      {
+        gemini: {
+          weekBucket: "2026-12-13",
+          resetAt: freePoisonResetIso,
+          resetAtMs: Date.parse(freePoisonResetIso),
+          confirmedResetFloorMs: Date.parse(freePoisonResetIso),
+          confirmedOwnerHash: hOwner,
+          minRemainingPct: 0,
+          updatedAtMs: t,
+          pendingReset: null,
+        },
+      },
+      "default",
+      new Date(t).toISOString()
+    );
+    await storeTd.db.run("UPDATE members SET account_tier = 'free' WHERE id = ?", [owner.id]);
+
+    // 4a) 主组长恢复为 Ultra 后，上报真实家庭组水位 62% / T+4d（早于被污染的 T+7d）-> 自动解毒重锚，零误扣、零虚假重置告警！
+    t += 60_000;
+    const healByOwner = await storeTd.ingestHeartbeat(owner.memberToken, {
+      clientVersion: "1.10.0",
+      accountHash: hOwner,
+      accountTier: "ultra",
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 62.0, resetAt: paidResetIso, capturedAtMs: t },
+      ],
+    });
+    assert.equal(healByOwner.acceptedQuotaSnapshots, 1, "主组长恢复付费档后必须突破旧 Free 污染的 confirmedResetFloorMs");
+    assert.equal(healByOwner.ignoredStaleSnapshots, 0);
+    assert.equal(healByOwner.member.pools.gemini.weekly.remainingPct, 62.0);
+    assert.equal(healByOwner.member.pools.gemini.weekly.resetAt, paidResetIso);
+    const resetAlertsAfterHeal = (await storeTd.getAdminDashboard(t, "default")).alerts.filter((a) => a.kind === "quota_reset");
+    assert.equal(resetAlertsAfterHeal.length, 0, "Free 解毒重锚绝不可触发虚假 quota_reset 告警");
+
+    // 4b) 再次模拟主组长仍为 free 污染态，由健康组长小号（ultra）上报 58% / T+4d -> 同样自动解毒！
+    t += 60_000;
+    await storeTd.db.run(
+      `INSERT INTO pool_snapshots (group_id, pool_key, window_key, remaining_pct, reset_at, reporter_member_id, captured_at_ms, account_hash)
+       VALUES ('default', 'gemini', 'weekly', 0, ?, ?, ?, ?)`,
+      [freePoisonResetIso, owner.id, t, hOwner]
+    );
+    await storeTd.saveCycleWatermarks(
+      {
+        gemini: {
+          weekBucket: "2026-12-13",
+          resetAt: freePoisonResetIso,
+          resetAtMs: Date.parse(freePoisonResetIso),
+          confirmedResetFloorMs: Date.parse(freePoisonResetIso),
+          confirmedOwnerHash: hOwner,
+          confirmedTier: "free",
+          minRemainingPct: 0,
+          updatedAtMs: t,
+          pendingReset: null,
+        },
+      },
+      "default",
+      new Date(t).toISOString()
+    );
+    await storeTd.db.run("UPDATE members SET account_tier = 'free', collection_status = 'paused_tier_degraded' WHERE id = ?", [owner.id]);
+
+    t += 60_000;
+    const healByAlt = await storeTd.ingestHeartbeat(coOwner.member_token, {
+      clientVersion: "1.10.0",
+      accountHash: hAlt,
+      accountTier: "ultra",
+      quotaSnapshots: [
+        { poolKey: "gemini", windowKey: "weekly", remainingPct: 58.0, resetAt: paidResetIso, capturedAtMs: t },
+      ],
+    });
+    assert.equal(healByAlt.acceptedQuotaSnapshots, 1, "组长小号上报正常付费池时同样必须自动解毒历史 Free 污染水位");
+    assert.equal(healByAlt.member.pools.gemini.weekly.remainingPct, 58.0);
+    assert.equal(healByAlt.member.pools.gemini.weekly.resetAt, paidResetIso);
+  });
+
+  // 67 (v1.10.0 #3). 同组独立账号锁重复指纹拦截（per_member_lock 拒撞号，shared_owner_account 允许共享）
+  await test("account-lock:intra-group-duplicate-hash-rejected-in-per-member-lock-allowed-in-shared", async () => {
+    const t = Date.parse("2026-12-06T12:00:00Z");
+    const dbDup = new DatabaseSync(":memory:");
+    const storeDup = new LedgerStore(wrapNodeSqliteAdapter(dbDup), { nowFn: () => t });
+    await storeDup.ensureSchema(SCHEMA_SQL);
+
+    const hMain = engineAccountHash("same-group-main@example.com");
+    const hOther = engineAccountHash("same-group-other@example.com");
+    const owner = (await storeDup.getAdminDashboard(t, "default")).members.find((m) => m.role === "owner");
+    await storeDup.updateMember(owner.id, { boundAccountHash: hMain, boundAccountLockedByAdmin: true }, "default");
+
+    // 独立账号锁模式下：新建成员/组长小号撞主组长指纹 -> 409
+    await assert.rejects(
+      () => storeDup.createMember({ groupId: "default", name: "错绑小号", role: "co_owner", boundAccountHash: hMain }),
+      (err) => err instanceof HttpError && err.status === 409 && /同一家庭组内两位成员/.test(err.message)
+    );
+
+    const alt = await storeDup.createMember({ groupId: "default", name: "待绑小号", role: "co_owner" });
+    // 修改成员账号锁撞同组主组长指纹 -> 409
+    await assert.rejects(
+      () => storeDup.updateMember(alt.id, { boundAccountHash: hMain, boundAccountLockedByAdmin: true }, "default"),
+      (err) => err instanceof HttpError && err.status === 409
+    );
+
+    // 心跳首次自动绑定撞同组主组长指纹 -> 拦截上报并返回 same_group 冲突
+    const hbConflict = await storeDup.ingestHeartbeat(alt.member_token, {
+      clientVersion: "1.10.0",
+      accountHash: hMain,
+      accountTier: "ultra",
+      usageEvents: [{ id: "dup_ev_1", modelName: "gemini-2.5-pro", outputTokens: 2000, timestampMs: t }],
+    });
+    assert.equal(hbConflict.acceptedEvents, 0, "同组撞指纹心跳必须拦截事件");
+    assert.equal(hbConflict.accountConflict?.scope, "same_group");
+    assert.equal(hbConflict.accountConflict?.kind, "same_group_initial_bind_conflict");
+
+    // 切换为 shared_owner_account 模式后允许同组共享同一指纹
+    await storeDup.updateSettings(
+      { account_isolation_mode: "shared_owner_account", shared_account_hash: hMain },
+      "default"
+    );
+    const sharedMember = await storeDup.createMember({
+      groupId: "default",
+      name: "共享号成员",
+      role: "member",
+      boundAccountHash: hMain,
+    });
+    assert.equal(sharedMember.bound_account_hash, hMain, "shared_owner_account 模式下应允许同组共用共享账号指纹");
+    assert.notEqual(hOther, hMain);
+  });
+
+  // 68 (v1.10.0 #4). Sidecar 采集器：PAUSED_TIER_DEGRADED 本地防污快进 EOF、切入组长小号保留独立标签、同组多档案 otherGroupAlerts 去重与过渡标志清除
+  await test("collector:tier-degraded-guard-eof-same-group-alert-dedup-and-transition-flag-clear", async () => {
+    let t = Date.parse("2026-12-06T14:00:00Z");
+    const dbCol = new DatabaseSync(":memory:");
+    const storeCol = new LedgerStore(wrapNodeSqliteAdapter(dbCol), { nowFn: () => t });
+    await storeCol.ensureSchema(SCHEMA_SQL);
+
+    const hMain = collectorAccountHash("col-v110-main@example.com");
+    const hAlt = collectorAccountHash("col-v110-alt@example.com");
+    const owner = (await storeCol.getAdminDashboard(t, "default")).members.find((m) => m.role === "owner");
+    await storeCol.updateMember(owner.id, { boundAccountHash: hMain, boundAccountLockedByAdmin: true }, "default");
+    const coOwner = await storeCol.createMember({
+      groupId: "default",
+      name: "备用小号",
+      role: "co_owner",
+      boundAccountHash: hAlt,
+      boundAccountLockedByAdmin: true,
+    });
+
+    const srv = http.createServer(async (req, res) => {
+      const tok = String(req.headers["x-member-token"] || "").trim();
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") : {};
+      try {
+        if (req.url === "/api/member/heartbeat" && req.method === "POST") {
+          const out = await storeCol.ingestHeartbeat(tok, body);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(out));
+          return;
+        }
+        if (req.url === "/api/member/me" && req.method === "GET") {
+          const row = await storeCol.db.first("SELECT id FROM members WHERE member_token = ?", [tok]);
+          const member = await storeCol.getMemberSelfView(row.id, t);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, member }));
+          return;
+        }
+        res.writeHead(404);
+        res.end("{}");
+      } catch (err) {
+        res.writeHead(err?.status || 400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+      }
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+
+    try {
+      const port = srv.address().port;
+      const colDir = path.join(tmpDir, "col-v110-guard");
+      const logRoot = path.join(colDir, "brain");
+      const convDir = path.join(logRoot, "conv-v110", ".system_generated", "logs");
+      fs.mkdirSync(convDir, { recursive: true });
+      const logFile = path.join(convDir, "transcript.jsonl");
+      fs.writeFileSync(logFile, "", "utf8");
+
+      let mockHash = hMain;
+      let mockMasked = "col***@example.com";
+      let mockTier = "ultra";
+      const resetIso = new Date(t + 5 * 86400_000).toISOString();
+
+      const col = new MemberLedgerCollector({
+        configPath: path.join(colDir, "config.json"),
+        defaultConfigPath: path.join(PROJECT_ROOT, "member-plugin", "sidecars", "ledger", "config.default.json"),
+        statePath: path.join(colDir, "state.json"),
+        transcriptRoots: [logRoot],
+        nowFn: () => t,
+        fetchUserStatusImpl: async () => ({
+          ok: true,
+          loggedIn: true,
+          accountHash: mockHash,
+          accountMasked: mockMasked,
+          accountTier: mockTier,
+          modelAliasMap: {},
+        }),
+        fetchQuotaSnapshotsImpl: async () => ({
+          ok: true,
+          snapshots: [{ poolKey: "gemini", windowKey: "weekly", remainingPct: 88.0, resetAt: resetIso, capturedAtMs: t }],
+          hasSeparateArgonPool: false,
+        }),
+      });
+
+      const pMain = col.addOrUpdateProfile(
+        {
+          inviteCode: buildInviteCode({ serverUrl: `http://127.0.0.1:${port}`, memberToken: owner.memberToken, targetAccountHash: hMain }),
+          label: "默认家庭组",
+        },
+        { selectNew: true }
+      );
+      const pAlt = col.addOrUpdateProfile(
+        {
+          inviteCode: buildInviteCode({ serverUrl: `http://127.0.0.1:${port}`, memberToken: coOwner.member_token, targetAccountHash: hAlt }),
+          label: "默认家庭组 · 备用小号",
+        },
+        { selectNew: false }
+      );
+
+      // 1) 主号正常 Ultra 同步一次，拿到 paid effectivePlanTier
+      const s1 = await col.syncOnce();
+      assert.equal(s1.ok, true);
+      assert.equal(s1.state.accountGuard.collectionState, "ACTIVE_MATCH");
+
+      // 2) 主号降为 Free（送中）并在本地产生一条个人 Free 对话 -> 本地守卫直接切入 PAUSED_TIER_DEGRADED、快进 EOF 绝不入队
+      t += 20_000;
+      mockTier = "free";
+      fs.appendFileSync(
+        logFile,
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: 1,
+          status: "DONE",
+          created_at: new Date(t).toISOString(),
+          model: "gemini-2.5-pro",
+          usage: { input_tokens: 1000, output_tokens: 500 },
+        }) + "\n",
+        "utf8"
+      );
+      const gDeg = await col.tickAccountGuard();
+      assert.equal(gDeg.state, "PAUSED_TIER_DEGRADED", "付费组账号降档为 Free 必须立即切入 PAUSED_TIER_DEGRADED");
+      assert.equal(col.state.pendingEvents.length, 0, "Free 降档期间本地日志绝不可进入待传队列");
+
+      // 同步状态心跳后，needsTransitionHeartbeat 必须清零，且服务端产生 tier_degraded 告警
+      const sDeg = await col.syncOnce();
+      assert.equal(sDeg.ok, true);
+      assert.equal(col.state.profileStates[pMain.profileId].needsTransitionHeartbeat, false, "心跳成功后必须清除 needsTransitionHeartbeat");
+      assert.equal(sDeg.state.accountGuard.collectionState, "PAUSED_TIER_DEGRADED");
+
+      // 3) 切换登录为同组的组长小号（ultra）-> 自动聚焦 pAlt，保留「· 备用小号」独立标签，且同组不产生自指 otherGroupAlerts！
+      t += 30_000;
+      mockHash = hAlt;
+      mockMasked = "alt***@example.com";
+      mockTier = "ultra";
+      const sAlt = await col.syncOnce();
+      assert.equal(sAlt.ok, true);
+      assert.equal(sAlt.state.multiGroup.activeCollectProfileId, pAlt.profileId);
+      assert.equal(sAlt.state.multiGroup.viewedProfileId, pAlt.profileId);
+      assert.equal(sAlt.state.accountGuard.collectionState, "ACTIVE_MATCH");
+      const altSummary = sAlt.state.multiGroup.profiles.find((x) => x.profileId === pAlt.profileId);
+      assert.ok(altSummary.label.includes("备用小号"), `组长小号档案标签必须保留小号区分，实得: ${altSummary.label}`);
+      assert.equal(
+        sAlt.state.multiGroup.otherGroupAlerts.length,
+        0,
+        "同家庭组的主号与小号档案绝不得互相弹出跨组未读提醒横幅"
+      );
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  // 69 (v1.10.0 #5). 本地控制台多组长（主号 + 组长小号）创建/升降级/删除自动联动本机插件 + release-assets 域名白名单校验
+  await test("console:multi-owner-co-owner-auto-sync-promote-demote-delete-and-health-audit", async () => {
+    const appJsSrc = fs.readFileSync(path.join(PROJECT_ROOT, "local-console", "public", "app.js"), "utf8");
+    assert.ok(
+      appJsSrc.includes("release-assets.githubusercontent.com"),
+      "local-console app.js 的 sanitizeGithubUpdateUrl 必须放行 release-assets.githubusercontent.com"
+    );
+
+    const consoleDataDir = path.join(tmpDir, "co-sync-console-data");
+    const fakePluginDir = path.join(tmpDir, "co-sync-host-plugin");
+    const fakeCfgPath = path.join(fakePluginDir, "sidecars", "ledger", "config.json");
+    fs.mkdirSync(path.dirname(fakeCfgPath), { recursive: true });
+    fs.mkdirSync(consoleDataDir, { recursive: true });
+
+    const child = spawn(process.execPath, [path.join(PROJECT_ROOT, "local-console", "server.mjs")], {
+      cwd: PROJECT_ROOT,
+      env: {
+        ...process.env,
+        FAMILY_LEDGER_PORT: "0",
+        FAMILY_LEDGER_DATA_DIR: consoleDataDir,
+        FAMILY_LEDGER_HOST_PLUGIN_DIR: fakePluginDir,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const port = await new Promise((resolve, reject) => {
+      let buf = "";
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error("co-owner console 启动超时"));
+      }, 12000);
+      child.stdout.on("data", (d) => {
+        buf += d.toString("utf8");
+        for (const line of buf.split(/\r?\n/)) {
+          if (line.trim().startsWith("{")) {
+            try {
+              const obj = JSON.parse(line.trim());
+              if (obj.port) {
+                clearTimeout(timer);
+                resolve(obj.port);
+              }
+            } catch {}
+          }
+        }
+      });
+    });
+
+    try {
+      const base = `http://127.0.0.1:${port}`;
+      const idxHtml = await (await fetch(`${base}/`)).text();
+      const tok = /meta name="console-token" content="([^"]+)"/.exec(idxHtml)?.[1];
+      assert.ok(tok);
+      const reqApi = async (p, method = "GET", body = null) => {
+        const resp = await fetch(`${base}${p}`, {
+          method,
+          headers: { "X-Console-Token": tok, "Content-Type": "application/json", Origin: base },
+          ...(body !== null ? { body: JSON.stringify(body) } : {}),
+        });
+        return { status: resp.status, data: await resp.json() };
+      };
+
+      // 先安装主组长到假插件目录
+      const initRes = await reqApi("/api/install-owner-local", "POST", {});
+      assert.equal(initRes.status, 200);
+
+      // 1) 新建组长小号 -> 自动同步写入本机插件 config.json（共 2 条档案，且带小号区分标签）
+      const hAlt = engineAccountHash("console-co-alt@example.com");
+      const addCo = await reqApi("/api/admin/members?groupId=default", "POST", {
+        name: "我的小号",
+        role: "co_owner",
+        joinStage: "active",
+        boundAccountHash: hAlt,
+        boundAccountLockedByAdmin: true,
+      });
+      assert.equal(addCo.status, 200);
+      assert.equal(addCo.data.hostPluginSynced, true, "新增组长小号必须自动同步到本机插件");
+      const coId = addCo.data.member.id;
+      const coTok = addCo.data.member.member_token || addCo.data.member.memberToken;
+
+      const cfg1 = JSON.parse(fs.readFileSync(fakeCfgPath, "utf8"));
+      assert.equal(cfg1.profiles.length, 2, "本机插件应同时包含主组长与组长小号两个档案");
+      const localCo = cfg1.profiles.find((p) => p.memberToken === coTok);
+      assert.ok(localCo, "组长小号凭证必须写入 config.json");
+      assert.ok(localCo.label.includes("我的小号"), "组长小号标签应含成员名以区分主号");
+      assert.equal(localCo.targetAccountHash, hAlt);
+
+      const health1 = (await reqApi("/api/admin/groups")).data.hostPluginHealth;
+      assert.equal(health1.needsSync, false);
+
+      // 2) 降级为普通成员 -> 自动从本机插件移除该档案
+      const demoteRes = await reqApi(`/api/admin/members/${encodeURIComponent(coId)}?groupId=default`, "PATCH", {
+        role: "member",
+      });
+      assert.equal(demoteRes.status, 200);
+      assert.equal(demoteRes.data.hostPluginSynced, true);
+      const cfg2 = JSON.parse(fs.readFileSync(fakeCfgPath, "utf8"));
+      assert.equal(cfg2.profiles.some((p) => p.memberToken === coTok), false, "降级为普通成员后应自动移出本机插件");
+
+      // 3) 重新提升为组长小号 -> 自动写回本机插件
+      const promoteRes = await reqApi(`/api/admin/members/${encodeURIComponent(coId)}?groupId=default`, "PATCH", {
+        role: "co_owner",
+      });
+      assert.equal(promoteRes.status, 200);
+      assert.equal(promoteRes.data.hostPluginSynced, true);
+      const cfg3 = JSON.parse(fs.readFileSync(fakeCfgPath, "utf8"));
+      assert.equal(cfg3.profiles.some((p) => p.memberToken === coTok), true, "提升为组长小号后应自动同步写入本机插件");
+
+      // 4) 移除组长小号 -> 自动从本机插件清理
+      const delRes = await reqApi(`/api/admin/members/${encodeURIComponent(coId)}?groupId=default`, "DELETE");
+      assert.equal(delRes.status, 200);
+      assert.equal(delRes.data.hostPluginSynced, true);
+      const cfg4 = JSON.parse(fs.readFileSync(fakeCfgPath, "utf8"));
+      assert.equal(cfg4.profiles.some((p) => p.memberToken === coTok), false, "移除组长小号后应自动清理本机插件");
+    } finally {
+      await new Promise((resolve) => {
+        if (child.exitCode !== null || child.killed) return resolve();
+        child.once("exit", resolve);
+        child.kill();
+        setTimeout(resolve, 1500);
+      });
+    }
+  });
+
+  // 70 (v1.10.0 #6). Antigravity v2.43+ 实测兼容：美式单 L CANCELED 补采、Gemini Helium 0.7x 倍率、Plus/Starter 降档识别与周限耗尽 5h 防误导
+  await test("compat:v243-canceled-helium-plus-tier-and-stale-5h-ui-guard", async () => {
+    const aliasMap = {
+      model_placeholder_m559: "Gemini Helium (XHigh)",
+      model_placeholder_m427: "Gemini Carbon (High)",
+    };
+
+    // 1) Antigravity 原生单 L "CANCELED" 与旧双 L "CANCELLED" 均须被精确采集，且正确解析占位符别名
+    const canceledLine = JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      status: "CANCELED",
+      step_index: 49,
+      model: "MODEL_PLACEHOLDER_M559",
+      input_tokens: 9598,
+      cache_read_tokens: 117978,
+      output_tokens: 12511,
+      created_at: "2026-12-26T07:51:55Z",
+      thinking: "secret-thought-must-not-leak",
+    });
+    const evCanceled = extractNumericUsageFromLine(canceledLine, "conv-cancel-single-l", {
+      modelAliasMap: aliasMap,
+    });
+    assert.ok(evCanceled, "美式单 L CANCELED 步骤必须被采集，不得静默丢失");
+    assert.equal(evCanceled.poolKey, "gemini");
+    assert.equal(evCanceled.modelName, "Gemini Helium (XHigh)");
+    assert.equal(evCanceled.uncachedInputTokens, 9598);
+    assert.equal(evCanceled.outputTokens, 12511);
+    assert.equal("thinking" in evCanceled, false);
+
+    const cancelledLine = JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      status: "CANCELLED",
+      step_index: 50,
+      model: "gemini-helium-high",
+      input_tokens: 1200,
+      output_tokens: 300,
+      created_at: "2026-12-26T07:52:10Z",
+    });
+    const evCancelled = extractNumericUsageFromLine(cancelledLine, "conv-cancel-double-l");
+    assert.ok(evCancelled, "双 L CANCELLED 步骤继续向后兼容");
+    assert.equal(evCancelled.poolKey, "gemini");
+
+    // 2) Gemini Helium 池归属与 0.7x 轻载执行倍率（引擎与采集器双端一致）
+    for (const m of ["gemini-helium-xhigh", "gemini-helium-high", "Gemini Helium (High)", "helium-xhigh", "helium"]) {
+      assert.equal(engineClassifyPool(m), "gemini", `engineClassifyPool(${m}) 必须归属 gemini`);
+      assert.equal(collectorClassifyPool(m), "gemini", `collectorClassifyPool(${m}) 必须归属 gemini`);
+      assert.equal(getModelMultiplier(m), 0.7, `getModelMultiplier(${m}) 必须为 0.7x`);
+    }
+    assert.equal(getModelMultiplier("gemini-4-neon-xhigh"), 1.0);
+    assert.equal(getModelMultiplier("gemini-4-carbon-high"), 3.0);
+    assert.equal(getModelMultiplier("claude-opus-5-5-high"), 2.0);
+    assert.equal(getModelMultiplier("claude-sonnet-5-5-high"), 1.2);
+
+    // 3) GetUserStatus 识别 g1-ultra-lite-tier -> ultra、Google AI Plus / Starter -> free
+    const httpMod = await import("node:http");
+    let mockTierPayload = { id: "g1-plus-tier", name: "Google AI Plus" };
+    let mockPlanName = "Plus";
+    const mockLs = httpMod.default.createServer((req, res) => {
+      if (req.url === "/exa.language_server_pb.LanguageServerService/GetUserStatus") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            userStatus: {
+              email: "tier-probe@example.com",
+              userTier: mockTierPayload,
+              planStatus: { planInfo: { planName: mockPlanName, teamsTier: "TEAMS_TIER_FREE" } },
+              cascadeModelConfigData: {
+                clientModelConfigs: [
+                  { label: "Gemini Helium (XHigh)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M559" } },
+                ],
+              },
+            },
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => mockLs.listen(0, "127.0.0.1", r));
+    try {
+      const envProbe = {
+        ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${mockLs.address().port}`,
+        ANTIGRAVITY_CSRF_TOKEN: "csrf_v243_test",
+      };
+      const rPlus = await fetchLocalUserStatus(envProbe);
+      assert.equal(rPlus.ok, true);
+      assert.equal(rPlus.accountTier, "free", "Google AI Plus 必须映射为非 Pro/Ultra 的 free 降档保护级别");
+      assert.equal(rPlus.modelAliasMap.model_placeholder_m559, "Gemini Helium (XHigh)");
+
+      mockTierPayload = { id: "antigravity-starter", name: "Antigravity Starter Quota" };
+      mockPlanName = "Starter";
+      const rStarter = await fetchLocalUserStatus(envProbe);
+      assert.equal(rStarter.accountTier, "free", "Antigravity Starter Quota 必须映射为 free");
+
+      mockTierPayload = { id: "g1-ultra-lite-tier", name: "Google AI Ultra" };
+      mockPlanName = "Pro";
+      const rUltraLite = await fetchLocalUserStatus(envProbe);
+      assert.equal(rUltraLite.accountTier, "ultra", "g1-ultra-lite-tier 必须正确识别为 ultra");
+    } finally {
+      await new Promise((r) => mockLs.close(r));
+    }
+
+    // 4) 官方周池耗尽（remainingFraction: 0）且 5h 桶 disabled: true 时不写入假 100% 且前后端均具备防过期展示逻辑
+    const parsedQuota = parseQuotaSummaryResponse(
+      {
+        response: {
+          groups: [
+            {
+              displayName: "Claude and GPT models",
+              buckets: [
+                { bucketId: "3p-weekly", window: "weekly", remainingFraction: 0, resetTime: "2027-01-01T18:53:13Z" },
+                { bucketId: "3p-5h", window: "5h", remainingFraction: 1, disabled: true },
+              ],
+            },
+          ],
+        },
+      },
+      Date.parse("2026-12-31T07:45:00Z")
+    );
+    assert.equal(parsedQuota.snapshots.length, 1, "disabled: true 的 5h 桶绝不得伪造 100% 入库");
+    assert.equal(parsedQuota.snapshots[0].poolKey, "3p");
+    assert.equal(parsedQuota.snapshots[0].windowKey, "weekly");
+    assert.equal(parsedQuota.snapshots[0].remainingPct, 0);
+
+    const panelSrc = fs.readFileSync(path.join(PROJECT_ROOT, "member-plugin", "sidecars", "ledger", "panel.html"), "utf8");
+    const appSrc = fs.readFileSync(path.join(PROJECT_ROOT, "local-console", "public", "app.js"), "utf8");
+    assert.ok(panelSrc.includes("function fmt5hPctText(") && panelSrc.includes("周限已满"), "侧边栏必须包含周限已满 5h 兜底逻辑");
+    assert.ok(appSrc.includes("function fmt5hPct(") && appSrc.includes("周限已满"), "本地管理台必须包含周限已满 5h 兜底逻辑");
   });
 
   console.log(`\nALL E2E TESTS PASSED (${passed}/${passed})`);

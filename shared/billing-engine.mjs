@@ -1,5 +1,5 @@
 /**
- * Antigravity 家庭组共享额度看板 · 核心纯函数计算引擎 (v1.9.0)
+ * Antigravity 家庭组共享额度看板 · 核心纯函数计算引擎 (v1.10.0)
  *
  * 设计原则：
  * 1. 所有金额使用整数「分」（100 分 = 1.00 元），避免浮点精度误差。
@@ -9,6 +9,7 @@
  * 4. 自动识别官方配额重置（含离线跨重置周期后的新周期首段消耗）与异常锚点回退切换，绝不产生负数扣费或跨号误扣。
  * 5. 未统计消耗预警采用滚动累计窗口，既能捕捉 90 秒心跳下的持续慢速偷跑，又避免单次小抖动误报。
  * 6. 全组使用约定（总池保留底线、单人周期参考上限、适用范围与补充说明）纳入同一套规则版本锁定机制，防暗改、防双标。
+ * 7. 支持主组长（owner）与组长小号/代理组长（co_owner）同享豁免与权威水位容灾；付费组自动拦截降档 Free（送中/失订）账号以防毒化水位。
  */
 
 export const SLICE_MS = 5 * 60 * 1000; // 5 分钟统计切片
@@ -171,6 +172,18 @@ export function normalizeQuotaAuthority(raw = "") {
   return "owner_with_failover";
 }
 
+export function normalizeMemberRole(raw = "member") {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "owner") return "owner";
+  if (s === "co_owner") return "co_owner";
+  return "member";
+}
+
+export function isOwnerLikeRole(raw = "") {
+  const r = normalizeMemberRole(raw);
+  return r === "owner" || r === "co_owner";
+}
+
 export function normalizeJoinStage(raw = "") {
   return String(raw || "").trim().toLowerCase() === "pending_join" ? "pending_join" : "active";
 }
@@ -182,6 +195,7 @@ export function normalizeCollectionStatus(raw = "") {
     s === "paused_account_mismatch" ||
     s === "paused_manual" ||
     s === "paused_identity_unavailable" ||
+    s === "paused_tier_degraded" ||
     s === "pending_join"
   ) {
     return s;
@@ -245,7 +259,7 @@ export function isExplicit3pModel(modelName = "") {
 
 /**
  * 归一化模型名称所属池子：'gemini' | '3p'
- * - 空字符串、未解析的 MODEL_PLACEHOLDER_* 内部代号或命中 Gemini/Gemma/Neon/Carbon/Hydrogen/Argon/Flash/Orchestrator -> 'gemini'
+ * - 空字符串、未解析的 MODEL_PLACEHOLDER_* 内部代号或命中 Gemini/Gemma/Neon/Carbon/Helium/Hydrogen/Argon/Flash/Orchestrator -> 'gemini'
  * - 明确命中第三方特征（isExplicit3pModel） -> '3p'
  * - 其他未知内部枚举默认归入 'gemini'，避免 Antigravity 新增内部代号时误触发普通成员「误用 3P」冤案
  */
@@ -253,7 +267,7 @@ export function classifyModelPool(modelName = "") {
   const s = String(modelName || "").trim().toLowerCase();
   if (!s) return "gemini";
   if (s.startsWith("model_placeholder_")) return "gemini";
-  if (/gemini|gemma|(?:^|[^a-z0-9])(neon|carbon|hydrogen|argon|flash|orchestrator)(?:$|[^a-z0-9])/.test(s)) {
+  if (/gemini|gemma|(?:^|[^a-z0-9])(neon|carbon|helium|hydrogen|argon|flash|orchestrator)(?:$|[^a-z0-9])/.test(s)) {
     return "gemini";
   }
   if (isExplicit3pModel(s)) {
@@ -278,7 +292,7 @@ export function isArgonModel(modelName = "") {
 }
 
 /**
- * 获取模型消耗倍率（对齐 Antigravity 倍率：Carbon 3x、Opus 2x、Argon 1.5x、Sonnet 1.2x、Neon/Orchestrator 1x、Hydrogen/Flash 0.7x）
+ * 获取模型消耗倍率（对齐 Antigravity 倍率：Carbon 3x、Opus 2x、Argon 1.5x、Sonnet 1.2x、Neon/Orchestrator 1x、Helium/Hydrogen/Flash 0.7x）
  */
 export function getModelMultiplier(modelName = "") {
   const s = String(modelName || "").toLowerCase();
@@ -286,7 +300,14 @@ export function getModelMultiplier(modelName = "") {
   if (/(?:^|[^a-z0-9])opus(?:$|[^a-z0-9])/.test(s) || s.includes("opus")) return 2.0;
   if (/(?:^|[^a-z0-9])argon(?:$|[^a-z0-9])/.test(s) || s.includes("argon")) return 1.5;
   if (/(?:^|[^a-z0-9])sonnet(?:$|[^a-z0-9])/.test(s) || s.includes("sonnet")) return 1.2;
-  if (/(?:^|[^a-z0-9])(hydrogen|flash)(?:$|[^a-z0-9])/.test(s) || s.includes("hydrogen") || s.includes("flash")) return 0.7;
+  if (
+    /(?:^|[^a-z0-9])(hydrogen|helium|flash)(?:$|[^a-z0-9])/.test(s) ||
+    s.includes("hydrogen") ||
+    s.includes("helium") ||
+    s.includes("flash")
+  ) {
+    return 0.7;
+  }
   return 1.0;
 }
 
@@ -650,7 +671,9 @@ export function evaluateUsageRulesStatus({
   const thirdPartyFloorReached =
     poolReserveFloorPct > 0 && thirdPartyRemainingPct !== null && thirdPartyRemainingPct <= poolReserveFloorPct;
 
-  const capApplies = memberWeeklyCapPct > 0 && (role !== "owner" || applyCapToOwner);
+  const normalizedRole = normalizeMemberRole(role);
+  const ownerLike = isOwnerLikeRole(normalizedRole);
+  const capApplies = memberWeeklyCapPct > 0 && (!ownerLike || applyCapToOwner);
   const gUsed = Math.max(0, Number(weekSummary?.geminiPct || 0));
   const pUsed = Math.max(0, Number(weekSummary?.thirdPartyPct || 0));
   const nearThreshold = memberWeeklyCapPct * 0.85;
@@ -661,7 +684,7 @@ export function evaluateUsageRulesStatus({
   const thirdPartyApproaching = capApplies && !thirdPartyReached && pUsed >= nearThreshold;
 
   const p3ReqCount = Math.max(0, Math.round(Number(recent3pRequests) || 0));
-  const restrictionApplies = restrict3pForMembers && role !== "owner";
+  const restrictionApplies = restrict3pForMembers && !ownerLike;
   const thirdPartyViolated = restrictionApplies && (pUsed > 0 || p3ReqCount > 0);
 
   const safeNowMs = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0 ? Number(nowMs) : Date.now();
@@ -885,7 +908,7 @@ export function allocateSliceUsage({
   const active = (Array.isArray(memberUsages) ? memberUsages : [])
     .map((m) => ({
       memberId: String(m.memberId || ""),
-      role: m.role === "owner" ? "owner" : "member",
+      role: normalizeMemberRole(m.role),
       weightedUnits: Math.max(0, Number(m.weightedUnits) || 0),
       acceptedRuleVersion:
         m.acceptedRuleVersion !== undefined ? Number(m.acceptedRuleVersion) : currentRuleVersion,
@@ -927,10 +950,11 @@ export function allocateSliceUsage({
   const allocations = active.map((m) => {
     const ratio = totalUnits > 0 ? m.weightedUnits / totalUnits : 0;
     const attributedPct = Math.round(explainableDropPct * ratio * 1000) / 1000;
-    const ruleUnconfirmed = m.role !== "owner" && m.acceptedRuleVersion < currentRuleVersion;
+    const ownerLike = isOwnerLikeRole(m.role);
+    const ruleUnconfirmed = !ownerLike && m.acceptedRuleVersion < currentRuleVersion;
 
     let chargeFen = 0;
-    if (m.role !== "owner" && isPrepaidBilling && !cfg.calibration_dry_run && !ruleUnconfirmed) {
+    if (!ownerLike && isPrepaidBilling && !cfg.calibration_dry_run && !ruleUnconfirmed) {
       if (cfg.pricing_mode === "weighted_units") {
         chargeFen = Math.round((m.weightedUnits / 1_000_000) * unitPriceMillion);
       } else {
@@ -1010,7 +1034,7 @@ export function evaluateBlackholeAlert({
       poolKey,
       missingPct: totalMissingPct,
       title: `${poolLabel}出现较多未统计消耗（约 ${totalMissingPct}%）`,
-      detail: `最近 ${Math.round(Math.max(spanMs, 60000) / 60000)} 分钟内，全组 ${list.length} 位活跃成员的插件均在线且本地上报消耗很低，但官方${poolLabel}总剩余额度下降了 ${totalMissingPct}%。可在群内确认是否有人在未安装插件的设备、命令行工具或第三方转发服务中使用了账号。`,
+      detail: `最近 ${Math.round(Math.max(spanMs, 60000) / 60000)} 分钟内，全组 ${list.length} 位活跃成员的插件均在线且本地上报消耗很低，但官方${poolLabel}总剩余额度下降了 ${totalMissingPct}%。可在群内确认是否有人在未安装插件的设备、Remote Agents 云端/移动端、命令行工具或第三方转发服务中使用了账号。`,
     };
   }
 

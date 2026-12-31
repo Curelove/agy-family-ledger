@@ -1,4 +1,4 @@
--- Antigravity 家庭组共享额度看板 · 统一表结构 (v1.9.0 · 原生多家庭组、规则模板库、联动分段计费与余量回收，兼容 Cloudflare D1 与本地 Node SQLite)
+-- Antigravity 家庭组共享额度看板 · 统一表结构 (v1.10.0 · 组长小号/代理组长、付费组 Free 降档防污染自愈、多家庭组、规则模板库与联动计费，兼容 Cloudflare D1 与本地 Node SQLite)
 
 -- 全局元信息表（专门存放 _internal_schema_ver 与 _internal_last_prune_ms，并兼容旧版迁移读取）
 CREATE TABLE IF NOT EXISTS settings (
@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS members (
   id TEXT PRIMARY KEY,
   group_id TEXT NOT NULL DEFAULT 'default',
   name TEXT NOT NULL,
-  role TEXT NOT NULL DEFAULT 'member',            -- 'owner'（组长免计费） | 'member'（普通成员）
+  role TEXT NOT NULL DEFAULT 'member',            -- 'owner'（主组长免计费） | 'co_owner'（组长小号/代理组长免计费） | 'member'（普通成员）
   member_token TEXT NOT NULL UNIQUE,
   balance_fen INTEGER NOT NULL DEFAULT 0,         -- 余额（分，100 分 = 1.00 元）
   low_balance_fen INTEGER NOT NULL DEFAULT 200,   -- 低余额提醒线（分）
@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS members (
   bound_account_hash TEXT NOT NULL DEFAULT '',    -- 成员锁定的 20 位账号指纹（空表示未锁）
   bound_account_locked_by_admin INTEGER NOT NULL DEFAULT 0, -- 1 表示组长后台锁死，成员端不可自助换绑
   account_tier TEXT NOT NULL DEFAULT '',          -- 最近上报的账号档位 ('ultra' | 'pro' | 'free' | '')
-  collection_status TEXT NOT NULL DEFAULT 'active', -- 'active' | 'paused_account_mismatch' | 'paused_manual' | 'paused_identity_unavailable' | 'pending_join'
+  collection_status TEXT NOT NULL DEFAULT 'active', -- 'active' | 'paused_account_mismatch' | 'paused_manual' | 'paused_identity_unavailable' | 'paused_tier_degraded' | 'pending_join'
   devices_json TEXT NOT NULL DEFAULT '{}',        -- 匿名设备状态汇总（最多保留 6 台）
   note TEXT NOT NULL DEFAULT '',
   last_seen_at TEXT,
@@ -189,7 +189,7 @@ CREATE INDEX IF NOT EXISTS idx_rule_changes_group_ver ON rule_changes (group_id,
 CREATE TABLE IF NOT EXISTS alerts (
   id TEXT PRIMARY KEY,
   group_id TEXT NOT NULL DEFAULT 'default',
-  kind TEXT NOT NULL,                             -- 'blackhole_warn' | 'blackhole_critical' | 'low_balance' | 'quota_reset' | 'rule_change' | 'member_joined' | 'pool_violation' | 'member_cap_reached' | 'owner_quota_reclaim'
+  kind TEXT NOT NULL,                             -- 'blackhole_warn' | 'blackhole_critical' | 'low_balance' | 'quota_reset' | 'rule_change' | 'member_joined' | 'pool_violation' | 'member_cap_reached' | 'owner_quota_reclaim' | 'tier_degraded'
   severity TEXT NOT NULL,                         -- 'info' | 'warning' | 'critical'
   pool_key TEXT NOT NULL DEFAULT '',
   member_id TEXT NOT NULL DEFAULT '',

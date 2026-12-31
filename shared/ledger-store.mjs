@@ -1,15 +1,15 @@
 /**
- * Antigravity 家庭组共享额度看板 · 统一数据存储层 (v1.9.0)
+ * Antigravity 家庭组共享额度看板 · 统一数据存储层 (v1.10.0)
  *
  * 兼容两类 SQLite 后端（纯标准 JS，零 Node 专有依赖，可直接部署 Cloudflare Workers）：
  * 1. Cloudflare D1（通过 wrapD1Adapter(env.DB)）
  * 2. Node 22+ 内置 node:sqlite DatabaseSync（通过 wrapNodeSqliteAdapter(db)）
  *
- * v1.9.0 核心能力：
- * - 规则模板库 CRUD + 预置 5 人联动模板与纯看板模板 + 按模板新建家庭组
- * - Claude 3P × Gemini 按人周期联动分段计费与双向动态退差（含防未确认新规则追溯扣费）
- * - 距周重置前 24h 组长余量回收提醒（双池同轮合并 + 异日保底）与组员周期超上限去重告警
- * - 组长侧边栏专属告警流（ownerAlerts）与同组一键已读（acknowledgeAlertByOwnerToken）
+ * v1.10.0 核心能力：
+ * - 独立角色 `co_owner`（组长小号 / 代理组长）：豁免计费、3P 禁令与规则阻断，继承组长水位权威、组员视角预览与告警已读权限，与主组长合并计算开启「组长同受上限」时的周期上限
+ * - 付费组 Free 降档防污染门禁（paused_tier_degraded）与历史 Free 污染水位自动解毒重锚
+ * - 同组独立账号锁重复指纹拦截（per_member_lock）+ 跨活跃家庭组账号指纹唯一性防线
+ * - 规则模板库 CRUD、联动分段计费与双向退差、重置前余量回收提醒与多家庭组隔离
  */
 import {
   DEFAULT_SETTINGS,
@@ -29,6 +29,8 @@ import {
   normalizeAccountHash,
   normalizeAccountTier,
   getPlanTierRank,
+  normalizeMemberRole,
+  isOwnerLikeRole,
   normalizeQuotaAuthority,
   normalizeJoinStage,
   normalizeCollectionStatus,
@@ -45,9 +47,11 @@ const BLACKHOLE_BUFFER_KEY = "_internal_blackhole_buffer";
 const PRUNE_META_KEY = "_internal_last_prune_ms";
 const CYCLE_WATERMARK_KEY = "_internal_cycle_watermarks";
 const QUOTA_LEASE_KEY = "_internal_quota_lease";
+const CONFIRMED_PAID_TIER_KEY = "_internal_confirmed_paid_tier";
 const SCHEMA_VER_KEY = "_internal_schema_ver";
 const LEGACY_DROP_EXCLUDED_KEY = "__blackhole_recent_drops_json";
 const CURRENT_SCHEMA_VER = 190;
+const PRIMARY_OWNER_PRIORITY_MS = 120_000; // 主组长健康且 2 分钟内上报过水位时优先由主组长落库，避免双机抖动
 
 const BUILTIN_RULE_TEMPLATES = [
   {
@@ -952,6 +956,191 @@ export class LedgerStore {
     return row;
   }
 
+  /**
+   * 跨活跃家庭组账号指纹唯一性检查：
+   * 同一 Google 账号（20 位短指纹）同一时刻只能归属唯一一个活跃家庭组；
+   * 仅检查 status = 'active' 的其他家庭组，已归档家庭组与同组内共享账号模式互不冲突。
+   */
+  async findCrossGroupAccountConflict(accountHash = "", targetGroupId = DEFAULT_GROUP_ID, { excludeMemberId = "" } = {}) {
+    const cleanHash = normalizeAccountHash(accountHash);
+    if (!cleanHash) return null;
+    const cleanTargetGid = String(targetGroupId || "").trim();
+    const cleanExcludeMid = String(excludeMemberId || "").trim();
+
+    const memRow = await this.db.first(
+      `SELECT m.id, m.group_id, m.name, m.role,
+              COALESCE(m.bound_account_locked_by_admin, 0) AS bound_account_locked_by_admin,
+              g.name AS group_name
+         FROM members m
+         JOIN groups g ON g.id = m.group_id
+        WHERE m.bound_account_hash = ?
+          AND m.status != 'archived'
+          AND g.status = 'active'
+          AND m.group_id != ?
+          AND (? = '' OR m.id != ?)
+        ORDER BY COALESCE(m.bound_account_locked_by_admin, 0) DESC,
+                 CASE WHEN m.role = 'owner' THEN 0 WHEN m.role = 'co_owner' THEN 1 ELSE 2 END,
+                 m.created_at ASC
+        LIMIT 1`,
+      [cleanHash, cleanTargetGid, cleanExcludeMid, cleanExcludeMid]
+    );
+    if (memRow) {
+      const role = normalizeMemberRole(memRow.role);
+      return {
+        scope: "cross_group",
+        source: "member",
+        groupId: memRow.group_id,
+        groupName: String(memRow.group_name || memRow.group_id),
+        memberId: memRow.id,
+        memberName: String(
+          memRow.name || (role === "owner" ? "组长" : role === "co_owner" ? "组长小号" : "成员")
+        ),
+        role,
+        lockedByAdmin: Number(memRow.bound_account_locked_by_admin || 0) === 1,
+      };
+    }
+
+    const sharedRow = await this.db.first(
+      `SELECT gs.group_id, g.name AS group_name
+         FROM group_settings gs
+         JOIN groups g ON g.id = gs.group_id
+         JOIN group_settings gm ON gm.group_id = gs.group_id AND gm.key = 'account_isolation_mode'
+        WHERE gs.key = 'shared_account_hash'
+          AND gs.value = ?
+          AND gm.value = '"shared_owner_account"'
+          AND g.status = 'active'
+          AND gs.group_id != ?
+        LIMIT 1`,
+      [JSON.stringify(cleanHash), cleanTargetGid]
+    );
+    if (sharedRow) {
+      return {
+        scope: "cross_group",
+        source: "shared_group",
+        groupId: sharedRow.group_id,
+        groupName: String(sharedRow.group_name || sharedRow.group_id),
+        memberId: "",
+        memberName: "全组共享账号",
+        role: "owner",
+        lockedByAdmin: true,
+      };
+    }
+    return null;
+  }
+
+  /**
+   * 跨组 + 同组独立账号锁（per_member_lock）统一账号指纹唯一性检查：
+   * 1. 先检查跨活跃家庭组冲突；
+   * 2. 若目标组处于独立账号锁模式（非 shared_owner_account），同时禁止同组内两位非归档成员锁定同一账号指纹，
+   *    避免本机侧边栏同指纹多档案冲突（local_duplicate_hash）与主/小号错配。
+   */
+  async findAccountHashConflict(
+    accountHash = "",
+    targetGroupId = DEFAULT_GROUP_ID,
+    { excludeMemberId = "", includeSameGroup = true, isolationMode = "" } = {}
+  ) {
+    const cleanHash = normalizeAccountHash(accountHash);
+    if (!cleanHash) return null;
+    const cross = await this.findCrossGroupAccountConflict(cleanHash, targetGroupId, { excludeMemberId });
+    if (cross) return cross;
+
+    const cleanTargetGid = String(targetGroupId || "").trim();
+    if (!includeSameGroup || !cleanTargetGid || cleanTargetGid === "__new__") {
+      return null;
+    }
+
+    let effIsolation = String(isolationMode || "").trim();
+    if (!effIsolation) {
+      const modeRow = await this.db.first(
+        "SELECT value FROM group_settings WHERE group_id = ? AND key = 'account_isolation_mode'",
+        [cleanTargetGid]
+      );
+      if (modeRow?.value) {
+        try {
+          effIsolation = JSON.parse(modeRow.value);
+        } catch {
+          effIsolation = String(modeRow.value);
+        }
+      }
+    }
+    if (effIsolation === "shared_owner_account") {
+      return null;
+    }
+
+    const cleanExcludeMid = String(excludeMemberId || "").trim();
+    const sameRow = await this.db.first(
+      `SELECT m.id, m.group_id, m.name, m.role,
+              COALESCE(m.bound_account_locked_by_admin, 0) AS bound_account_locked_by_admin,
+              g.name AS group_name
+         FROM members m
+         JOIN groups g ON g.id = m.group_id
+        WHERE m.bound_account_hash = ?
+          AND m.status != 'archived'
+          AND m.group_id = ?
+          AND (? = '' OR m.id != ?)
+        ORDER BY COALESCE(m.bound_account_locked_by_admin, 0) DESC,
+                 CASE WHEN m.role = 'owner' THEN 0 WHEN m.role = 'co_owner' THEN 1 ELSE 2 END,
+                 m.created_at ASC
+        LIMIT 1`,
+      [cleanHash, cleanTargetGid, cleanExcludeMid, cleanExcludeMid]
+    );
+    if (sameRow) {
+      const role = normalizeMemberRole(sameRow.role);
+      return {
+        scope: "same_group",
+        source: "member",
+        groupId: sameRow.group_id,
+        groupName: String(sameRow.group_name || sameRow.group_id),
+        memberId: sameRow.id,
+        memberName: String(
+          sameRow.name || (role === "owner" ? "组长" : role === "co_owner" ? "组长小号" : "成员")
+        ),
+        role,
+        lockedByAdmin: Number(sameRow.bound_account_locked_by_admin || 0) === 1,
+      };
+    }
+    return null;
+  }
+
+  formatConflictMemberLabel(conflict) {
+    if (!conflict) return "成员";
+    if (conflict.source === "shared_group") return "全组共享账号";
+    const name = String(conflict.memberName || "").trim();
+    if (conflict.role === "owner") {
+      return name && !name.includes("组长") ? `${name}（组长）` : name || "组长";
+    }
+    if (conflict.role === "co_owner") {
+      return name && !name.includes("组长") && !name.includes("小号") ? `${name}（组长小号）` : name || "组长小号";
+    }
+    return name || "成员";
+  }
+
+  async assertNoCrossGroupAccountConflict(accountHash = "", targetGroupId = DEFAULT_GROUP_ID, opts = {}) {
+    const conflict = await this.findCrossGroupAccountConflict(accountHash, targetGroupId, opts);
+    if (!conflict) return;
+    const who = this.formatConflictMemberLabel(conflict);
+    throw new HttpError(
+      409,
+      `该账号指纹已绑定在活跃家庭组「${conflict.groupName}」的「${who}」下，同一 Google 账号不能同时归属两个家庭组；请先在该家庭组解除账号锁或归档旧组`
+    );
+  }
+
+  async assertNoAccountHashConflict(accountHash = "", targetGroupId = DEFAULT_GROUP_ID, opts = {}) {
+    const conflict = await this.findAccountHashConflict(accountHash, targetGroupId, opts);
+    if (!conflict) return;
+    const who = this.formatConflictMemberLabel(conflict);
+    if (conflict.scope === "same_group") {
+      throw new HttpError(
+        409,
+        `该账号指纹已绑定在本家庭组「${conflict.groupName}」的「${who}」下，独立账号锁模式下同一家庭组内两位成员不能绑定同一 Google 账号；请改用另一账号或先解除原成员的账号锁`
+      );
+    }
+    throw new HttpError(
+      409,
+      `该账号指纹已绑定在活跃家庭组「${conflict.groupName}」的「${who}」下，同一 Google 账号不能同时归属两个家庭组；请先在该家庭组解除账号锁或归档旧组`
+    );
+  }
+
   async getSettings(groupId = DEFAULT_GROUP_ID) {
     const gid = normalizeGroupId(groupId);
     const rows = await this.db.all("SELECT key, value FROM group_settings WHERE group_id = ?", [gid]);
@@ -959,6 +1148,7 @@ export class LedgerStore {
     let hasExplicitLedgerMode = false;
     let cycleWatermarks = {};
     let quotaLease = null;
+    let confirmedPaidTier = "";
 
     for (const r of rows) {
       if (r.key === CYCLE_WATERMARK_KEY) {
@@ -967,6 +1157,17 @@ export class LedgerStore {
       }
       if (r.key === QUOTA_LEASE_KEY) {
         quotaLease = parseJsonObjectSafe(r.value);
+        continue;
+      }
+      if (r.key === CONFIRMED_PAID_TIER_KEY) {
+        let parsedTier = "";
+        try {
+          parsedTier = JSON.parse(r.value);
+        } catch {
+          parsedTier = String(r.value || "");
+        }
+        const normTier = normalizeAccountTier(parsedTier);
+        if (normTier === "pro" || normTier === "ultra") confirmedPaidTier = normTier;
         continue;
       }
       if (
@@ -1021,10 +1222,15 @@ export class LedgerStore {
 
     Object.defineProperty(out, "_groupId", { value: gid, enumerable: false });
     Object.defineProperty(out, "_lastPruneMs", { value: lastPruneMs, enumerable: false });
+    Object.defineProperty(out, "_confirmedPaidTier", { value: confirmedPaidTier, enumerable: false, writable: true });
     Object.defineProperty(out, "_cycleWatermarks", { value: cycleWatermarks, enumerable: false, writable: true });
     Object.defineProperty(out, "_quotaLease", {
       value: quotaLease || {
         ownerLastQuotaAtMs: 0,
+        primaryOwnerLastQuotaAtMs: 0,
+        ownerReporterMemberId: "",
+        ownerReporterRole: "owner",
+        ownerReporterName: "",
         holderMemberId: "",
         holderName: "",
         holderAccountHash: "",
@@ -1035,6 +1241,22 @@ export class LedgerStore {
       writable: true,
     });
     return out;
+  }
+
+  async saveConfirmedPaidTier(
+    tier,
+    groupId = DEFAULT_GROUP_ID,
+    nowIso = new Date(this.nowFn()).toISOString()
+  ) {
+    const cleanTier = normalizeAccountTier(tier);
+    if (cleanTier !== "pro" && cleanTier !== "ultra") return;
+    const gid = normalizeGroupId(groupId);
+    await this.db.run(
+      `INSERT INTO group_settings (group_id, key, value, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(group_id, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+      [gid, CONFIRMED_PAID_TIER_KEY, JSON.stringify(cleanTier), nowIso]
+    );
   }
 
   async saveCycleWatermarks(
@@ -1076,10 +1298,13 @@ export class LedgerStore {
       const offlineGraceMs = Math.max(3, Number(settings.offline_grace_minutes) || 12) * 60 * 1000;
       const pools = await this.getLatestPoolSnapshots(g.id);
       const members = await this.db.all(
-        `SELECT id, name, role, member_token, status, join_stage, last_seen_at, bound_account_hash, devices_json, collection_status
+        `SELECT id, name, role, member_token, status, join_stage, last_seen_at, bound_account_hash,
+                COALESCE(bound_account_locked_by_admin, 0) AS bound_account_locked_by_admin,
+                COALESCE(account_tier, '') AS account_tier,
+                devices_json, collection_status
            FROM members
           WHERE group_id = ?
-          ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, created_at ASC`,
+          ORDER BY CASE WHEN role = 'owner' THEN 0 WHEN role = 'co_owner' THEN 1 ELSE 2 END, created_at ASC`,
         [g.id]
       );
       const activeMembers = members.filter((m) => m.status !== "archived");
@@ -1099,6 +1324,36 @@ export class LedgerStore {
         [g.id]
       );
       const owner = activeMembers.find((m) => m.role === "owner") || activeMembers[0] || null;
+      const ownerLastSeenMs = owner?.last_seen_at ? Date.parse(owner.last_seen_at) : 0;
+      const ownerOnline = Boolean(owner && owner.status === "active" && ownerLastSeenMs && nowMs - ownerLastSeenMs <= offlineGraceMs);
+      const ownerCollectionStatus = owner
+        ? resolveEffectiveMemberStatus(owner.devices_json || "{}", owner.collection_status || "active", nowMs, offlineGraceMs)
+        : "active";
+      const ownerAccounts = activeMembers
+        .filter((m) => isOwnerLikeRole(m.role))
+        .map((m) => {
+          const seenMs = m.last_seen_at ? Date.parse(m.last_seen_at) : 0;
+          const online = Boolean(m.status === "active" && seenMs && nowMs - seenMs <= offlineGraceMs);
+          const mJoinStage = m.role === "owner" ? "active" : normalizeJoinStage(m.join_stage || "active");
+          const colStatus =
+            mJoinStage === "pending_join"
+              ? "pending_join"
+              : resolveEffectiveMemberStatus(m.devices_json || "{}", m.collection_status || "active", nowMs, offlineGraceMs);
+          return {
+            id: m.id,
+            name: m.name,
+            role: normalizeMemberRole(m.role),
+            memberToken: m.member_token || "",
+            status: m.status || "active",
+            joinStage: mJoinStage,
+            boundAccountHash: normalizeAccountHash(m.bound_account_hash || ""),
+            boundAccountLockedByAdmin: Number(m.bound_account_locked_by_admin || 0) === 1,
+            accountTier: normalizeAccountTier(m.account_tier || ""),
+            lastSeenAt: m.last_seen_at || null,
+            online,
+            collectionStatus: colStatus,
+          };
+        });
       const quotaSource = this.computeQuotaSource(settings, pools, nowMs, members);
 
       out.push({
@@ -1121,6 +1376,11 @@ export class LedgerStore {
         ownerName: owner?.name || "组长",
         ownerMemberToken: owner?.member_token || "",
         ownerBoundAccountHash: normalizeAccountHash(owner?.bound_account_hash || ""),
+        ownerBoundAccountLockedByAdmin: Number(owner?.bound_account_locked_by_admin || 0) === 1,
+        ownerLastSeenAt: owner?.last_seen_at || null,
+        ownerOnline,
+        ownerCollectionStatus,
+        ownerAccounts,
         createdAt: g.created_at,
         updatedAt: g.updated_at,
       });
@@ -1255,6 +1515,7 @@ export class LedgerStore {
       if (!cleanOwnerHash) {
         throw new Error("组长预锁账号指纹格式不正确（需为 20 位十六进制短指纹，严禁提交明文邮箱）");
       }
+      await this.assertNoCrossGroupAccountConflict(cleanOwnerHash, "__new__");
     }
 
     const seedSettings = { ...DEFAULT_SETTINGS };
@@ -1371,6 +1632,21 @@ export class LedgerStore {
       );
       if (Number(otherActive?.cnt || 0) < 1) {
         throw new Error("至少需保留 1 个活跃家庭组，无法归档最后一个家庭组");
+      }
+    } else if (nextStatus === "active" && cur.status === "archived") {
+      const groupSettings = await this.getSettings(cur.id);
+      if (groupSettings.account_isolation_mode === "shared_owner_account" && groupSettings.shared_account_hash) {
+        await this.assertNoCrossGroupAccountConflict(groupSettings.shared_account_hash, cur.id);
+      }
+      const groupMembers = await this.db.all(
+        "SELECT id, bound_account_hash FROM members WHERE group_id = ? AND status != 'archived' AND bound_account_hash != ''",
+        [cur.id]
+      );
+      for (const gm of groupMembers) {
+        await this.assertNoAccountHashConflict(gm.bound_account_hash, cur.id, {
+          excludeMemberId: gm.id,
+          isolationMode: groupSettings.account_isolation_mode,
+        });
       }
     }
 
@@ -1499,6 +1775,17 @@ export class LedgerStore {
       normalized.has_separate_argon_pool = Boolean(normalized.has_separate_argon_pool);
     }
 
+    const nextIsolationMode =
+      "account_isolation_mode" in normalized ? normalized.account_isolation_mode : before.account_isolation_mode;
+    const nextSharedHash =
+      "shared_account_hash" in normalized ? normalized.shared_account_hash : before.shared_account_hash;
+    if (nextIsolationMode === "shared_owner_account" && nextSharedHash) {
+      const grpRow = await this.db.first("SELECT status FROM groups WHERE id = ?", [gid]);
+      if (!grpRow || grpRow.status === "active") {
+        await this.assertNoCrossGroupAccountConflict(nextSharedHash, gid);
+      }
+    }
+
     const before3pMode = normalizeThirdPartyPricingMode(before.third_party_pricing_mode);
     const after3pMode =
       "third_party_pricing_mode" in normalized ? normalized.third_party_pricing_mode : before3pMode;
@@ -1598,7 +1885,7 @@ export class LedgerStore {
         ]
       );
       await this.db.run(
-        "UPDATE members SET accepted_rule_version = ?, updated_at = ? WHERE group_id = ? AND role = 'owner'",
+        "UPDATE members SET accepted_rule_version = ?, updated_at = ? WHERE group_id = ? AND role IN ('owner', 'co_owner')",
         [nextRuleVersion, nowIso, gid]
       );
       const confirmHint =
@@ -1702,17 +1989,18 @@ export class LedgerStore {
     joinStage = "active",
   } = {}) {
     const gid = normalizeGroupId(groupId);
-    await this.assertGroupExists(gid);
+    const groupRow = await this.assertGroupExists(gid);
 
     const cleanName = String(name || "").trim();
     if (!cleanName) throw new Error("成员名称不能为空");
-    const cleanRole = role === "owner" ? "owner" : "member";
+    const cleanRole = normalizeMemberRole(role);
     const cleanJoinStage = cleanRole === "owner" ? "active" : normalizeJoinStage(joinStage);
     const memberId = String(id || `mem_${randomHex(6)}`);
     const memberToken = `agf_${randomHex(16)}`;
     const nowIso = new Date(this.nowFn()).toISOString();
     const initFen = Math.round(Number(initialBalanceFen) || 0);
     const lowFen = Math.max(0, Math.round(Number(lowBalanceFen) || 200));
+    const settings = await this.getSettings(gid);
     const rawHash = String(boundAccountHash || "").trim();
     let cleanHash = "";
     if (rawHash) {
@@ -1720,9 +2008,14 @@ export class LedgerStore {
       if (!cleanHash) {
         throw new Error("成员预锁账号指纹格式不正确（需为 20 位十六进制短指纹，严禁提交明文邮箱）");
       }
+      if (groupRow.status === "active") {
+        await this.assertNoAccountHashConflict(cleanHash, gid, {
+          excludeMemberId: memberId,
+          isolationMode: settings.account_isolation_mode,
+        });
+      }
     }
     const lockedByAdmin = cleanHash ? (boundAccountLockedByAdmin === false ? 0 : 1) : 0;
-    const settings = await this.getSettings(gid);
     const ruleVer = Math.max(1, Number(settings.rule_version) || 1);
     const initColStatus = cleanJoinStage === "pending_join" ? "pending_join" : "active";
 
@@ -1771,14 +2064,29 @@ export class LedgerStore {
       throw new Error("该成员不属于当前家庭组");
     }
 
+    const targetGid = cur.group_id || DEFAULT_GROUP_ID;
     const nextName = patch.name !== undefined ? String(patch.name).trim() || cur.name : cur.name;
-    const nextRole = patch.role === "owner" || patch.role === "member" ? patch.role : cur.role;
+    const curRole = normalizeMemberRole(cur.role);
+    const nextRole =
+      patch.role === "owner" || patch.role === "co_owner" || patch.role === "member"
+        ? patch.role
+        : curRole;
     const nextStatus =
       patch.status === "paused" || patch.status === "active" || patch.status === "archived"
         ? patch.status
         : cur.status;
-    if (cur.role === "owner" && nextStatus !== "active") {
-      throw new Error("组长账号不能暂停或停用");
+    if (curRole === "owner" && (nextStatus !== "active" || nextRole !== "owner")) {
+      const otherOwners = await this.db.first(
+        "SELECT COUNT(*) AS cnt FROM members WHERE group_id = ? AND role = 'owner' AND status = 'active' AND id != ?",
+        [targetGid, memberId]
+      );
+      if (Number(otherOwners?.cnt || 0) < 1) {
+        throw new Error(
+          nextRole !== "owner"
+            ? "主组长账号不能降级，至少需保留一位活跃主组长"
+            : "主组长账号不能暂停或停用"
+        );
+      }
     }
     const nextLow =
       patch.lowBalanceFen !== undefined
@@ -1809,15 +2117,26 @@ export class LedgerStore {
       nextLockedByAdmin = patch.boundAccountLockedByAdmin && nextBoundHash ? 1 : 0;
     }
 
+    const groupSettings = await this.getSettings(targetGid);
+    if (nextBoundHash && nextStatus !== "archived") {
+      const grpRow = await this.db.first("SELECT status FROM groups WHERE id = ?", [targetGid]);
+      if (!grpRow || grpRow.status === "active") {
+        await this.assertNoAccountHashConflict(nextBoundHash, targetGid, {
+          excludeMemberId: memberId,
+          isolationMode: groupSettings.account_isolation_mode,
+        });
+      }
+    }
+
     const nowMs = this.nowFn();
     const nowIso = new Date(nowMs).toISOString();
     const curJoinStage = normalizeJoinStage(cur.join_stage || "active");
-    let nextJoinStage = curJoinStage;
+    let nextJoinStage = nextRole === "owner" ? "active" : curJoinStage;
     let nextJoinedAtMs = Number(cur.joined_at_ms || 0);
     let nextCollectionStatus = normalizeCollectionStatus(cur.collection_status || "active");
     let manuallyPromoted = false;
 
-    if (cur.role !== "owner" && (patch.confirmJoined === true || patch.joinStage !== undefined)) {
+    if (nextRole !== "owner" && (patch.confirmJoined === true || patch.joinStage !== undefined)) {
       const requestedStage = patch.confirmJoined === true ? "active" : normalizeJoinStage(patch.joinStage);
       nextJoinStage = requestedStage;
       if (curJoinStage === "pending_join" && requestedStage === "active") {
@@ -1829,11 +2148,16 @@ export class LedgerStore {
       }
     }
 
+    const nextAcceptedRuleVer = isOwnerLikeRole(nextRole)
+      ? Math.max(Number(cur.accepted_rule_version) || 1, Math.max(1, Number(groupSettings.rule_version) || 1))
+      : Math.max(1, Number(cur.accepted_rule_version) || 1);
+
     await this.db.run(
       `UPDATE members
           SET name = ?, role = ?, status = ?, low_balance_fen = ?, note = ?, member_token = ?,
               bound_account_hash = ?, bound_account_locked_by_admin = ?,
-              join_stage = ?, joined_at_ms = ?, collection_status = ?, updated_at = ?
+              join_stage = ?, joined_at_ms = ?, collection_status = ?,
+              accepted_rule_version = ?, updated_at = ?
         WHERE id = ?`,
       [
         nextName,
@@ -1847,6 +2171,7 @@ export class LedgerStore {
         nextJoinStage,
         nextJoinedAtMs,
         nextCollectionStatus,
+        nextAcceptedRuleVer,
         nowIso,
         memberId,
       ]
@@ -2027,11 +2352,15 @@ export class LedgerStore {
     const lease = settings?._quotaLease || {};
 
     const memberById = new Map();
-    let ownerMember = null;
+    const ownerLikeMembers = [];
+    let primaryOwnerMember = null;
     for (const m of membersList || []) {
       memberById.set(m.id, m);
-      if (!ownerMember && m.role === "owner" && m.status !== "archived") {
-        ownerMember = m;
+      if (m.status !== "archived" && isOwnerLikeRole(m.role)) {
+        ownerLikeMembers.push(m);
+        if (!primaryOwnerMember && m.role === "owner") {
+          primaryOwnerMember = m;
+        }
       }
     }
 
@@ -2046,41 +2375,101 @@ export class LedgerStore {
     const lastCapturedAtMs = latestSnap ? Number(latestSnap.capturedAtMs) : 0;
 
     const cleanDisplayName = (rawName, role = "member") =>
-      String(rawName || "").replace(/[（(]我自己[）)]$/, "").trim() || (role === "owner" ? "组长" : "成员");
+      String(rawName || "").replace(/[（(]我自己[）)]$/, "").trim() ||
+      (role === "owner" ? "组长" : role === "co_owner" ? "组长小号" : "成员");
 
     const latestReporter = latestSnap?.reporterMemberId ? memberById.get(latestSnap.reporterMemberId) : null;
+    const latestReporterIsOwnerLike = Boolean(latestReporter && isOwnerLikeRole(latestReporter.role));
     const leaseHolderActive =
       Boolean(lease.holderMemberId) &&
       Number(lease.expiresAtMs || 0) > nowMs &&
-      (!latestReporter || latestReporter.role !== "owner" || lastCapturedAtMs <= Number(lease.acquiredAtMs || 0) + 1000);
+      (!latestReporterIsOwnerLike || lastCapturedAtMs <= Number(lease.acquiredAtMs || 0) + 1000);
 
     if (leaseHolderActive) {
       const holder = memberById.get(lease.holderMemberId);
       return {
         authority,
         state: "member_failover",
+        reporterRole: "member",
         reporterName: cleanDisplayName(holder?.name || lease.holderName || "组员", "member"),
         lastCapturedAtMs,
       };
     }
 
+    const ownerStates = ownerLikeMembers
+      .filter((m) => m.status === "active")
+      .map((m) => {
+        const seenMs = m.last_seen_at ? Date.parse(m.last_seen_at) : 0;
+        const seenRecently = Boolean(seenMs > 0 && nowMs - seenMs <= offlineGraceMs);
+        const effStatus = resolveEffectiveMemberStatus(
+          m.devices_json || "{}",
+          m.collection_status || "active",
+          nowMs,
+          offlineGraceMs
+        );
+        return { member: m, seenMs, seenRecently, effStatus };
+      });
+    const activeOnlineOwner = ownerStates.find((s) => s.seenRecently && s.effStatus === "active") || null;
+    const pausedOnlineOwners = ownerStates.filter((s) => s.seenRecently && s.effStatus !== "active");
+    const degradedPausedOwner =
+      pausedOnlineOwners.find((s) => s.effStatus === "paused_tier_degraded") || pausedOnlineOwners[0] || null;
+    const allOnlineOwnersPaused = Boolean(!activeOnlineOwner && degradedPausedOwner);
+
+    const leaseOwnerReporter = lease.ownerReporterMemberId
+      ? memberById.get(lease.ownerReporterMemberId)
+      : null;
     const ownerLastQuotaAtMs = Number(lease.ownerLastQuotaAtMs || 0);
+    const activeOwnerReporter =
+      (leaseOwnerReporter && isOwnerLikeRole(leaseOwnerReporter.role) && ownerLastQuotaAtMs >= lastCapturedAtMs - 1000
+        ? leaseOwnerReporter
+        : null) ||
+      (latestReporterIsOwnerLike ? latestReporter : null) ||
+      activeOnlineOwner?.member ||
+      primaryOwnerMember ||
+      ownerLikeMembers[0] ||
+      null;
+    const activeOwnerRole = activeOwnerReporter?.role === "co_owner" ? "co_owner" : "owner";
+    const activeOwnerName = cleanDisplayName(
+      activeOwnerReporter?.name || lease.ownerReporterName || (activeOwnerRole === "co_owner" ? "组长小号" : "组长"),
+      activeOwnerRole
+    );
+
     if (
       (ownerLastQuotaAtMs > 0 && nowMs - ownerLastQuotaAtMs <= offlineGraceMs) ||
-      (latestReporter?.role === "owner" && lastCapturedAtMs > 0 && nowMs - lastCapturedAtMs <= offlineGraceMs)
+      (latestReporterIsOwnerLike && lastCapturedAtMs > 0 && nowMs - lastCapturedAtMs <= offlineGraceMs)
     ) {
       return {
         authority,
-        state: "owner_active",
-        reporterName: cleanDisplayName(ownerMember?.name || latestReporter?.name || "组长", "owner"),
+        state: allOnlineOwnersPaused ? "owner_paused" : "owner_active",
+        ...(allOnlineOwnersPaused ? { ownerCollectionStatus: degradedPausedOwner.effStatus } : {}),
+        reporterRole: allOnlineOwnersPaused
+          ? degradedPausedOwner.member.role === "co_owner"
+            ? "co_owner"
+            : "owner"
+          : activeOwnerRole,
+        reporterName: allOnlineOwnersPaused
+          ? cleanDisplayName(degradedPausedOwner.member.name, degradedPausedOwner.member.role)
+          : activeOwnerName,
         lastCapturedAtMs: Math.max(lastCapturedAtMs, ownerLastQuotaAtMs),
       };
     }
 
-    if (latestReporter && latestReporter.role !== "owner" && lastCapturedAtMs > 0 && nowMs - lastCapturedAtMs <= offlineGraceMs) {
+    if (allOnlineOwnersPaused) {
+      return {
+        authority,
+        state: "owner_paused",
+        ownerCollectionStatus: degradedPausedOwner.effStatus,
+        reporterRole: degradedPausedOwner.member.role === "co_owner" ? "co_owner" : "owner",
+        reporterName: cleanDisplayName(degradedPausedOwner.member.name, degradedPausedOwner.member.role),
+        lastCapturedAtMs,
+      };
+    }
+
+    if (latestReporter && !latestReporterIsOwnerLike && lastCapturedAtMs > 0 && nowMs - lastCapturedAtMs <= offlineGraceMs) {
       return {
         authority,
         state: "member_failover",
+        reporterRole: "member",
         reporterName: cleanDisplayName(latestReporter.name, "member"),
         lastCapturedAtMs,
       };
@@ -2089,11 +2478,57 @@ export class LedgerStore {
     return {
       authority,
       state: "idle",
+      reporterRole: latestReporter ? normalizeMemberRole(latestReporter.role) : "",
       reporterName: latestReporter
         ? cleanDisplayName(latestReporter.name, latestReporter.role)
         : "",
       lastCapturedAtMs,
     };
+  }
+
+  async resolveKnownPaidGroupTier(settings, groupId = DEFAULT_GROUP_ID, preloadedMembers = null) {
+    const raw = String(settings?.plan_tier || "auto").toLowerCase();
+    if (raw === "pro" || raw === "ultra") return raw;
+
+    const gid = normalizeGroupId(groupId);
+    const rows = Array.isArray(preloadedMembers)
+      ? preloadedMembers.filter((m) => (m.status || "active") !== "archived")
+      : await this.db.all(
+          "SELECT role, account_tier, status FROM members WHERE group_id = ? AND status != 'archived'",
+          [gid]
+        );
+
+    let bestOwnerPaid = "";
+    let bestAnyPaid = "";
+    for (const r of rows) {
+      const t = normalizeAccountTier(r.account_tier ?? r.accountTier ?? "");
+      if (t !== "pro" && t !== "ultra") continue;
+      if (isOwnerLikeRole(r.role) && (r.status || "active") === "active") {
+        if (getPlanTierRank(t) > getPlanTierRank(bestOwnerPaid)) bestOwnerPaid = t;
+      }
+      if (getPlanTierRank(t) > getPlanTierRank(bestAnyPaid)) bestAnyPaid = t;
+    }
+    if (bestOwnerPaid) return bestOwnerPaid;
+    if (bestAnyPaid) return bestAnyPaid;
+
+    const cached = normalizeAccountTier(settings?._confirmedPaidTier || "");
+    if (cached === "pro" || cached === "ultra") return cached;
+    return "";
+  }
+
+  async resolveEffectivePlanTier(settings, groupId = DEFAULT_GROUP_ID, preloadedMembers = null) {
+    const gid = normalizeGroupId(groupId);
+    const paid = await this.resolveKnownPaidGroupTier(settings, gid, preloadedMembers);
+    if (paid) return paid;
+    if (Array.isArray(preloadedMembers)) {
+      const ownerRow = preloadedMembers.find((m) => m.role === "owner" && (m.status || "active") === "active");
+      return normalizeAccountTier(ownerRow?.account_tier ?? ownerRow?.accountTier ?? "");
+    }
+    const ownerRow = await this.db.first(
+      "SELECT account_tier FROM members WHERE group_id = ? AND role = 'owner' AND status = 'active' ORDER BY created_at ASC LIMIT 1",
+      [gid]
+    );
+    return normalizeAccountTier(ownerRow?.account_tier || "");
   }
 
   async markUsageReportsSettled(ids = [], snapshotId) {
@@ -2118,17 +2553,6 @@ export class LedgerStore {
         await this.db.run(s.sql, s.params);
       }
     }
-  }
-
-  async resolveEffectivePlanTier(settings, groupId = DEFAULT_GROUP_ID) {
-    const gid = normalizeGroupId(groupId);
-    const raw = String(settings?.plan_tier || "auto").toLowerCase();
-    if (raw === "pro" || raw === "ultra") return raw;
-    const ownerRow = await this.db.first(
-      "SELECT account_tier FROM members WHERE group_id = ? AND role = 'owner' AND status = 'active' ORDER BY created_at ASC LIMIT 1",
-      [gid]
-    );
-    return normalizeAccountTier(ownerRow?.account_tier || "");
   }
 
   isLinked3pBillingActive(settings) {
@@ -2364,15 +2788,16 @@ export class LedgerStore {
       let finalChargeFen = a.chargeFen;
       let finalUnitPrice = a.unitPriceFenPerPct;
       let pricingNote = "";
+      const isOwnerLikeAlloc = isOwnerLikeRole(a.role);
 
-      if (a.ruleUnconfirmed && a.role !== "owner") {
+      if (a.ruleUnconfirmed && !isOwnerLikeAlloc) {
         finalChargeFen = 0;
         pricingNote = "待确认新规则（免扣费）";
       } else if (
         poolKey === "3p" &&
         isLinked3pMode &&
         linkedWindow &&
-        a.role !== "owner" &&
+        !isOwnerLikeAlloc &&
         a.attributedPct > 0
       ) {
         const gemFloorIso = new Date(linkedWindow.p3CycleStartMs).toISOString();
@@ -2464,31 +2889,77 @@ export class LedgerStore {
           [gid, poolKey, weekBucket, a.memberId, a.attributedPct, finalChargeFen, a.weightedUnits, nowIso]
         );
 
-        // 组员周期用量超上限告警（每成员每池每周期严格去重 1 次）
-        if (capPct > 0 && (a.role !== "owner" || applyCapToOwner)) {
-          const totRow = await this.db.first(
-            `SELECT attributed_pct FROM member_week_totals
-              WHERE group_id = ? AND pool_key = ? AND week_bucket = ? AND member_id = ?`,
-            [gid, poolKey, weekBucket, a.memberId]
-          );
-          const cumPct = Number(totRow?.attributed_pct || 0);
-          if (cumPct >= capPct) {
-            const memRow = await this.db.first("SELECT name FROM members WHERE id = ?", [a.memberId]);
-            const memName = memRow?.name || a.memberId;
-            const poolLabel = poolKey === "3p" ? "Claude 3P 池" : "Gemini 池";
-            const capAlert = await this.insertAlertDedup({
-              groupId: gid,
-              kind: "member_cap_reached",
-              severity: "warning",
-              poolKey,
-              memberId: a.memberId,
-              missingPct: 0,
-              title: `成员「${memName}」本周期 ${poolLabel}用量已达约定上限（${cumPct.toFixed(1)}% / ${capPct}%）`,
-              detail: `该成员本周期（${weekBucket}）在${poolLabel}的累计分摊已达 ${cumPct.toFixed(1)}%，达到全组约定的单人周期上限 ${capPct}%，建议放缓重任务或由组长统筹协调。`,
-              nowMs,
-              cycleKey: `${poolKey}:${weekBucket}`,
-            });
-            if (capAlert) newAlerts.push(capAlert);
+        // 组员/组长周期用量超上限告警（每成员每池每周期严格去重 1 次；开启组长同受上限时，主组长与组长小号合并计算）
+        if (capPct > 0 && (!isOwnerLikeAlloc || applyCapToOwner)) {
+          if (isOwnerLikeAlloc) {
+            const ownerFamilyRow = await this.db.first(
+              `SELECT COALESCE(SUM(t.attributed_pct), 0) AS total_pct
+                 FROM member_week_totals t
+                 JOIN members m ON m.id = t.member_id
+                WHERE t.group_id = ?
+                  AND t.pool_key = ?
+                  AND t.week_bucket = ?
+                  AND m.role IN ('owner', 'co_owner')
+                  AND m.status != 'archived'`,
+              [gid, poolKey, weekBucket]
+            );
+            const cumPct = Number(ownerFamilyRow?.total_pct || 0);
+            if (cumPct >= capPct) {
+              const ownerCntRow = await this.db.first(
+                "SELECT COUNT(*) AS cnt FROM members WHERE group_id = ? AND role IN ('owner', 'co_owner') AND status != 'archived'",
+                [gid]
+              );
+              const hasCoOwner = Number(ownerCntRow?.cnt || 0) > 1;
+              const primaryOwner = await this.db.first(
+                "SELECT id, name FROM members WHERE group_id = ? AND role = 'owner' AND status != 'archived' ORDER BY created_at ASC LIMIT 1",
+                [gid]
+              );
+              const poolLabel = poolKey === "3p" ? "Claude 3P 池" : "Gemini 池";
+              const alertMemberId = primaryOwner?.id || a.memberId;
+              const ownerDisplay = hasCoOwner
+                ? "组长（主号+小号合计）"
+                : `成员「${primaryOwner?.name || a.memberId}」`;
+              const capAlert = await this.insertAlertDedup({
+                groupId: gid,
+                kind: "member_cap_reached",
+                severity: "warning",
+                poolKey,
+                memberId: alertMemberId,
+                missingPct: 0,
+                title: `${ownerDisplay}本周期 ${poolLabel}用量已达约定上限（${cumPct.toFixed(1)}% / ${capPct}%）`,
+                detail: hasCoOwner
+                  ? `组长主号与组长小号本周期（${weekBucket}）在${poolLabel}的合并分摊已达 ${cumPct.toFixed(1)}%，达到全组约定的单人周期上限 ${capPct}%（为保障公平，主小号共享同一组长上限）。`
+                  : `该成员本周期（${weekBucket}）在${poolLabel}的累计分摊已达 ${cumPct.toFixed(1)}%，达到全组约定的单人周期上限 ${capPct}%，建议放缓重任务或由组长统筹协调。`,
+                nowMs,
+                cycleKey: `owner_family:${poolKey}:${weekBucket}`,
+              });
+              if (capAlert) newAlerts.push(capAlert);
+            }
+          } else {
+            const totRow = await this.db.first(
+              `SELECT attributed_pct FROM member_week_totals
+                WHERE group_id = ? AND pool_key = ? AND week_bucket = ? AND member_id = ?`,
+              [gid, poolKey, weekBucket, a.memberId]
+            );
+            const cumPct = Number(totRow?.attributed_pct || 0);
+            if (cumPct >= capPct) {
+              const memRow = await this.db.first("SELECT name FROM members WHERE id = ?", [a.memberId]);
+              const memName = memRow?.name || a.memberId;
+              const poolLabel = poolKey === "3p" ? "Claude 3P 池" : "Gemini 池";
+              const capAlert = await this.insertAlertDedup({
+                groupId: gid,
+                kind: "member_cap_reached",
+                severity: "warning",
+                poolKey,
+                memberId: a.memberId,
+                missingPct: 0,
+                title: `成员「${memName}」本周期 ${poolLabel}用量已达约定上限（${cumPct.toFixed(1)}% / ${capPct}%）`,
+                detail: `该成员本周期（${weekBucket}）在${poolLabel}的累计分摊已达 ${cumPct.toFixed(1)}%，达到全组约定的单人周期上限 ${capPct}%，建议放缓重任务或由组长统筹协调。`,
+                nowMs,
+                cycleKey: `${poolKey}:${weekBucket}`,
+              });
+              if (capAlert) newAlerts.push(capAlert);
+            }
           }
         }
 
@@ -2500,7 +2971,7 @@ export class LedgerStore {
             "SELECT id, name, balance_fen, low_balance_fen, role FROM members WHERE id = ?",
             [a.memberId]
           );
-          if (targetBefore && targetBefore.role !== "owner") {
+          if (targetBefore && !isOwnerLikeRole(targetBefore.role)) {
             prevBal = Number(targetBefore.balance_fen || 0);
             await this.db.run("UPDATE members SET balance_fen = balance_fen - ?, updated_at = ? WHERE id = ?", [
               finalChargeFen,
@@ -2518,7 +2989,7 @@ export class LedgerStore {
           isLinked3pMode &&
           linkedWindow &&
           !p3PendingResetActive &&
-          a.role !== "owner" &&
+          !isOwnerLikeAlloc &&
           !a.ruleUnconfirmed &&
           a.attributedPct > 0
         ) {
@@ -2693,17 +3164,60 @@ export class LedgerStore {
       Boolean(settings.shared_account_hash);
     const existingBoundHash = normalizeAccountHash(member.bound_account_hash || "");
     const lockedByAdmin = Number(member.bound_account_locked_by_admin || 0) === 1;
+    const currentGroupRow = await this.db.first("SELECT status FROM groups WHERE id = ?", [gid]);
+    const isGroupActive = !currentGroupRow || currentGroupRow.status === "active";
 
     let nextBoundHash = existingBoundHash;
+    let crossGroupConflict = null;
     if (!isSharedMode && accountHash) {
-      if (!existingBoundHash && (rawCollectionStatus === "active" || rawCollectionStatus === "pending_join")) {
-        nextBoundHash = accountHash;
-      } else if (rebindAccount && !lockedByAdmin) {
-        nextBoundHash = accountHash;
+      const wantsInitialBind =
+        !existingBoundHash && (rawCollectionStatus === "active" || rawCollectionStatus === "pending_join");
+      const wantsRebind = Boolean(rebindAccount && !lockedByAdmin && accountHash !== existingBoundHash);
+      if (wantsInitialBind || wantsRebind) {
+        const conflict = isGroupActive
+          ? await this.findAccountHashConflict(accountHash, gid, {
+              excludeMemberId: member.id,
+              isolationMode: settings.account_isolation_mode,
+            })
+          : null;
+        if (conflict) {
+          const isSameGroup = conflict.scope === "same_group";
+          crossGroupConflict = {
+            ...conflict,
+            kind: isSameGroup
+              ? wantsRebind
+                ? "same_group_rebind_conflict"
+                : "same_group_initial_bind_conflict"
+              : wantsRebind
+                ? "cross_group_rebind_conflict"
+                : "cross_group_initial_bind_conflict",
+          };
+        } else {
+          nextBoundHash = accountHash;
+        }
+      } else if (
+        isGroupActive &&
+        existingBoundHash &&
+        accountHash === existingBoundHash &&
+        !lockedByAdmin &&
+        rawCollectionStatus === "active"
+      ) {
+        // 历史脏数据防线：若当前未锁档案与同组或另一活跃组中已被管理员锁定的档案指纹碰撞，拒绝当前档案继续接收串号数据
+        const conflict = await this.findAccountHashConflict(accountHash, gid, {
+          excludeMemberId: member.id,
+          isolationMode: settings.account_isolation_mode,
+        });
+        if (conflict && conflict.lockedByAdmin) {
+          crossGroupConflict = {
+            ...conflict,
+            kind: conflict.scope === "same_group" ? "same_group_duplicate_hash" : "cross_group_duplicate_hash",
+          };
+        }
       }
     }
 
     const accountIdentityMatches = (() => {
+      if (crossGroupConflict) return false;
       if (isSharedMode) return Boolean(accountHash && accountHash === settings.shared_account_hash);
       if (lockedByAdmin && nextBoundHash) return Boolean(accountHash && accountHash === nextBoundHash);
       if (nextBoundHash && accountHash) return accountHash === nextBoundHash;
@@ -2825,24 +3339,69 @@ export class LedgerStore {
       nextJoinProbeJson = JSON.stringify(probeState);
     }
 
-    const deviceReportedStatus =
-      effectiveJoinStage === "pending_join"
-        ? rawCollectionStatus === "active"
-          ? "pending_join"
-          : rawCollectionStatus
-        : promotedFromPendingJoin && rawCollectionStatus === "pending_join"
-          ? "active"
-          : rawCollectionStatus;
+    const prevMemberTier = normalizeAccountTier(member.account_tier || "");
+    const knownPaidGroupTier = await this.resolveKnownPaidGroupTier(settings, gid);
+    if (
+      effectiveJoinStage === "active" &&
+      accountIdentityMatches &&
+      (accountTier === "pro" || accountTier === "ultra")
+    ) {
+      if (getPlanTierRank(accountTier) > getPlanTierRank(settings._confirmedPaidTier || "")) {
+        settings._confirmedPaidTier = accountTier;
+        await this.saveConfirmedPaidTier(accountTier, gid, nowIso);
+      }
+    }
+
+    const effectivePaidGroupTier = knownPaidGroupTier || settings._confirmedPaidTier || "";
+    const tierDegraded = Boolean(
+      !crossGroupConflict &&
+        effectiveJoinStage === "active" &&
+        accountIdentityMatches &&
+        accountTier === "free" &&
+        (effectivePaidGroupTier === "pro" || effectivePaidGroupTier === "ultra")
+    );
+
+    if (tierDegraded && (prevMemberTier === "pro" || prevMemberTier === "ultra")) {
+      const rolePrefix =
+        member.role === "owner" ? "组长" : member.role === "co_owner" ? "组长小号" : "成员";
+      const degradedAlert = await this.insertAlertDedup({
+        groupId: gid,
+        kind: "tier_degraded",
+        severity: "warning",
+        poolKey: "",
+        memberId: member.id,
+        missingPct: 0,
+        title: `${rolePrefix}「${member.name}」账号档位已降为 Free（疑似送中或订阅失效）`,
+        detail: `本家庭组为 ${effectivePaidGroupTier.toUpperCase()} 付费组，检测到该账号已降档为 Free 个人池。系统已自动暂停该账号上报并拦截其配额水位，防止个人 Free 额度覆盖全组水位或触发误扣；待账号恢复或切换至其他正常付费账号（如组长小号）后将自动恢复同步。`,
+        nowMs,
+        cycleKey: `${member.id}:${new Date(nowMs).toISOString().slice(0, 10)}`,
+      });
+      if (degradedAlert) newAlerts.push(degradedAlert);
+    }
+
+    const deviceReportedStatus = crossGroupConflict
+      ? "paused_account_mismatch"
+      : tierDegraded
+        ? "paused_tier_degraded"
+        : effectiveJoinStage === "pending_join"
+          ? rawCollectionStatus === "active"
+            ? "pending_join"
+            : rawCollectionStatus
+          : promotedFromPendingJoin && rawCollectionStatus === "pending_join"
+            ? "active"
+            : rawCollectionStatus;
 
     const accountMatchesForEvents =
       effectiveJoinStage === "active" &&
       deviceReportedStatus === "active" &&
-      accountIdentityMatches;
+      accountIdentityMatches &&
+      !tierDegraded;
 
     const nextAccountTier =
-      accountTier && (accountMatchesForEvents || (effectiveJoinStage === "pending_join" && accountIdentityMatches))
+      accountTier &&
+      (accountMatchesForEvents || tierDegraded || (effectiveJoinStage === "pending_join" && accountIdentityMatches))
         ? accountTier
-        : normalizeAccountTier(member.account_tier || "");
+        : prevMemberTier;
 
     const nextDevicesJson = deviceId
       ? mergeMemberDevices(
@@ -3055,7 +3614,7 @@ export class LedgerStore {
       }
     }
 
-    if (settings.restrict_3p_for_members && member.role !== "owner" && accepted3pRequests > 0) {
+    if (settings.restrict_3p_for_members && !isOwnerLikeRole(member.role) && accepted3pRequests > 0) {
       const pvAlert = await this.insertAlertDedup({
         groupId: gid,
         kind: "pool_violation",
@@ -3070,7 +3629,7 @@ export class LedgerStore {
       if (pvAlert) newAlerts.push(pvAlert);
     }
 
-    // 2. 官方总池配额水位快照：防串号验真 + 单租约接管 + 6.5 分钟抗抖状态机
+    // 2. 官方总池配额水位快照：防串号验真 + Free 降档隔离 + 多组长权威接管 + 6.5 分钟抗抖状态机
     const authority = normalizeQuotaAuthority(settings.quota_snapshot_authority);
     let ignoredQuotaSnapshots = 0;
     let ignoredStaleSnapshots = 0;
@@ -3079,7 +3638,7 @@ export class LedgerStore {
     const everUpgradedTo160 =
       isVersionAtLeast(member.last_client_version, 1, 6) || isVersionAtLeast(clientVer, 1, 6);
     let quotaFingerprintAllowed = true;
-    if (deviceReportedStatus !== "active") {
+    if (crossGroupConflict || tierDegraded || deviceReportedStatus !== "active") {
       quotaFingerprintAllowed = false;
     } else if (isSharedMode && accountHash !== settings.shared_account_hash) {
       quotaFingerprintAllowed = false;
@@ -3091,6 +3650,10 @@ export class LedgerStore {
 
     let lease = {
       ownerLastQuotaAtMs: Number(settings._quotaLease?.ownerLastQuotaAtMs || 0),
+      primaryOwnerLastQuotaAtMs: Number(settings._quotaLease?.primaryOwnerLastQuotaAtMs || 0),
+      ownerReporterMemberId: String(settings._quotaLease?.ownerReporterMemberId || ""),
+      ownerReporterRole: normalizeMemberRole(settings._quotaLease?.ownerReporterRole || "owner"),
+      ownerReporterName: String(settings._quotaLease?.ownerReporterName || ""),
       holderMemberId: String(settings._quotaLease?.holderMemberId || ""),
       holderName: String(settings._quotaLease?.holderName || ""),
       holderAccountHash: String(settings._quotaLease?.holderAccountHash || ""),
@@ -3098,20 +3661,32 @@ export class LedgerStore {
       expiresAtMs: Number(settings._quotaLease?.expiresAtMs || 0),
     };
 
-    const ownerRow = await this.db.first(
-      "SELECT id, bound_account_hash, last_seen_at, collection_status, devices_json FROM members WHERE group_id = ? AND role = 'owner' AND status = 'active' ORDER BY created_at ASC LIMIT 1",
+    const ownerRows = await this.db.all(
+      `SELECT id, name, role, bound_account_hash, last_seen_at, collection_status, devices_json,
+              COALESCE(account_tier, '') AS account_tier
+         FROM members
+        WHERE group_id = ?
+          AND role IN ('owner', 'co_owner')
+          AND status = 'active'
+          AND COALESCE(join_stage, 'active') = 'active'
+        ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, created_at ASC`,
       [gid]
     );
+    const ownerRow = ownerRows.find((r) => r.role === "owner") || ownerRows[0] || null;
     const currentOwnerHash = normalizeAccountHash(ownerRow?.bound_account_hash || "");
 
     let canReportQuota = false;
     let pendingFailoverLease = null;
     if (snapshots.length > 0 && quotaFingerprintAllowed) {
       if (member.role === "owner") {
-        // 组长本人无条件立即夺回水位权威
+        // 主组长在健康状态下无条件立即夺回水位权威
         canReportQuota = true;
         lease = {
           ownerLastQuotaAtMs: nowMs,
+          primaryOwnerLastQuotaAtMs: nowMs,
+          ownerReporterMemberId: member.id,
+          ownerReporterRole: "owner",
+          ownerReporterName: member.name,
           holderMemberId: "",
           holderName: "",
           holderAccountHash: "",
@@ -3120,23 +3695,75 @@ export class LedgerStore {
         };
         settings._quotaLease = lease;
         await this.saveQuotaLease(lease, gid, nowIso);
-      } else if (authority === "all_members") {
-        canReportQuota = true;
-      } else if (authority === "owner_with_failover") {
-        // 门禁 1：组长确已缺席（从未上报、离线超 4 分钟、或切号/手动暂停超 90 秒）
-        const ownerEffectiveStatus = ownerRow
+      } else if (member.role === "co_owner") {
+        // 组长小号/代理组长：只要主组长未健康同步（送中降档、切号、暂停或超 2 分钟未报水位），即刻 0 延迟接管权威水位
+        const primaryOwnerRow = ownerRows.find((r) => r.role === "owner") || null;
+        const primaryEffStatus = primaryOwnerRow
           ? resolveEffectiveMemberStatus(
-              ownerRow.devices_json || "{}",
-              ownerRow.collection_status || "active",
+              primaryOwnerRow.devices_json || "{}",
+              primaryOwnerRow.collection_status || "active",
               nowMs,
               offlineGraceMs
             )
           : "paused_account_mismatch";
+        const primaryTier = normalizeAccountTier(primaryOwnerRow?.account_tier || "");
+        const primaryHealthy = Boolean(
+          primaryOwnerRow && primaryEffStatus === "active" && primaryTier !== "free"
+        );
+        const primaryLastQ = Number(
+          lease.primaryOwnerLastQuotaAtMs ||
+            (lease.ownerReporterRole === "owner" ? lease.ownerLastQuotaAtMs : 0) ||
+            0
+        );
+        const primaryActiveRecently = Boolean(
+          primaryHealthy && primaryLastQ > 0 && nowMs - primaryLastQ < PRIMARY_OWNER_PRIORITY_MS
+        );
+        if (!primaryActiveRecently) {
+          canReportQuota = true;
+          lease = {
+            ownerLastQuotaAtMs: nowMs,
+            primaryOwnerLastQuotaAtMs: primaryLastQ,
+            ownerReporterMemberId: member.id,
+            ownerReporterRole: "co_owner",
+            ownerReporterName: member.name,
+            holderMemberId: "",
+            holderName: "",
+            holderAccountHash: "",
+            acquiredAtMs: 0,
+            expiresAtMs: 0,
+          };
+          settings._quotaLease = lease;
+          await this.saveQuotaLease(lease, gid, nowIso);
+        }
+      } else if (authority === "all_members") {
+        canReportQuota = true;
+      } else if (authority === "owner_with_failover") {
+        // 门禁 1：全部主/小号组长确已缺席（从未上报、全部降档为 Free、离线超 4 分钟、或全部切号/暂停超 90 秒）
+        const ownerEvalList = ownerRows.map((r) => {
+          const effStatus = resolveEffectiveMemberStatus(
+            r.devices_json || "{}",
+            r.collection_status || "active",
+            nowMs,
+            offlineGraceMs
+          );
+          const tier = normalizeAccountTier(r.account_tier || "");
+          return {
+            effStatus,
+            tier,
+            isDegraded: effStatus === "paused_tier_degraded" || tier === "free",
+            isHealthyActive: effStatus === "active" && tier !== "free",
+          };
+        });
+        const anyOwnerLikeActive = ownerEvalList.some((x) => x.isHealthyActive);
+        const allOwnerLikeDegraded =
+          ownerEvalList.length > 0 && ownerEvalList.every((x) => x.isDegraded);
         const ownerLastQ = Number(lease.ownerLastQuotaAtMs || 0);
         const gate1OwnerAbsent =
+          ownerRows.length === 0 ||
           ownerLastQ <= 0 ||
+          allOwnerLikeDegraded ||
           nowMs - ownerLastQ >= OWNER_FAILOVER_OFFLINE_MS ||
-          (ownerEffectiveStatus !== "active" && nowMs - ownerLastQ >= OWNER_FAILOVER_SWITCHED_MS);
+          (!anyOwnerLikeActive && nowMs - ownerLastQ >= OWNER_FAILOVER_SWITCHED_MS);
 
         // 门禁 2：成员活跃、已正式入组且客户端 >= v1.6.0（严禁 v1.5.0 参与接管）
         const gate2ClientEligible =
@@ -3184,6 +3811,10 @@ export class LedgerStore {
           canReportQuota = true;
           pendingFailoverLease = {
             ownerLastQuotaAtMs: ownerLastQ,
+            primaryOwnerLastQuotaAtMs: Number(lease.primaryOwnerLastQuotaAtMs || 0),
+            ownerReporterMemberId: lease.ownerReporterMemberId || "",
+            ownerReporterRole: lease.ownerReporterRole || "owner",
+            ownerReporterName: lease.ownerReporterName || "",
             holderMemberId: member.id,
             holderName: member.name,
             holderAccountHash: accountHash,
@@ -3198,10 +3829,31 @@ export class LedgerStore {
     if (!canReportQuota || !quotaFingerprintAllowed) {
       ignoredQuotaSnapshots = snapshots.length;
     } else {
-      const isFailoverMember = member.role !== "owner";
+      const isFailoverMember = !isOwnerLikeRole(member.role);
       const ownerEverReported = Number(lease.ownerLastQuotaAtMs || 0) > 0;
+      const watermarks =
+        settings._cycleWatermarks && typeof settings._cycleWatermarks === "object"
+          ? settings._cycleWatermarks
+          : {};
 
-      // 非直付成员接管期间：若组长此前已上报过水位，禁止改写 has_separate_argon_pool
+      const isPrevSnapPoisonedByFree = async (poolKey, prevRow) => {
+        const wm = watermarks[poolKey] && typeof watermarks[poolKey] === "object" ? watermarks[poolKey] : null;
+        if (wm?.confirmedTier === "free") return true;
+        if (!wm?.confirmedTier && prevRow) {
+          const prevReporterId = String(prevRow.reporter_member_id || "");
+          if (prevReporterId === member.id && prevMemberTier === "free") return true;
+          if (prevReporterId && prevReporterId !== member.id) {
+            const prevRepRow = await this.db.first(
+              "SELECT account_tier FROM members WHERE id = ?",
+              [prevReporterId]
+            );
+            if (normalizeAccountTier(prevRepRow?.account_tier || "") === "free") return true;
+          }
+        }
+        return false;
+      };
+
+      // 非组长系成员接管期间：若组长此前已上报过水位，禁止改写 has_separate_argon_pool
       if (
         (!isFailoverMember || !ownerEverReported) &&
         snapshots.length > 0 &&
@@ -3217,12 +3869,13 @@ export class LedgerStore {
         );
       }
 
-      // 若为成员接管，预先核验本批快照的 3P 与 Gemini 池同源对齐合法性（防止个人池覆盖本组共享基线）
+      // 若为成员接管，预先核验本批快照的 3P 与 Gemini 池同源对齐合法性（若历史基线系旧版 Free 降档污染则允许付费成员解毒重锚）
       let allowMember3pPool = true;
       let allowMemberGeminiPool = true;
+      const isPaidReporter = accountTier === "pro" || accountTier === "ultra";
       if (isFailoverMember) {
         const prev3pWeekly = await this.db.first(
-          `SELECT remaining_pct, reset_at, captured_at_ms
+          `SELECT remaining_pct, reset_at, captured_at_ms, reporter_member_id
              FROM pool_snapshots
             WHERE group_id = ? AND pool_key = '3p' AND window_key = 'weekly'
             ORDER BY captured_at_ms DESC, id DESC
@@ -3230,12 +3883,13 @@ export class LedgerStore {
           [gid]
         );
         if (prev3pWeekly) {
+          const prev3pFreePoisoned = isPaidReporter && (await isPrevSnapPoisonedByFree("3p", prev3pWeekly));
           const snap3pWeekly = snapshots.find(
             (s) => s && s.poolKey === "3p" && s.windowKey === "weekly"
           );
           if (!snap3pWeekly) {
             allowMember3pPool = false;
-          } else {
+          } else if (!prev3pFreePoisoned) {
             const prev3pResetMs = prev3pWeekly.reset_at ? Date.parse(prev3pWeekly.reset_at) : NaN;
             const snap3pResetMs = snap3pWeekly.resetAt ? Date.parse(snap3pWeekly.resetAt) : NaN;
             const resetAligned =
@@ -3256,7 +3910,7 @@ export class LedgerStore {
         }
 
         const prevGemWeekly = await this.db.first(
-          `SELECT remaining_pct, reset_at, captured_at_ms
+          `SELECT remaining_pct, reset_at, captured_at_ms, reporter_member_id
              FROM pool_snapshots
             WHERE group_id = ? AND pool_key = 'gemini' AND window_key = 'weekly'
             ORDER BY captured_at_ms DESC, id DESC
@@ -3264,6 +3918,7 @@ export class LedgerStore {
           [gid]
         );
         if (prevGemWeekly && prevGemWeekly.reset_at) {
+          const prevGemFreePoisoned = isPaidReporter && (await isPrevSnapPoisonedByFree("gemini", prevGemWeekly));
           const prevGemResetMs = Date.parse(prevGemWeekly.reset_at);
           if (Number.isFinite(prevGemResetMs)) {
             const snapGemWeekly = snapshots.find(
@@ -3271,7 +3926,7 @@ export class LedgerStore {
             );
             if (!snapGemWeekly) {
               allowMemberGeminiPool = false;
-            } else {
+            } else if (!prevGemFreePoisoned) {
               const snapGemResetMs = snapGemWeekly.resetAt ? Date.parse(snapGemWeekly.resetAt) : NaN;
               const gemAligned =
                 Number.isFinite(snapGemResetMs) &&
@@ -3288,11 +3943,6 @@ export class LedgerStore {
           }
         }
       }
-
-      const watermarks =
-        settings._cycleWatermarks && typeof settings._cycleWatermarks === "object"
-          ? settings._cycleWatermarks
-          : {};
 
       const persistWatermarks = async () => {
         settings._cycleWatermarks = watermarks;
@@ -3373,7 +4023,7 @@ export class LedgerStore {
           : nowMs;
 
         const prev = await this.db.first(
-          `SELECT id, remaining_pct, reset_at, captured_at_ms
+          `SELECT id, remaining_pct, reset_at, captured_at_ms, reporter_member_id
              FROM pool_snapshots
             WHERE group_id = ? AND pool_key = ? AND window_key = ?
             ORDER BY captured_at_ms DESC, id DESC
@@ -3392,14 +4042,16 @@ export class LedgerStore {
           continue;
         }
 
-        // ===== 以下为 weekly 窗口：三重抗抖与单调守卫状态机 (v1.8.0) =====
+        // ===== 以下为 weekly 窗口：三重抗抖、Free 污染自愈与单调守卫状态机 (v1.10.0) =====
         const nextResetMs = resetAt ? Date.parse(resetAt) : NaN;
         const prevResetMs = prev?.reset_at ? Date.parse(prev.reset_at) : NaN;
         const existingWm =
           watermarks[poolKey] && typeof watermarks[poolKey] === "object" ? watermarks[poolKey] : null;
+        const prevSnapFreePoisoned = Boolean(prev && (await isPrevSnapPoisonedByFree(poolKey, prev)));
+        const tierRecoveredFromFree = Boolean(prevSnapFreePoisoned && isPaidReporter);
 
-        // 成员接管逐快照同源校验：gemini / 3p 周池有有效历史基线时必须满足 ±180s 同池对齐或到点自然顺延
-        if (isFailoverMember && prev && Number.isFinite(prevResetMs)) {
+        // 成员接管逐快照同源校验：gemini / 3p 周池有有效历史基线时必须满足 ±180s 同池对齐或到点自然顺延（历史基线系 Free 污染时放行付费成员重锚）
+        if (isFailoverMember && prev && Number.isFinite(prevResetMs) && !tierRecoveredFromFree) {
           const poolAligned =
             Number.isFinite(nextResetMs) && Math.abs(nextResetMs - prevResetMs) <= 180_000;
           const poolNaturalAdvance =
@@ -3414,7 +4066,7 @@ export class LedgerStore {
           }
         }
 
-        // 规则 1：已确认周期单调守卫（同一 confirmedOwnerHash 下永久单调不回退，移除 24h 失效漏洞）
+        // 规则 1：已确认周期单调守卫（同一 confirmedOwnerHash 下永久单调不回退；历史 Free 污染恢复至付费池时放行重锚）
         const floorMs = Number(existingWm?.confirmedResetFloorMs || 0);
         const confirmedOwnerHash = normalizeAccountHash(existingWm?.confirmedOwnerHash || "");
         const ownerAccountChanged = Boolean(
@@ -3424,7 +4076,8 @@ export class LedgerStore {
           Number.isFinite(nextResetMs) &&
           floorMs > 0 &&
           nextResetMs < floorMs - 10 * 60 * 1000 &&
-          !ownerAccountChanged
+          !ownerAccountChanged &&
+          !tierRecoveredFromFree
         ) {
           ignoredStaleSnapshots++;
           continue;
@@ -3433,19 +4086,23 @@ export class LedgerStore {
         const updateCycleWatermark = async (
           effectiveResetStr,
           minPctVal,
-          { confirmCycle = false, pendingReset = null, cycleStartedAtMs = null } = {}
+          { confirmCycle = false, pendingReset = null, cycleStartedAtMs = null, resetFloorOverride = false } = {}
         ) => {
           const rMs = effectiveResetStr ? Date.parse(effectiveResetStr) : NaN;
           const prevFloor = Number(existingWm?.confirmedResetFloorMs || 0);
           const prevConfirmedAt = Number(existingWm?.confirmedAtMs || 0);
           const prevConfirmedOwner = normalizeAccountHash(existingWm?.confirmedOwnerHash || "");
+          const prevConfirmedTier = normalizeAccountTier(existingWm?.confirmedTier || "");
+          const forceReplaceFloor = ownerAccountChanged || resetFloorOverride;
           const nextFloor = confirmCycle
             ? Number.isFinite(rMs)
-              ? ownerAccountChanged
+              ? forceReplaceFloor
                 ? rMs
                 : Math.max(prevFloor, rMs)
-              : prevFloor
-            : ownerAccountChanged
+              : forceReplaceFloor
+                ? 0
+                : prevFloor
+            : forceReplaceFloor
               ? Number.isFinite(rMs)
                 ? rMs
                 : 0
@@ -3471,6 +4128,8 @@ export class LedgerStore {
               ? rMs - 7 * 86400_000
               : capturedAtMs - 7 * 86400_000;
           }
+          const nextConfirmedTier =
+            accountTier || (confirmCycle || resetFloorOverride ? "" : prevConfirmedTier) || prevConfirmedTier;
           watermarks[poolKey] = {
             weekBucket: nextWeekBucket,
             resetAt: effectiveResetStr || null,
@@ -3480,6 +4139,7 @@ export class LedgerStore {
             confirmedOwnerHash: confirmCycle
               ? currentOwnerHash || prevConfirmedOwner
               : prevConfirmedOwner || currentOwnerHash,
+            confirmedTier: nextConfirmedTier,
             confirmedAtMs: confirmCycle
               ? nowMs
               : prevConfirmedAt || nowMs,
@@ -3489,6 +4149,39 @@ export class LedgerStore {
           };
           await persistWatermarks();
         };
+
+        // 历史 Free 污染水位自动解毒重锚：不产生误扣费、不触发虚假重置告警，直接以当前付费快照重建基线
+        if (tierRecoveredFromFree) {
+          const snapshotId = await insertPoolSnapshotRow(poolKey, windowKey, roundedPct, resetAt, capturedAtMs);
+          acceptedSnapshotCount++;
+          const initCycleStartMs = Number.isFinite(nextResetMs)
+            ? nextResetMs - 7 * 86400_000
+            : capturedAtMs - 7 * 86400_000;
+          await updateCycleWatermark(resetAt || "", roundedPct, {
+            confirmCycle: true,
+            pendingReset: null,
+            cycleStartedAtMs: initCycleStartMs,
+            resetFloorOverride: true,
+          });
+          if (snapshotId > 0) {
+            await this.db.run(
+              `UPDATE usage_reports
+                  SET settled_snapshot_id = ?
+                WHERE group_id = ?
+                  AND pool_key = ?
+                  AND settled_snapshot_id IS NULL
+                  AND slice_start_ms <= ?
+                  AND (CASE WHEN event_ts_ms > 0 THEN event_ts_ms ELSE slice_start_ms END) < ?`,
+              [-snapshotId, gid, poolKey, alignSliceStartMs(capturedAtMs), capturedAtMs]
+            );
+          }
+          const buf = await this.loadBlackholeBuffer(gid);
+          if (Array.isArray(buf[poolKey]) && buf[poolKey].length > 0) {
+            buf[poolKey] = [];
+            await this.saveBlackholeBuffer(buf, gid);
+          }
+          continue;
+        }
 
         // 首次建锚基线
         if (!prev) {
@@ -3810,6 +4503,20 @@ export class LedgerStore {
     if (timeAlerts.length > 0) newAlerts.push(...timeAlerts);
 
     const selfView = await this.getMemberSelfView(member.id, nowMs, { settings, skipTimeAlerts: true });
+    const accountConflictPayload = crossGroupConflict
+      ? {
+          kind: crossGroupConflict.kind || "cross_group_conflict",
+          scope: crossGroupConflict.scope || "cross_group",
+          groupId: crossGroupConflict.groupId,
+          groupName: crossGroupConflict.groupName,
+          memberName: crossGroupConflict.memberName,
+          role: crossGroupConflict.role,
+          message:
+            crossGroupConflict.scope === "same_group"
+              ? `当前账号指纹已绑定在本家庭组「${crossGroupConflict.groupName}」的「${this.formatConflictMemberLabel(crossGroupConflict)}」下，已自动拦截本次绑定与上报以防同组重复串号。`
+              : `当前账号指纹已绑定在活跃家庭组「${crossGroupConflict.groupName}」，已自动拦截本次换绑与上报以防跨组串号。`,
+        }
+      : null;
     return {
       ok: true,
       acceptedEvents,
@@ -3820,6 +4527,10 @@ export class LedgerStore {
       pendingResetActive,
       promotedFromPendingJoin,
       newAlertsCount: newAlerts.length,
+      accountMismatch: !accountIdentityMatches,
+      tierDegraded,
+      ...(tierDegraded ? { expectedPlanTier: effectivePaidGroupTier } : {}),
+      ...(accountConflictPayload ? { accountConflict: accountConflictPayload } : {}),
       member: selfView,
     };
   }
@@ -4213,7 +4924,8 @@ export class LedgerStore {
     const offlineGraceMs = Math.max(3, Number(settings.offline_grace_minutes) || 12) * 60 * 1000;
     const pools = await this.getLatestPoolSnapshots(gid);
     const weekBuckets = this.getActiveWeekBuckets(pools, nowMs);
-    const isOwnerSelfView = member.role === "owner" && options?.allowPausedForInspect !== true;
+    const isOwnerLike = isOwnerLikeRole(member.role);
+    const isOwnerSelfView = isOwnerLike && options?.allowPausedForInspect !== true;
     if (isOwnerSelfView && !options?.skipTimeAlerts) {
       await this.evaluateTimeBasedGroupAlerts(nowMs, gid, { settings, pools });
     }
@@ -4330,17 +5042,49 @@ export class LedgerStore {
       ? await this.computeCycle3pRequestMap(p3Window.effectiveStartMs, gid)
       : new Map();
 
+    const peerMembers = await this.db.all(
+      `SELECT id, name, role, status, last_seen_at,
+              COALESCE(join_stage, 'active') AS join_stage,
+              COALESCE(collection_status, 'active') AS collection_status,
+              COALESCE(devices_json, '{}') AS devices_json,
+              COALESCE(account_tier, '') AS account_tier
+         FROM members
+        WHERE group_id = ? AND status = 'active'
+        ORDER BY CASE WHEN role = 'owner' THEN 0 WHEN role = 'co_owner' THEN 1 ELSE 2 END, created_at ASC`,
+      [gid]
+    );
+    const quotaSource = this.computeQuotaSource(settings, pools, nowMs, peerMembers);
+    const ownerLikePeerIds = new Set(peerMembers.filter((pm) => isOwnerLikeRole(pm.role)).map((pm) => pm.id));
+    let ownerFamilyGemPct = 0;
+    let ownerFamily3pPct = 0;
+    for (const oid of ownerLikePeerIds) {
+      const ow = pMap.get(oid);
+      if (ow) {
+        ownerFamilyGemPct += ow.geminiPct || 0;
+        ownerFamily3pPct += ow.thirdPartyPct || 0;
+      }
+    }
+    ownerFamilyGemPct = Math.round(ownerFamilyGemPct * 100) / 100;
+    ownerFamily3pPct = Math.round(ownerFamily3pPct * 100) / 100;
+
     const isPrepaid = settings.ledger_mode === "prepaid";
     const currentRuleVersion = Math.max(1, Number(settings.rule_version) || 1);
     const acceptedRuleVersion = Math.max(1, Number(member.accepted_rule_version) || 1);
-    const needsRuleConfirm = member.role !== "owner" && acceptedRuleVersion < currentRuleVersion;
+    const needsRuleConfirm = !isOwnerLike && acceptedRuleVersion < currentRuleVersion;
     const selfP3Reqs = p3ReqMap.get(memberId) || 0;
+    const ruleWeekInput = isOwnerLike
+      ? {
+          ...weekSummary,
+          geminiPct: ownerLikePeerIds.size > 1 ? ownerFamilyGemPct : weekSummary.geminiPct,
+          thirdPartyPct: ownerLikePeerIds.size > 1 ? ownerFamily3pPct : weekSummary.thirdPartyPct,
+        }
+      : p3Window.restrictedMidCycle
+        ? { ...weekSummary, thirdPartyPct: selfP3Reqs > 0 ? weekSummary.thirdPartyPct : 0 }
+        : weekSummary;
     const usageRules = evaluateUsageRulesStatus({
       settings,
       pools,
-      weekSummary: p3Window.restrictedMidCycle
-        ? { ...weekSummary, thirdPartyPct: selfP3Reqs > 0 ? weekSummary.thirdPartyPct : 0 }
-        : weekSummary,
+      weekSummary: ruleWeekInput,
       role: member.role,
       recent3pRequests: selfP3Reqs,
       nowMs,
@@ -4372,7 +5116,7 @@ export class LedgerStore {
         }))
       : [];
 
-    // 仅当调用者为组长本人且非预览态（!allowPausedForInspect）时返回本组近 7 天未读告警（最多 6 条）
+    // 仅当调用者为组长或组长小号且非预览态（!allowPausedForInspect）时返回本组近 7 天未读告警（最多 6 条）
     let ownerAlerts = null;
     if (isOwnerSelfView) {
       const ownerAlertRows = await this.db.all(
@@ -4400,21 +5144,6 @@ export class LedgerStore {
       }));
     }
 
-    const peerMembers = await this.db.all(
-      `SELECT id, name, role, last_seen_at,
-              COALESCE(join_stage, 'active') AS join_stage,
-              COALESCE(collection_status, 'active') AS collection_status,
-              COALESCE(devices_json, '{}') AS devices_json,
-              COALESCE(account_tier, '') AS account_tier
-         FROM members
-        WHERE group_id = ? AND status = 'active'
-        ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, created_at ASC`,
-      [gid]
-    );
-    const quotaSource = this.computeQuotaSource(settings, pools, nowMs, peerMembers);
-    const firstOwner = peerMembers.find((pm) => pm.role === "owner");
-    const ownerTierFromPeers = normalizeAccountTier(firstOwner?.account_tier || "");
-
     const showPeerShares = settings.show_peer_shares_to_members !== false;
     let peers = [];
     if (showPeerShares) {
@@ -4425,11 +5154,15 @@ export class LedgerStore {
         const seenMs = pm.last_seen_at ? Date.parse(pm.last_seen_at) : 0;
         const w = pMap.get(pm.id) || { geminiPct: 0, thirdPartyPct: 0 };
         const h5 = recent5h.shareMap.get(pm.id) || { geminiSharePct: 0, thirdPartySharePct: 0, requests5h: 0 };
-        const peerCapApplies = capPct > 0 && (pm.role !== "owner" || applyCapOwner);
+        const pmIsOwnerLike = isOwnerLikeRole(pm.role);
+        const peerCapApplies = capPct > 0 && (!pmIsOwnerLike || applyCapOwner);
+        const capCheckGem = pmIsOwnerLike && ownerLikePeerIds.size > 1 ? ownerFamilyGemPct : w.geminiPct;
+        const capCheck3p = pmIsOwnerLike && ownerLikePeerIds.size > 1 ? ownerFamily3pPct : w.thirdPartyPct;
         const isSelf = pm.id === memberId;
         const rawPeerName = String(pm.name || "").trim();
         const displayName = !isSelf
-          ? rawPeerName.replace(/[（(]我自己[）)]$/, "").trim() || (pm.role === "owner" ? "组长" : rawPeerName)
+          ? rawPeerName.replace(/[（(]我自己[）)]$/, "").trim() ||
+            (pm.role === "owner" ? "组长" : pm.role === "co_owner" ? "组长小号" : rawPeerName)
           : rawPeerName;
         const p3Reqs = p3ReqMap.get(pm.id) || 0;
         const peerJoinStage = pm.role === "owner" ? "active" : normalizeJoinStage(pm.join_stage || "active");
@@ -4439,7 +5172,7 @@ export class LedgerStore {
             : resolveEffectiveMemberStatus(pm.devices_json || "{}", pm.collection_status || "active", nowMs, offlineGraceMs);
         return {
           name: displayName,
-          role: pm.role,
+          role: normalizeMemberRole(pm.role),
           isSelf,
           joinStage: peerJoinStage,
           online: Boolean(seenMs && nowMs - seenMs <= offlineGraceMs),
@@ -4448,18 +5181,18 @@ export class LedgerStore {
           thirdPartyPct: w.thirdPartyPct,
           recent5hGeminiShare: h5.geminiSharePct,
           recent5hThirdPartyShare: h5.thirdPartySharePct,
-          capReached: peerCapApplies && (w.geminiPct >= capPct || w.thirdPartyPct >= capPct),
+          capReached: peerCapApplies && (capCheckGem >= capPct || capCheck3p >= capPct),
           poolViolated:
             restrict3p &&
-            pm.role !== "owner" &&
+            !pmIsOwnerLike &&
             (p3Window.restrictedMidCycle ? p3Reqs > 0 : w.thirdPartyPct > 0 || p3Reqs > 0),
         };
       });
     }
 
-    // 仅当调用者为家庭组组长（role === 'owner'）时返回可预览组员清单；普通成员绝不返回此字段，也不在 peers[] 中暴露成员 id
+    // 仅当调用者为组长或组长小号（isOwnerLike）时返回可预览普通组员清单；普通成员绝不返回此字段，也不在 peers[] 中暴露成员 id
     let inspectableMembers = null;
-    if (member.role === "owner") {
+    if (isOwnerLike) {
       const inspectRows = await this.db.all(
         `SELECT id, name, status,
                 COALESCE(join_stage, 'active') AS join_stage,
@@ -4469,7 +5202,7 @@ export class LedgerStore {
                 COALESCE(collection_status, 'active') AS collection_status,
                 COALESCE(devices_json, '{}') AS devices_json
            FROM members
-          WHERE group_id = ? AND role != 'owner' AND status != 'archived'
+          WHERE group_id = ? AND role NOT IN ('owner', 'co_owner') AND status != 'archived'
           ORDER BY created_at ASC`,
         [gid]
       );
@@ -4494,11 +5227,7 @@ export class LedgerStore {
       });
     }
 
-    const rawPlanTier = String(settings?.plan_tier || "auto").toLowerCase();
-    const effectivePlanTier =
-      rawPlanTier === "pro" || rawPlanTier === "ultra"
-        ? rawPlanTier
-        : ownerTierFromPeers || (member.role === "owner" ? normalizeAccountTier(member.account_tier || "") : "");
+    const effectivePlanTier = await this.resolveEffectivePlanTier(settings, gid, peerMembers);
 
     const joinStage = member.role === "owner" ? "active" : normalizeJoinStage(member.join_stage || "active");
     const joinProbe = parseJsonObjectSafe(member.join_probe_json || "{}");
@@ -4540,8 +5269,8 @@ export class LedgerStore {
       needsRuleConfirm,
       balanceFen: Number(member.balance_fen || 0),
       lowBalanceFen: Number(member.low_balance_fen || 0),
-      isLowBalance: isPrepaid && member.role !== "owner" && Number(member.balance_fen || 0) <= Number(member.low_balance_fen || 0),
-      isDepleted: isPrepaid && member.role !== "owner" && Number(member.balance_fen || 0) <= 0,
+      isLowBalance: isPrepaid && !isOwnerLike && Number(member.balance_fen || 0) <= Number(member.low_balance_fen || 0),
+      isDepleted: isPrepaid && !isOwnerLike && Number(member.balance_fen || 0) <= 0,
       lastSeenAt: member.last_seen_at || null,
       accountLock: {
         isolationMode: settings.account_isolation_mode === "shared_owner_account" ? "shared_owner_account" : "per_member_lock",
@@ -4561,7 +5290,7 @@ export class LedgerStore {
       groupAlerts,
       ...(isOwnerSelfView ? { ownerAlerts: ownerAlerts || [] } : {}),
       peers,
-      ...(member.role === "owner" ? { inspectableMembers: inspectableMembers || [] } : {}),
+      ...(isOwnerLike ? { inspectableMembers: inspectableMembers || [] } : {}),
       pools: publicPools,
       usageRules,
       pricing: {
@@ -4613,8 +5342,8 @@ export class LedgerStore {
     if (!caller || caller.status !== "active") {
       throw new HttpError(401, "无效或已停用的成员凭证");
     }
-    if (caller.role !== "owner") {
-      throw new HttpError(403, "仅家庭组组长可切换预览组员视角");
+    if (!isOwnerLikeRole(caller.role)) {
+      throw new HttpError(403, "仅家庭组组长或组长小号可切换预览组员视角");
     }
 
     const targetId = String(targetMemberId || "").trim();
@@ -4676,7 +5405,7 @@ export class LedgerStore {
     const rawMembers = await this.db.all(
       `SELECT * FROM members
         WHERE group_id = ?
-        ORDER BY CASE WHEN status = 'archived' THEN 2 WHEN role = 'owner' THEN 0 ELSE 1 END, created_at ASC`,
+        ORDER BY CASE WHEN status = 'archived' THEN 3 WHEN role = 'owner' THEN 0 WHEN role = 'co_owner' THEN 1 ELSE 2 END, created_at ASC`,
       [gid]
     );
 
@@ -4772,6 +5501,20 @@ export class LedgerStore {
       }
     }
 
+    const ownerLikeActiveRows = rawMembers.filter((m) => m.status !== "archived" && isOwnerLikeRole(m.role));
+    let ownerFamilyGemPct = 0;
+    let ownerFamily3pPct = 0;
+    for (const om of ownerLikeActiveRows) {
+      const ow = allocMap.get(om.id);
+      if (ow) {
+        ownerFamilyGemPct += ow.geminiPct || 0;
+        ownerFamily3pPct += ow.thirdPartyPct || 0;
+      }
+    }
+    ownerFamilyGemPct = Math.round(ownerFamilyGemPct * 100) / 100;
+    ownerFamily3pPct = Math.round(ownerFamily3pPct * 100) / 100;
+    const hasCoOwners = ownerLikeActiveRows.length > 1;
+
     const members = rawMembers.map((m) => {
       const lastSeenMs = m.last_seen_at ? Date.parse(m.last_seen_at) : 0;
       const online = m.status === "active" && Boolean(lastSeenMs && nowMs - lastSeenMs <= offlineGraceMs);
@@ -4798,15 +5541,18 @@ export class LedgerStore {
       const r7 = reqMap.get(m.id) || { requests7d: 0, tokens7d: 0 };
       const h5 = recent5h.shareMap.get(m.id) || { geminiSharePct: 0, thirdPartySharePct: 0, requests5h: 0 };
       const acceptedVer = Math.max(1, Number(m.accepted_rule_version) || 1);
-      const capApplies = m.status === "active" && capPct > 0 && (m.role !== "owner" || applyCapOwner);
-      const capReached = capApplies && (week.geminiPct >= capPct || week.thirdPartyPct >= capPct);
+      const mIsOwnerLike = isOwnerLikeRole(m.role);
+      const capApplies = m.status === "active" && capPct > 0 && (!mIsOwnerLike || applyCapOwner);
+      const capCheckGem = mIsOwnerLike && hasCoOwners ? ownerFamilyGemPct : week.geminiPct;
+      const capCheck3p = mIsOwnerLike && hasCoOwners ? ownerFamily3pPct : week.thirdPartyPct;
+      const capReached = capApplies && (capCheckGem >= capPct || capCheck3p >= capPct);
       const capApproaching =
-        capApplies && !capReached && (week.geminiPct >= capPct * 0.85 || week.thirdPartyPct >= capPct * 0.85);
+        capApplies && !capReached && (capCheckGem >= capPct * 0.85 || capCheck3p >= capPct * 0.85);
       const mP3Reqs = p3ReqAdminMap.get(m.id) || 0;
       const poolViolated =
         restrict3pAdmin &&
         m.status === "active" &&
-        m.role !== "owner" &&
+        !mIsOwnerLike &&
         (p3AdminWindow.restrictedMidCycle ? mP3Reqs > 0 : week.thirdPartyPct > 0 || mP3Reqs > 0);
       const devices = formatDevicesList(m.devices_json || "{}", nowMs, offlineGraceMs);
       const onlineDeviceCount = devices.filter((d) => d.online).length;
@@ -4823,17 +5569,17 @@ export class LedgerStore {
         id: m.id,
         groupId: gid,
         name: m.name,
-        role: m.role,
+        role: normalizeMemberRole(m.role),
         memberToken: m.member_token,
         balanceFen: Number(m.balance_fen || 0),
         lowBalanceFen: Number(m.low_balance_fen || 0),
-        isLowBalance: m.status === "active" && m.role !== "owner" && Number(m.balance_fen || 0) <= Number(m.low_balance_fen || 0),
+        isLowBalance: m.status === "active" && !mIsOwnerLike && Number(m.balance_fen || 0) <= Number(m.low_balance_fen || 0),
         status: m.status,
         joinStage,
         joinedAtMs: Number(m.joined_at_ms || 0),
         joinProbe,
         acceptedRuleVersion: acceptedVer,
-        needsRuleConfirm: m.status === "active" && m.role !== "owner" && acceptedVer < currentRuleVersion,
+        needsRuleConfirm: m.status === "active" && !mIsOwnerLike && acceptedVer < currentRuleVersion,
         boundAccountHash: normalizeAccountHash(m.bound_account_hash || ""),
         boundAccountLockedByAdmin: Number(m.bound_account_locked_by_admin || 0) === 1,
         accountTier: normalizeAccountTier(m.account_tier || ""),
@@ -4857,10 +5603,7 @@ export class LedgerStore {
     });
 
     const ownerMember = members.find((m) => m.role === "owner" && m.status === "active") || members[0] || null;
-    const effectivePlanTier =
-      settings.plan_tier === "pro" || settings.plan_tier === "ultra"
-        ? settings.plan_tier
-        : ownerMember?.accountTier || "";
+    const effectivePlanTier = await this.resolveEffectivePlanTier(settings, gid, rawMembers);
 
     const recentAllocations = await this.db.all(
       `SELECT a.*, m.name AS member_name
@@ -4944,6 +5687,12 @@ export class LedgerStore {
         effectivePlanTier,
         ownerBoundAccountHash: ownerMember?.boundAccountHash || "",
         ownerAccountTier: ownerMember?.accountTier || "",
+        coOwnerCount: activeMembers.filter((m) => m.role === "co_owner").length,
+        ownerFamilyWeek: {
+          geminiPct: ownerFamilyGemPct,
+          thirdPartyPct: ownerFamily3pPct,
+          accountCount: ownerLikeActiveRows.length,
+        },
       },
       members,
       recentAllocations,
@@ -4981,8 +5730,8 @@ export class LedgerStore {
     if (!caller || caller.status !== "active") {
       throw new HttpError(401, "无效或已停用的成员凭证");
     }
-    if (caller.role !== "owner") {
-      throw new HttpError(403, "仅家庭组组长可标记告警为已读");
+    if (!isOwnerLikeRole(caller.role)) {
+      throw new HttpError(403, "仅家庭组组长或组长小号可标记告警为已读");
     }
     const cleanAlertId = String(alertId || "").trim();
     if (!cleanAlertId) {
@@ -5005,7 +5754,7 @@ export class LedgerStore {
             SELECT 1 FROM members m
              WHERE m.member_token = ?
                AND COALESCE(m.group_id, 'default') = alerts.group_id
-               AND m.role = 'owner'
+               AND m.role IN ('owner', 'co_owner')
                AND m.status = 'active'
           )`,
       [cleanAlertId, gid, token]
@@ -5013,11 +5762,11 @@ export class LedgerStore {
     const changed = Number(updRes?.changes ?? updRes?.meta?.changes ?? 1);
     if (changed === 0) {
       const stillOwner = await this.db.first(
-        "SELECT id FROM members WHERE member_token = ? AND role = 'owner' AND status = 'active'",
+        "SELECT id FROM members WHERE member_token = ? AND role IN ('owner', 'co_owner') AND status = 'active'",
         [token]
       );
       if (!stillOwner) {
-        throw new HttpError(403, "仅活跃家庭组组长可标记告警为已读");
+        throw new HttpError(403, "仅活跃家庭组组长或组长小号可标记告警为已读");
       }
     }
     return { ok: true, id: cleanAlertId, groupId: gid };

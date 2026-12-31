@@ -1,5 +1,5 @@
 /**
- * 内置 GitHub Releases 更新检查与显式一键安全更新服务 (v1.9.0 · 零第三方依赖 · 零外部子进程 · 跨平台)
+ * 内置 GitHub Releases 更新检查与显式一键安全更新服务 (v1.10.0 · 零第三方依赖 · 零外部子进程 · 跨平台)
  *
  * 隐私与安全边界：
  * 1. 仅向公开 GitHub 仓库（api.github.com、github.com、objects.githubusercontent.com、release-assets.githubusercontent.com）

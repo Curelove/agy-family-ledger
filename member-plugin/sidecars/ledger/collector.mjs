@@ -1,5 +1,5 @@
 /**
- * 成员端零隐私侵入数据采集器 (v1.9.0 · 联动分段计费 / 24h 余量回收 / 跨组低频告警感知 / 组长预览 / 全平台零依赖)
+ * 成员端零隐私侵入数据采集器 (v1.10.0 · 组长小号/代理组长 / 付费组 Free 降档防污染 / 联动分段计费 / 组长预览 / 全平台零依赖)
  *
  * 严格隐私与安全边界：
  * 1. 读取本机 Antigravity 会话日志 transcript.jsonl 时，仅读取顶层纯数字 Token 计数、模型名、步数索引与时间戳，
@@ -18,7 +18,7 @@ import http from "node:http";
 import tls from "node:tls";
 import crypto from "node:crypto";
 
-export const CLIENT_VERSION = "1.9.0";
+export const CLIENT_VERSION = "1.10.0";
 const MAX_PENDING_QUEUE = 1500;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_SCAN_BYTES_PER_POLL = 8 * 1024 * 1024;
@@ -36,8 +36,14 @@ export const COLLECTION_STATES = {
   PAUSED_ACCOUNT_MISMATCH: "PAUSED_ACCOUNT_MISMATCH",
   PAUSED_MANUAL: "PAUSED_MANUAL",
   PAUSED_IDENTITY_UNAVAILABLE: "PAUSED_IDENTITY_UNAVAILABLE",
+  PAUSED_TIER_DEGRADED: "PAUSED_TIER_DEGRADED",
   BLOCKED_BY_SERVER: "BLOCKED_BY_SERVER",
 };
+
+function isOwnerLikeRole(role = "") {
+  const r = String(role || "").trim().toLowerCase();
+  return r === "owner" || r === "co_owner";
+}
 
 function isLoopbackHost(hostname = "") {
   const h = String(hostname || "").toLowerCase();
@@ -434,7 +440,7 @@ export function parseInviteCode(raw = "") {
 }
 
 export function evaluateRuleMismatch(agreedRules, memberView) {
-  if (!memberView || !memberView.pricing || memberView.role === "owner") {
+  if (!memberView || !memberView.pricing || isOwnerLikeRole(memberView.role)) {
     return { mismatch: false };
   }
   const serverPricing = memberView.pricing;
@@ -619,7 +625,7 @@ export function classifyModelPool(modelName = "") {
   const s = String(modelName || "").trim().toLowerCase();
   if (!s) return "gemini";
   if (s.startsWith("model_placeholder_")) return "gemini";
-  if (/gemini|gemma|(?:^|[^a-z0-9])(neon|carbon|hydrogen|argon|flash|orchestrator)(?:$|[^a-z0-9])/.test(s)) {
+  if (/gemini|gemma|(?:^|[^a-z0-9])(neon|carbon|helium|hydrogen|argon|flash|orchestrator)(?:$|[^a-z0-9])/.test(s)) {
     return "gemini";
   }
   if (isExplicit3pModel(s)) {
@@ -660,7 +666,7 @@ export function extractNumericUsageFromLine(line = "", convId = "", { lineOffset
   if (!obj || typeof obj !== "object" || obj.type !== "PLANNER_RESPONSE") return null;
 
   const status = String(obj.status || "").toUpperCase();
-  if (status !== "DONE" && status !== "CANCELLED" && status !== "ERROR") return null;
+  if (status !== "DONE" && status !== "CANCELLED" && status !== "CANCELED" && status !== "ERROR") return null;
 
   const meta = obj.usage && typeof obj.usage === "object" ? obj.usage : obj;
   const numVal = (k) => {
@@ -1108,12 +1114,19 @@ function extractAccountTierFromUserStatus(us = {}) {
   const tierStr = `${tierObj.id || ""} ${tierObj.name || ""} ${typeof us?.userTier === "string" ? us.userTier : ""}`.toLowerCase();
   if (tierStr.includes("ultra")) return "ultra";
   if (tierStr.includes("pro")) return "pro";
-  if (tierStr.includes("free") || tierStr.includes("individual") || tierStr.includes("standard")) return "free";
+  if (
+    tierStr.includes("free") ||
+    tierStr.includes("individual") ||
+    tierStr.includes("standard") ||
+    /(?:^|[^a-z0-9])(plus|starter)(?:$|[^a-z0-9])/.test(tierStr)
+  ) {
+    return "free";
+  }
 
   const planStr = `${us?.planStatus?.planInfo?.planName || ""} ${us?.planStatus?.planInfo?.teamsTier || ""}`.toLowerCase();
   if (planStr.includes("ultra")) return "ultra";
   if (planStr.includes("pro")) return "pro";
-  if (planStr.includes("free")) return "free";
+  if (planStr.includes("free") || /(?:^|[^a-z0-9])(plus|starter)(?:$|[^a-z0-9])/.test(planStr)) return "free";
   return "";
 }
 
@@ -1495,6 +1508,7 @@ function stateToClientStatus(collectionState) {
   if (collectionState === COLLECTION_STATES.PAUSED_ACCOUNT_MISMATCH) return "paused_account_mismatch";
   if (collectionState === COLLECTION_STATES.PAUSED_MANUAL) return "paused_manual";
   if (collectionState === COLLECTION_STATES.PAUSED_IDENTITY_UNAVAILABLE) return "paused_identity_unavailable";
+  if (collectionState === COLLECTION_STATES.PAUSED_TIER_DEGRADED) return "paused_tier_degraded";
   return "active";
 }
 
@@ -1592,6 +1606,8 @@ export class MemberLedgerCollector {
     this._modelAliasMap = Object.create(null);
     // 组长视角会话级预览态（仅内存驻留，绝不落盘，重启自动回到组长本人视角）
     this._ownerInspectByProfile = new Map();
+    // 本机多家庭组账号指纹冲突态（仅内存驻留，命中冲突时 Fail-Closed 禁采）
+    this._localAccountConflict = null;
     this._currentIdentity = {
       ok: false,
       loggedIn: false,
@@ -1915,25 +1931,71 @@ export class MemberLedgerCollector {
     };
   }
 
+  _buildConfigSignature(cfg) {
+    const profiles = Array.isArray(cfg?.profiles) ? cfg.profiles : [];
+    const pSig = profiles
+      .map((p) =>
+        [
+          p.profileId,
+          p.serverUrl,
+          p.label || "",
+          p.targetAccountHash || "",
+          p.boundAccountHash || "",
+          p.joinStageHint || "",
+          p.manualPaused ? "1" : "0",
+        ].join("|")
+      )
+      .sort()
+      .join(";");
+    return `${cfg?.followActiveAccount !== false ? "1" : "0"}::${cfg?.selectedViewProfileId || ""}::${pSig}`;
+  }
+
   maybeReloadConfig() {
     try {
       if (!fs.existsSync(this.configPath)) return false;
       const mtime = fs.statSync(this.configPath).mtimeMs;
       if (mtime && mtime !== this._configMtimeMs) {
-        const prevSig = (this.config?.profiles || []).map((p) => p.profileId).sort().join(",");
+        const prevSig = this._buildConfigSignature(this.config);
+        const prevById = new Map((this.config?.profiles || []).map((p) => [p.profileId, p]));
         this.config = this.loadConfig();
-        const nextSig = (this.config?.profiles || []).map((p) => p.profileId).sort().join(",");
+        const nextSig = this._buildConfigSignature(this.config);
         if (prevSig !== nextSig) {
           const validIds = new Set(this.config.profiles.map((p) => p.profileId));
           this.state.pendingEvents = (this.state.pendingEvents || []).filter(
             (e) => !e._profileId || validIds.has(e._profileId)
           );
+          for (const pid of Object.keys(this.state.profileStates || {})) {
+            if (!validIds.has(pid)) {
+              delete this.state.profileStates[pid];
+              this._ownerInspectByProfile.delete(pid);
+            }
+          }
+          for (const p of this.config.profiles) {
+            const oldP = prevById.get(p.profileId);
+            const ps = this._ensureProfileState(p.profileId);
+            const lockChanged =
+              !oldP ||
+              oldP.targetAccountHash !== p.targetAccountHash ||
+              oldP.boundAccountHash !== p.boundAccountHash ||
+              oldP.serverUrl !== p.serverUrl;
+            if (lockChanged) {
+              ps.accountBlocked = null;
+              ps.serverAccountConflict = null;
+            }
+            if (oldP && oldP.manualPaused && !p.manualPaused && ps.collectionState === COLLECTION_STATES.PAUSED_MANUAL) {
+              ps.collectionState = COLLECTION_STATES.PAUSED_ACCOUNT_MISMATCH;
+            } else if (p.manualPaused) {
+              ps.collectionState = COLLECTION_STATES.PAUSED_MANUAL;
+            }
+          }
           if (this._activeCollectProfileId && !validIds.has(this._activeCollectProfileId)) {
             this._activeCollectProfileId = "";
             this._purgeLocalQueueAndAnchor(COLLECTION_STATES.UNBOUND);
           }
+          this._localAccountConflict = null;
           this._syncTopLevelStateMirror();
           this.saveState();
+          return true;
         }
         return true;
       }
@@ -2117,8 +2179,13 @@ export class MemberLedgerCollector {
     this.saveState();
 
     const vp = this._getViewedProfile();
-    if (vp && vp.profileId !== this._activeCollectProfileId) {
-      await this.fetchProfileReadonly(vp.profileId);
+    if (vp && !this._activeCollectProfileId && !this._getEffectiveTargetAccountHash(vp) && !vp.manualPaused) {
+      // 切入尚未锁号的空白档案且当前无活跃采集器时，立即触发一次守卫检查以完成识别
+      await this.tickAccountGuard().catch(() => {});
+    }
+    const vpAfter = this._getViewedProfile();
+    if (vpAfter && vpAfter.profileId !== this._activeCollectProfileId) {
+      await this.fetchProfileReadonly(vpAfter.profileId);
     }
     return { ok: true, state: this.getPublicState() };
   }
@@ -2329,21 +2396,40 @@ export class MemberLedgerCollector {
     return this.config;
   }
 
-  setManualPaused(paused) {
+  setManualPaused(paused, profileId = "") {
+    this.maybeReloadConfig();
     const nextPaused = Boolean(paused);
     const nowMs = this.nowFn();
-    const target = this._getActiveCollectProfile() || this._getViewedProfile();
+    const target =
+      (profileId ? this._getProfileById(profileId) : null) ||
+      this._getViewedProfile() ||
+      this._getActiveCollectProfile();
     if (target) {
       target.manualPaused = nextPaused;
       const ps = this._ensureProfileState(target.profileId);
-      ps.collectionState = COLLECTION_STATES.PAUSED_MANUAL;
-      if (nextPaused && target.profileId === this._activeCollectProfileId) {
-        ps.needsTransitionHeartbeat = true;
+      const isTargetActive =
+        target.profileId === this._activeCollectProfileId || this.config.profiles.length === 1;
+      if (nextPaused) {
+        ps.collectionState = COLLECTION_STATES.PAUSED_MANUAL;
+        if (target.profileId === this._activeCollectProfileId) {
+          ps.needsTransitionHeartbeat = true;
+        }
+      } else {
+        // 恢复时先清除 PAUSED_MANUAL，具体采集态由随后的 tickAccountGuard 实时校验确认
+        if (target.profileId === this._activeCollectProfileId) {
+          ps.collectionState = this._isProfilePendingJoin(target)
+            ? COLLECTION_STATES.PENDING_JOIN
+            : COLLECTION_STATES.ACTIVE_MATCH;
+        } else {
+          ps.collectionState = COLLECTION_STATES.PAUSED_ACCOUNT_MISMATCH;
+        }
+      }
+      if (isTargetActive) {
+        fastForwardTranscriptOffsets(this.state, this._resolveRoots(), { nowMs, env: this.env });
+        this.state.collectionCursorMs = nowMs;
       }
     }
     this._persistConfig();
-    fastForwardTranscriptOffsets(this.state, this._resolveRoots(), { nowMs, env: this.env });
-    this.state.collectionCursorMs = nowMs;
     if (!this._isConfigured()) {
       this.state.collectionState = COLLECTION_STATES.UNBOUND;
     }
@@ -2352,12 +2438,18 @@ export class MemberLedgerCollector {
     return this.getPublicState();
   }
 
-  async rebindToCurrentAccount() {
+  async rebindToCurrentAccount({ confirmOwnerRebind = false } = {}) {
     this.maybeReloadConfig();
     const vp = this._getViewedProfile();
     if (!vp) throw new Error("尚未连接看板");
     if (this._isAccountLockedByPolicy(vp)) {
       throw new Error("当前家庭组账号归属由组长后台锁定，无法自行换绑");
+    }
+    const existingPs = this._ensureProfileState(vp.profileId);
+    if (isOwnerLikeRole(existingPs.lastMemberView?.role) && !confirmOwnerRebind) {
+      throw new Error(
+        "组长覆盖旧家庭组的归属账号属于高危操作：如果你已切换到另一个家庭组的 Google 账号，请直接添加或同步新家庭组，不要改绑旧组。"
+      );
     }
     const ls = await this._queryLocalUserStatus();
     if (!ls.ok || !ls.loggedIn || !ls.accountHash) {
@@ -2379,6 +2471,8 @@ export class MemberLedgerCollector {
     this._persistConfig();
 
     const ps = this._ensureProfileState(vp.profileId);
+    ps.serverAccountConflict = null;
+    this._localAccountConflict = null;
     this.state.pendingEvents = (this.state.pendingEvents || []).filter((e) => e._profileId !== vp.profileId);
     ps.lastLocalSnapshots = [];
     this.state.collectionCursorMs = nowMs;
@@ -2440,23 +2534,32 @@ export class MemberLedgerCollector {
   }
 
   /**
-   * 跨档案匹配与防空锁抢绑判定器（v1.7.0 核心铁律）：
-   * 1. 先在全部档案中精确查找已锁定/已绑定指纹 === ls.accountHash 的档案 -> 若命中，绝不触碰任何其他未锁号档案；
+   * 跨档案匹配与防空锁抢绑判定器（v1.9.0 Fail-Closed 加固）：
+   * 1. 先在全部档案中收集所有已锁定/已绑定指纹 === ls.accountHash 的档案：
+   *    - 命中唯一档案 -> 立即激活，绝不触碰任何其他未锁号档案；
+   *    - 命中 >= 2 个档案 -> 账号指纹跨组冲突，触发 Fail-Closed（绝不静默选第一个，也不降级到未锁号档案）；
    * 2. 若无任何档案拥有该指纹，仅允许在「当前查看的那个未锁号档案」上执行首次自动锁号（多未锁号档案绝不乱绑）。
    */
   _resolveMatchedProfile(ls) {
     const list = Array.isArray(this.config?.profiles) ? this.config.profiles : [];
-    if (list.length === 0) return { profile: null, matchedByLock: false };
+    if (list.length === 0) return { profile: null, matchedByLock: false, conflictProfiles: [] };
     if (!ls?.ok || !ls.loggedIn || !ls.accountHash) {
-      return { profile: null, matchedByLock: false };
+      return { profile: null, matchedByLock: false, conflictProfiles: [] };
     }
 
-    // Pass 1：精确匹配已锁/已绑档案（绝对优先，杜绝把 HashA 抢绑到其他未锁号档案）
+    // Pass 1：精确收集全部匹配已锁/已绑指纹的档案
+    const matches = [];
     for (const p of list) {
       const target = this._getEffectiveTargetAccountHash(p);
       if (target && target === ls.accountHash) {
-        return { profile: p, matchedByLock: true };
+        matches.push(p);
       }
+    }
+    if (matches.length === 1) {
+      return { profile: matches[0], matchedByLock: true, conflictProfiles: [] };
+    }
+    if (matches.length > 1) {
+      return { profile: null, matchedByLock: false, conflictProfiles: matches };
     }
 
     // Pass 2：无任何档案拥有当前 accountHash -> 仅允许当前查看的未锁号档案首次自动锁号
@@ -2465,10 +2568,38 @@ export class MemberLedgerCollector {
       vp.boundAccountHash = ls.accountHash;
       vp.boundAccountMasked = ls.accountMasked;
       this._persistConfig();
-      return { profile: vp, matchedByLock: false, newlyBound: true };
+      return { profile: vp, matchedByLock: false, newlyBound: true, conflictProfiles: [] };
     }
 
-    return { profile: null, matchedByLock: false };
+    return { profile: null, matchedByLock: false, conflictProfiles: [] };
+  }
+
+  _findProfileConfigHashConflict(targetProfile = null) {
+    const list = Array.isArray(this.config?.profiles) ? this.config.profiles : [];
+    if (list.length < 2) return null;
+    const byHash = new Map();
+    for (const p of list) {
+      const h = this._getEffectiveTargetAccountHash(p);
+      if (!h) continue;
+      const arr = byHash.get(h) || [];
+      arr.push(p);
+      byHash.set(h, arr);
+    }
+    for (const [hash, arr] of byHash.entries()) {
+      if (arr.length > 1 && (!targetProfile || arr.some((p) => p.profileId === targetProfile.profileId))) {
+        const names = arr.map((p) => `「${p.label || p.memberName || "家庭组"}」`).join("与");
+        return {
+          kind: "local_duplicate_hash",
+          accountHash: hash,
+          profiles: arr.map((p) => ({
+            profileId: p.profileId,
+            label: p.label || p.memberName || "家庭组",
+          })),
+          message: `本机配置中 ${names} 绑定了同一个账号指纹（#${hash.slice(0, 8)}…），为防止跨组混账已自动暂停采集。请先在管理台修正对应组的组长账号锁并重新同步。`,
+        };
+      }
+    }
+    return null;
   }
 
   async tickAccountGuard() {
@@ -2485,7 +2616,7 @@ export class MemberLedgerCollector {
     if (!this.leaseCheckFn()) {
       return { ok: false, reason: "lease_lost", state: this.state.collectionState, identityVerified: false };
     }
-    this.maybeReloadConfig();
+    const configReloaded = this.maybeReloadConfig();
     const nowMs = this.nowFn();
     const roots = this._resolveRoots();
     const prevWatchdogAtMs = Number(this.state.lastWatchdogAtMs || 0);
@@ -2566,15 +2697,29 @@ export class MemberLedgerCollector {
       this._lastObservedAccountHash = curHash;
     }
 
-    // 3. 确定本轮唯一活跃采集档案（多档案防抢绑）
+    // 3. 确定本轮唯一活跃采集档案（多档案防抢绑 + 冲突 Fail-Closed）
     let activeProfile = null;
     let identityVerified = false;
     let transientHold = false;
+    this._localAccountConflict = null;
 
     if (ls.ok) {
       if (ls.loggedIn && ls.accountHash) {
         const res = this._resolveMatchedProfile(ls);
-        if (res.profile) {
+        if (Array.isArray(res.conflictProfiles) && res.conflictProfiles.length > 1) {
+          const names = res.conflictProfiles.map((p) => `「${p.label || p.memberName || "家庭组"}」`).join("与");
+          this._localAccountConflict = {
+            kind: "local_duplicate_hash",
+            accountHash: ls.accountHash,
+            profiles: res.conflictProfiles.map((p) => ({
+              profileId: p.profileId,
+              label: p.label || p.memberName || "家庭组",
+            })),
+            message: `当前登录账号同时绑定了 ${names}（指纹 #${ls.accountHash.slice(0, 8)}…），为防跨组混账已自动停止采集。请先在管理台修正对应组的账号锁并同步到本机。`,
+          };
+          activeProfile = null;
+          identityVerified = false;
+        } else if (res.profile) {
           activeProfile = res.profile;
           identityVerified = true;
           // 补齐本地脱敏邮箱显示串（仅在匹配成功时写入）
@@ -2609,6 +2754,8 @@ export class MemberLedgerCollector {
             accountHash: "",
             accountTier: "",
             selfHealTriggered,
+            configReloaded,
+            activeProfileChanged: false,
           };
         }
         activeProfile = null;
@@ -2621,6 +2768,7 @@ export class MemberLedgerCollector {
 
     // 4. 若原活跃档案离开激活态（如切到其他账号或切换至另一家庭组）-> 标记一次切离状态上报并锚定 EOF
     const nextActiveId = activeProfile ? activeProfile.profileId : "";
+    const activeProfileChanged = Boolean(prevActiveId !== nextActiveId);
     if (prevActiveId && prevActiveId !== nextActiveId) {
       const prevPs = this._ensureProfileState(prevActiveId);
       if (prevPs.collectionState === COLLECTION_STATES.ACTIVE_MATCH) {
@@ -2633,11 +2781,11 @@ export class MemberLedgerCollector {
 
     this._activeCollectProfileId = nextActiveId;
 
-    // 5. 自动聚焦当前登录号所属家庭组（仅在登录账号真实变化、首次识别或当前未选中任何档案时触发）
+    // 5. 自动聚焦当前登录号所属家庭组（账号切换、外部热加载新匹配档案生效、首次识别或当前未选中时触发；不影响正常旁观）
     if (
       activeProfile &&
       this.config.followActiveAccount !== false &&
-      (accountChanged || !prevObservedHash || !this.config.selectedViewProfileId)
+      (accountChanged || activeProfileChanged || !prevObservedHash || !this.config.selectedViewProfileId)
     ) {
       if (this.config.selectedViewProfileId !== activeProfile.profileId) {
         this.config.selectedViewProfileId = activeProfile.profileId;
@@ -2678,6 +2826,9 @@ export class MemberLedgerCollector {
         accountHash: curHash,
         accountTier: curTier,
         selfHealTriggered,
+        configReloaded,
+        activeProfileChanged,
+        accountConflict: this._localAccountConflict,
       };
     }
 
@@ -2699,6 +2850,8 @@ export class MemberLedgerCollector {
         accountHash: curHash,
         accountTier: curTier,
         selfHealTriggered,
+        configReloaded,
+        activeProfileChanged,
       };
     }
 
@@ -2715,6 +2868,8 @@ export class MemberLedgerCollector {
         accountHash: curHash,
         accountTier: curTier,
         selfHealTriggered,
+        configReloaded,
+        activeProfileChanged,
       };
     }
 
@@ -2795,6 +2950,46 @@ export class MemberLedgerCollector {
           accountTier: curTier || jp.latestTier || "",
         },
         selfHealTriggered,
+        configReloaded,
+        activeProfileChanged,
+      };
+    }
+
+    // 7.5 付费组 Free 降档防污染守卫（疑似送中或订阅失效）：
+    // 若本家庭组为已知 Pro/Ultra 付费组，而当前登录账号档位降为 free，立即暂停采集并阻断个人 Free 池污染全组水位
+    const knownGroupPlanTier = String(
+      activePs.lastMemberView?.pricing?.effectivePlanTier ||
+        activePs.lastMemberView?.pricing?.planTier ||
+        ""
+    ).toLowerCase();
+    const isPaidGroupDegradedToFree = Boolean(
+      identityVerified &&
+        curTier === "free" &&
+        (knownGroupPlanTier === "pro" || knownGroupPlanTier === "ultra")
+    );
+    if (isPaidGroupDegradedToFree) {
+      if (prevState === COLLECTION_STATES.ACTIVE_MATCH) {
+        activePs.needsTransitionHeartbeat = true;
+      }
+      activePs.collectionState = COLLECTION_STATES.PAUSED_TIER_DEGRADED;
+      this.state.pendingEvents = (this.state.pendingEvents || []).filter(
+        (e) => e._profileId && e._profileId !== activeProfile.profileId
+      );
+      this.state.lastWatchdogAtMs = nowMs;
+      fastForwardTranscriptOffsets(this.state, roots, { nowMs, env: this.env });
+      this._syncTopLevelStateMirror();
+      this.saveState();
+      return {
+        ok: true,
+        state: COLLECTION_STATES.PAUSED_TIER_DEGRADED,
+        activeProfileId: activeProfile.profileId,
+        expectedPlanTier: knownGroupPlanTier,
+        identityVerified,
+        accountHash: curHash,
+        accountTier: curTier,
+        selfHealTriggered,
+        configReloaded,
+        activeProfileChanged,
       };
     }
 
@@ -2852,6 +3047,8 @@ export class MemberLedgerCollector {
       accountTier: curTier,
       joinProbe: null,
       selfHealTriggered,
+      configReloaded,
+      activeProfileChanged,
     };
   }
 
@@ -2890,7 +3087,7 @@ export class MemberLedgerCollector {
         this._syncProfileMetaFromServer(profile, data.member);
       }
       const inspectEntry = this._ownerInspectByProfile.get(profile.profileId);
-      if (inspectEntry && inspectEntry.targetMemberId && data.member?.role === "owner") {
+      if (inspectEntry && inspectEntry.targetMemberId && isOwnerLikeRole(data.member?.role)) {
         await this._fetchOwnerInspect(profile, inspectEntry.targetMemberId).catch(() => {});
       }
       this._syncTopLevelStateMirror();
@@ -2954,8 +3151,8 @@ export class MemberLedgerCollector {
       return { ok: true, state: this.getPublicState() };
     }
     const ps = this._ensureProfileState(profile.profileId);
-    if (ps.lastMemberView && ps.lastMemberView.role !== "owner") {
-      throw new Error("仅家庭组组长可切换预览组员视角");
+    if (ps.lastMemberView && !isOwnerLikeRole(ps.lastMemberView.role)) {
+      throw new Error("仅家庭组组长或组长小号可切换预览组员视角");
     }
     const res = await this._fetchOwnerInspect(profile, cleanTarget);
     if (!res.ok) {
@@ -2976,8 +3173,8 @@ export class MemberLedgerCollector {
     if (inspectEntry && inspectEntry.targetMemberId && inspectEntry.member) {
       throw new Error("组长预览组员视角期间不可标记告警已读，请先切回组长本人视角");
     }
-    if (ps.lastMemberView && ps.lastMemberView.role !== "owner") {
-      throw new Error("仅家庭组组长可标记组长告警已读");
+    if (ps.lastMemberView && !isOwnerLikeRole(ps.lastMemberView.role)) {
+      throw new Error("仅家庭组组长或组长小号可标记组长告警已读");
     }
     const cleanAlertId = String(alertId || "").trim();
     if (!cleanAlertId) {
@@ -3061,11 +3258,15 @@ export class MemberLedgerCollector {
     if (!profile || !member) return;
     let changed = false;
     const serverFamilyName = String(member.pricing?.familyName || "").trim();
-    if (serverFamilyName && profile.label !== serverFamilyName) {
-      profile.label = serverFamilyName;
+    const serverMemberName = String(member.name || "").trim();
+    const expectedLabel =
+      member.role === "co_owner" && serverFamilyName
+        ? `${serverFamilyName} · ${serverMemberName || "组长小号"}`.slice(0, 60)
+        : serverFamilyName;
+    if (expectedLabel && profile.label !== expectedLabel) {
+      profile.label = expectedLabel;
       changed = true;
     }
-    const serverMemberName = String(member.name || "").trim();
     if (serverMemberName && profile.memberName !== serverMemberName) {
       profile.memberName = serverMemberName;
       changed = true;
@@ -3080,20 +3281,42 @@ export class MemberLedgerCollector {
 
     const accountLock = member.accountLock;
     if (accountLock && typeof accountLock === "object") {
+      const hasSrvBoundField = Object.prototype.hasOwnProperty.call(accountLock, "boundAccountHash");
+      const srvBound = normalizeAccountHash(accountLock.boundAccountHash || "");
+      const srvShared = normalizeAccountHash(accountLock.sharedAccountHash || "");
+      const isShared = accountLock.isolationMode === "shared_owner_account" && Boolean(srvShared);
+
       let nextTarget = "";
-      if (accountLock.isolationMode === "shared_owner_account" && normalizeAccountHash(accountLock.sharedAccountHash)) {
-        nextTarget = normalizeAccountHash(accountLock.sharedAccountHash);
-      } else if (accountLock.lockedByAdmin && normalizeAccountHash(accountLock.boundAccountHash)) {
-        nextTarget = normalizeAccountHash(accountLock.boundAccountHash);
+      if (isShared) {
+        nextTarget = srvShared;
+      } else if (accountLock.lockedByAdmin && srvBound) {
+        nextTarget = srvBound;
       }
       const curTarget = normalizeAccountHash(profile.targetAccountHash || "");
       if (nextTarget !== curTarget) {
         profile.targetAccountHash = nextTarget;
-        if (nextTarget && profile.boundAccountHash && profile.boundAccountHash !== nextTarget) {
+        changed = true;
+      }
+
+      if (isShared) {
+        if (profile.boundAccountHash && profile.boundAccountHash !== srvShared) {
           profile.boundAccountHash = "";
           profile.boundAccountMasked = "";
+          changed = true;
         }
-        changed = true;
+      } else if (hasSrvBoundField) {
+        if (!srvBound) {
+          // 服务端明确清除账号锁时，同步清空本机旧指纹与旧脱敏邮箱，防止旧锁在下次守卫复活
+          if (profile.boundAccountHash || profile.boundAccountMasked) {
+            profile.boundAccountHash = "";
+            profile.boundAccountMasked = "";
+            changed = true;
+          }
+        } else if (profile.boundAccountHash && profile.boundAccountHash !== srvBound) {
+          profile.boundAccountHash = srvBound;
+          profile.boundAccountMasked = "";
+          changed = true;
+        }
       }
     }
 
@@ -3116,7 +3339,7 @@ export class MemberLedgerCollector {
       (e) => !e._profileId || e._profileId === viewedProfileId
     );
 
-    const canInspect = Boolean(vp && ownMv && ownMv.role === "owner");
+    const canInspect = Boolean(vp && ownMv && isOwnerLikeRole(ownMv.role));
     const inspectableMembers = canInspect && Array.isArray(ownMv.inspectableMembers) ? ownMv.inspectableMembers : [];
     const inspectEntry = canInspect && vp ? this._ownerInspectByProfile.get(vp.profileId) || null : null;
     const inspectActive = Boolean(canInspect && inspectEntry && inspectEntry.targetMemberId && inspectEntry.member);
@@ -3141,6 +3364,12 @@ export class MemberLedgerCollector {
       !ownLockedByAdmin &&
       Boolean(this._currentIdentity?.ok && this._currentIdentity?.loggedIn && this._currentIdentity?.accountHash);
 
+    const activeAccountConflict =
+      this._localAccountConflict ||
+      vpState.serverAccountConflict ||
+      this._findProfileConfigHashConflict(vp) ||
+      null;
+
     let mv = ownMv;
     let ruleMismatch = evaluateRuleMismatch(vp?.agreedRules || null, ownMv);
     let accountBlocked = vpState.accountBlocked || null;
@@ -3160,11 +3389,13 @@ export class MemberLedgerCollector {
       currentAccountHash: this._currentIdentity?.accountHash || "",
       currentAccountMasked: this._currentIdentity?.accountMasked || "",
       currentAccountTier: this._currentIdentity?.accountTier || "",
+      expectedPlanTier: String(ownMv?.pricing?.effectivePlanTier || ownMv?.pricing?.planTier || ""),
       targetAccountHash: ownTargetHash,
       boundAccountMasked: vp?.boundAccountMasked || "",
       manualPaused: Boolean(vp?.manualPaused),
       joinStage: ownMv?.joinStage || vp?.joinStageHint || "active",
       joinProbe: ownMv?.joinProbe || vpState.joinProbe || null,
+      accountConflict: activeAccountConflict,
       lsConnectionIssue: this.state.lsConnectionIssue || null,
       deviceId: this.state.deviceId || "",
     };
@@ -3201,6 +3432,8 @@ export class MemberLedgerCollector {
         mappedColState = COLLECTION_STATES.PAUSED_MANUAL;
       } else if (imColStatus === "paused_identity_unavailable") {
         mappedColState = COLLECTION_STATES.PAUSED_IDENTITY_UNAVAILABLE;
+      } else if (imColStatus === "paused_tier_degraded") {
+        mappedColState = COLLECTION_STATES.PAUSED_TIER_DEGRADED;
       }
 
       const imBoundHash = normalizeAccountHash(imLock.boundAccountHash || "");
@@ -3220,6 +3453,7 @@ export class MemberLedgerCollector {
         currentAccountHash: imBoundHash,
         currentAccountMasked: maskedFingerprintLabel,
         currentAccountTier: String(imLock.accountTier || ""),
+        expectedPlanTier: String(im.pricing?.effectivePlanTier || im.pricing?.planTier || ""),
         targetAccountHash: imTargetHash,
         boundAccountMasked: maskedFingerprintLabel,
         manualPaused: mappedColState === COLLECTION_STATES.PAUSED_MANUAL,
@@ -3251,13 +3485,19 @@ export class MemberLedgerCollector {
       }
     }
 
+    const viewedGroupKey = vp && ownMv?.groupId ? `${vp.serverUrl}|${ownMv.groupId}` : "";
+    const seenOtherGroupKeys = new Set();
+    if (viewedGroupKey) seenOtherGroupKeys.add(viewedGroupKey);
+
     const otherGroupAlerts = [];
     const profileSummaries = this.config.profiles.map((p) => {
       const ps = this._ensureProfileState(p.profileId);
       const pmv = ps.lastMemberView || null;
       const label = p.label || pmv?.pricing?.familyName || p.memberName || "家庭组";
+      const pInspect = this._ownerInspectByProfile.get(p.profileId);
+      const pInspectActive = Boolean(pInspect && pInspect.targetMemberId && pInspect.member);
       const ownerAlertsList =
-        pmv?.role === "owner" && !ownerInspect.active && Array.isArray(pmv?.ownerAlerts)
+        isOwnerLikeRole(pmv?.role) && !pInspectActive && Array.isArray(pmv?.ownerAlerts)
           ? pmv.ownerAlerts
           : [];
       const groupAlertsList = Array.isArray(pmv?.groupAlerts) ? pmv.groupAlerts : [];
@@ -3270,7 +3510,13 @@ export class MemberLedgerCollector {
         seenIds.add(aid);
         combinedAlerts.push(a);
       }
-      if (p.profileId !== viewedProfileId && combinedAlerts.length > 0) {
+      const pGroupKey = pmv?.groupId ? `${p.serverUrl}|${pmv.groupId}` : "";
+      if (
+        p.profileId !== viewedProfileId &&
+        combinedAlerts.length > 0 &&
+        (!pGroupKey || !seenOtherGroupKeys.has(pGroupKey))
+      ) {
+        if (pGroupKey) seenOtherGroupKeys.add(pGroupKey);
         const hasReclaim = combinedAlerts.some((a) => a.kind === "owner_quota_reclaim");
         const topAlert =
           combinedAlerts.find((a) => a.kind === "owner_quota_reclaim") ||
@@ -3286,6 +3532,7 @@ export class MemberLedgerCollector {
       }
       return {
         profileId: p.profileId,
+        groupId: pmv?.groupId || "",
         label,
         memberName: p.memberName || pmv?.name || "",
         role: pmv?.role || "",
@@ -3344,7 +3591,7 @@ export class MemberLedgerCollector {
       accountBlocked,
       localSnapshots: vpState.lastLocalSnapshots || [],
       memberView:
-        mv && (ownerInspect.active || mv.role !== "owner") && "ownerAlerts" in mv
+        mv && (ownerInspect.active || !isOwnerLikeRole(mv.role)) && "ownerAlerts" in mv
           ? { ...mv, ownerAlerts: undefined }
           : mv,
       clientVersion: CLIENT_VERSION,
@@ -3507,7 +3754,7 @@ export class MemberLedgerCollector {
       // 若组长当前正预览某组员视角，在组长本人心跳完成后顺手静默刷新一次被预览组员视图（零影响组长本机统计）
       const inspectEntry = this._ownerInspectByProfile.get(viewedProfile.profileId);
       const vps = this._ensureProfileState(viewedProfile.profileId);
-      if (inspectEntry && inspectEntry.targetMemberId && vps.lastMemberView?.role === "owner") {
+      if (inspectEntry && inspectEntry.targetMemberId && isOwnerLikeRole(vps.lastMemberView?.role)) {
         await this._fetchOwnerInspect(viewedProfile, inspectEntry.targetMemberId).catch(() => {});
       }
     }
@@ -3700,6 +3947,7 @@ export class MemberLedgerCollector {
             this.saveState();
           }
           lastData = data;
+          if (data.accountMismatch || data.accountConflict || data.tierDegraded) break;
           if (getEligibleLive().length === 0) break;
         }
       }
@@ -3709,6 +3957,7 @@ export class MemberLedgerCollector {
       const syncedAtIso = new Date(nowMs).toISOString();
       ps.lastSyncAt = syncedAtIso;
       ps.lastBgPollMs = nowMs;
+      ps.needsTransitionHeartbeat = false;
       if (sentEventsThisRun.length > 0) {
         ps.lastSyncedBatch = {
           count: sentEventsThisRun.length,
@@ -3718,6 +3967,7 @@ export class MemberLedgerCollector {
       }
       ps.lastError = "";
       ps.accountBlocked = null;
+      ps.serverAccountConflict = data.accountConflict || null;
 
       if (data.member) {
         const wasPending = isPendingJoin || ps.lastMemberView?.joinStage === "pending_join";
@@ -3743,8 +3993,8 @@ export class MemberLedgerCollector {
           }
         }
 
-        // 首次规则快照与同版本绑定码自动确认对齐
-        if (!profile.agreedRules && data.member.pricing && data.member.role !== "owner") {
+        // 首次规则快照与同版本绑定码自动确认对齐（组长与组长小号均免规则确认阻断）
+        if (!profile.agreedRules && data.member.pricing && !isOwnerLikeRole(data.member.role)) {
           const p = data.member.pricing;
           profile.agreedRules = buildAgreedRulesFromServerPricing(p, {
             ruleVersion: Number(data.member.acceptedRuleVersion || p.ruleVersion || 1),
@@ -3753,7 +4003,7 @@ export class MemberLedgerCollector {
             usageRules: data.member.usageRules || null,
           });
           this._persistConfig();
-        } else if (profile.agreedRules && data.member.pricing && data.member.role !== "owner") {
+        } else if (profile.agreedRules && data.member.pricing && !isOwnerLikeRole(data.member.role)) {
           const p = data.member.pricing;
           const ar = profile.agreedRules;
           if (
@@ -3798,16 +4048,29 @@ export class MemberLedgerCollector {
         }
       }
 
-      // 若服务端刚下发了强制目标账号锁且与当前号不符，立即切入保护暂停态
+      // 若服务端拦截了付费组 Free 降档，立即转入 PAUSED_TIER_DEGRADED 并清空待传队列与快进 EOF
+      if (data.tierDegraded && !profile.manualPaused) {
+        ps.collectionState = COLLECTION_STATES.PAUSED_TIER_DEGRADED;
+        this.state.pendingEvents = (this.state.pendingEvents || []).filter(
+          (e) => e._profileId && e._profileId !== profile.profileId
+        );
+        fastForwardTranscriptOffsets(this.state, this._resolveRoots(), { nowMs, env: this.env });
+      }
+
+      // 若服务端拦截了跨组/同组账号冲突，或刚下发了强制目标账号锁且与当前号不符，立即切入保护暂停态
       const postTarget = this._getEffectiveTargetAccountHash(profile);
       if (
-        postTarget &&
-        this._currentIdentity?.ok &&
-        this._currentIdentity?.accountHash &&
-        this._currentIdentity.accountHash !== postTarget &&
+        (data.accountConflict ||
+          (postTarget &&
+            this._currentIdentity?.ok &&
+            this._currentIdentity?.accountHash &&
+            this._currentIdentity.accountHash !== postTarget)) &&
         !profile.manualPaused
       ) {
         ps.collectionState = COLLECTION_STATES.PAUSED_ACCOUNT_MISMATCH;
+        if (this._activeCollectProfileId === profile.profileId) {
+          this._activeCollectProfileId = "";
+        }
       }
 
       return { ok: true };

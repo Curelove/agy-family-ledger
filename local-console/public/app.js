@@ -13,6 +13,7 @@ let activeGroupId = (() => {
 })();
 const DEFAULT_RELEASES_URL = "https://github.com/Curelove/agy-family-ledger/releases";
 let currentGroups = [];
+let currentHostPluginHealth = null;
 let currentTemplates = [];
 let templatesLoadState = "loading"; // 'loading' | 'ok' | 'error'
 let templatesLoadError = "";
@@ -75,6 +76,7 @@ function fmtFenPerPct(fen) {
 function fmtAlertKindBadge(kind) {
   const k = String(kind || "").trim().toLowerCase();
   if (k === "owner_quota_reclaim") return { label: "末期余量回收", cls: "reclaim" };
+  if (k === "tier_degraded") return { label: "账号降档暂停", cls: "warn" };
   if (k === "member_cap_reached") return { label: "单人超上限参考", cls: "warn" };
   if (k === "pool_violation" || k === "rule_violation_3p") return { label: "3P 使用违规", cls: "danger" };
   if (k === "blackhole_critical") return { label: "严重未统计掉量", cls: "danger" };
@@ -93,7 +95,13 @@ function sanitizeGithubUpdateUrl(rawUrl, fallbackUrl = DEFAULT_RELEASES_URL) {
     if (u.protocol !== "https:") return fallbackUrl;
     if (u.username || u.password) return fallbackUrl;
     const host = u.hostname.toLowerCase();
-    if (host !== "github.com" && host !== "objects.githubusercontent.com") return fallbackUrl;
+    if (
+      host !== "github.com" &&
+      host !== "objects.githubusercontent.com" &&
+      host !== "release-assets.githubusercontent.com"
+    ) {
+      return fallbackUrl;
+    }
     return u.toString();
   } catch {
     return fallbackUrl;
@@ -131,6 +139,14 @@ function fmtQuotaSourceSummary(qs) {
   const state = String(qs?.state || "idle");
   const clock = fmtShortClock(qs?.lastCapturedAtMs);
   if (state === "owner_active") {
+    if (qs?.reporterRole === "co_owner") {
+      const who = String(qs?.reporterName || "").trim();
+      const label = who ? `组长小号 ${who} 实时同步` : "组长小号实时同步";
+      return {
+        dotCls: "source-dot owner",
+        text: clock ? `水位来源：${label}（${clock}）` : `水位来源：${label}`,
+      };
+    }
     return {
       dotCls: "source-dot owner",
       text: clock ? `水位来源：组长实时同步（${clock}）` : "水位来源：组长实时同步",
@@ -141,6 +157,25 @@ function fmtQuotaSourceSummary(qs) {
     return {
       dotCls: "source-dot failover",
       text: clock ? `水位来源：组员 ${who} 接管同步中（${clock}）` : `水位来源：组员 ${who} 接管同步中`,
+    };
+  }
+  if (state === "owner_paused") {
+    const pauseReason =
+      qs?.ownerCollectionStatus === "paused_tier_degraded"
+        ? "组长已降档为 Free（可能送中）"
+        : qs?.ownerCollectionStatus === "paused_manual"
+          ? "组长已手动暂停"
+          : qs?.ownerCollectionStatus === "paused_identity_unavailable"
+            ? "组长本地接口未连通"
+            : "组长已切号暂停";
+    const waitTarget =
+      qs?.ownerCollectionStatus === "paused_tier_degraded"
+        ? "等待组长小号或已验真成员接管"
+        : "等待已验真成员接管";
+    const suffix = clock ? ` · 上次水位 ${clock}` : "";
+    return {
+      dotCls: "source-dot",
+      text: `水位来源：${pauseReason} · ${waitTarget}${suffix}`,
     };
   }
   if (clock) {
@@ -228,6 +263,7 @@ function fmtCollectionStatusLabel(status) {
   if (status === "paused_account_mismatch") return "切号已暂停";
   if (status === "paused_manual") return "手动已暂停";
   if (status === "paused_identity_unavailable") return "本地接口未连通";
+  if (status === "paused_tier_degraded") return "账号降档暂停（Free 个人池已隔离）";
   return "活跃统计中";
 }
 
@@ -266,6 +302,21 @@ function fmtReset(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "重置时间待同步";
   return "下次重置：" + d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+function fmt5hPct(weeklySnap, h5Snap) {
+  if (weeklySnap && Number.isFinite(Number(weeklySnap.remainingPct)) && Number(weeklySnap.remainingPct) <= 0.001) {
+    return "周限已满";
+  }
+  if (!h5Snap || h5Snap.remainingPct === null || h5Snap.remainingPct === undefined) return "--";
+  const nowMs = Date.now();
+  const h5ResetMs = h5Snap.resetAt ? Date.parse(h5Snap.resetAt) : NaN;
+  const wCapMs = Number(weeklySnap?.capturedAtMs || 0);
+  const h5CapMs = Number(h5Snap.capturedAtMs || 0);
+  if (Number.isFinite(h5ResetMs) && h5ResetMs < nowMs - 5 * 60_000 && wCapMs > h5CapMs + 5 * 60_000) {
+    return "待刷新";
+  }
+  return pct(h5Snap.remainingPct);
 }
 
 async function api(url, opts = {}) {
@@ -368,22 +419,24 @@ function renderMemberList(members) {
   el.innerHTML = members
     .map((m) => {
       const isOpen = expandedMemberIds.has(m.id);
-      const isOwner = m.role === "owner";
+      const isPrimaryOwner = m.role === "owner";
+      const isCoOwner = m.role === "co_owner";
+      const isOwnerLike = isPrimaryOwner || isCoOwner;
       const isPaused = m.status === "paused";
       const isArchived = m.status === "archived";
-      const isPendingJoin = !isOwner && !isArchived && m.joinStage === "pending_join";
+      const isPendingJoin = !isPrimaryOwner && !isArchived && m.joinStage === "pending_join";
       const gPct = (m.week?.geminiPct || 0).toFixed(1);
       const pPct = (m.week?.thirdPartyPct || 0).toFixed(1);
       const h5G = Number(m.recent5h?.geminiSharePct || 0);
       const h5P = Number(m.recent5h?.thirdPartySharePct || 0);
       const weekTotalCost = (m.week?.geminiChargeFen || 0) + (m.week?.thirdPartyChargeFen || 0);
-      const lowCls = prepaid && !isOwner && !isArchived && !isPendingJoin && m.isLowBalance ? "low-bal" : "";
+      const lowCls = prepaid && !isOwnerLike && !isArchived && !isPendingJoin && m.isLowBalance ? "low-bal" : "";
       const pendCls = isPendingJoin ? "pending-join" : "";
       const archCls = isArchived ? "archived" : "";
 
       const l3p = m.week?.linked3p?.enabled ? m.week.linked3p : null;
       const linkedRowSubHtml =
-        prepaid && !isOwner && l3p && Number(m.week?.thirdPartyPct || 0) > 0
+        prepaid && !isOwnerLike && l3p && Number(m.week?.thirdPartyPct || 0) > 0
           ? `<div class="balance-sub-linked">3P 补贴 ${Number(l3p.subsidizedPct || 0).toFixed(1)}% · 超出 ${Number(l3p.overPct || 0).toFixed(1)}%</div>`
           : "";
 
@@ -391,8 +444,8 @@ function renderMemberList(members) {
       if (isPendingJoin) {
         rightMetricHtml = `<div class="balance-amt">待入组</div><div class="balance-cap">个人消耗不计入本组</div>`;
       } else if (prepaid) {
-        rightMetricHtml = isOwner
-          ? `<div class="balance-amt">Gemini ${gPct}% · 3P ${pPct}%</div><div class="balance-cap">组长免计费</div>`
+        rightMetricHtml = isOwnerLike
+          ? `<div class="balance-amt">Gemini ${gPct}% · 3P ${pPct}%</div><div class="balance-cap">${isCoOwner ? "组长小号免计费" : "组长免计费"}</div>`
           : `<div class="balance-amt ${m.isLowBalance ? "low" : ""}">${yuan(m.balanceFen)}</div><div class="balance-cap">本周期 ${yuan(weekTotalCost)}</div>${linkedRowSubHtml}`;
       } else {
         rightMetricHtml = `<div class="balance-amt">Gemini ${gPct}% · 3P ${pPct}%</div><div class="balance-cap">本周期用量</div>`;
@@ -400,10 +453,20 @@ function renderMemberList(members) {
 
       // 单行按钮严格控制在 <= 2 个
       let quickOpsHtml = "";
-      if (isOwner) {
+      if (isPrimaryOwner) {
         quickOpsHtml = `<button class="btn-soft" data-op="install-owner">装到本机</button>`;
       } else if (isArchived) {
         quickOpsHtml = `<span class="role-tag muted">已停用归档</span>`;
+      } else if (isCoOwner) {
+        quickOpsHtml = isPendingJoin
+          ? `
+            <button class="btn-pine-soft" data-op="confirm-joined" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">确认已入组</button>
+            <button class="btn-soft" data-op="install-owner">装到本机</button>
+          `
+          : `
+            <button class="btn-soft" data-op="install-owner">装到本机</button>
+            <button class="btn-soft" data-op="account-lock" data-id="${escapeHtml(m.id)}">账号锁</button>
+          `;
       } else if (isPendingJoin) {
         quickOpsHtml = `
           <button class="btn-pine-soft" data-op="confirm-joined" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">确认已入组</button>
@@ -419,10 +482,13 @@ function renderMemberList(members) {
       }
 
       const tags = [];
-      if (isOwner) tags.push('<span class="role-tag">我自己</span>');
+      if (isPrimaryOwner) tags.push('<span class="role-tag">我自己</span>');
+      if (isCoOwner) tags.push('<span class="role-tag pine">组长小号</span>');
       if (isPendingJoin) tags.push('<span class="role-tag">待入组验身</span>');
       if (isPaused) tags.push('<span class="role-tag warn">已暂停</span>');
-      if (!isArchived && !isPendingJoin && m.collectionStatus === "paused_account_mismatch") {
+      if (!isArchived && !isPendingJoin && m.collectionStatus === "paused_tier_degraded") {
+        tags.push('<span class="role-tag warn">降档暂停(Free)</span>');
+      } else if (!isArchived && !isPendingJoin && m.collectionStatus === "paused_account_mismatch") {
         tags.push('<span class="role-tag pine">切号暂停</span>');
       } else if (!isArchived && !isPendingJoin && m.collectionStatus === "paused_manual") {
         tags.push('<span class="role-tag muted">手动暂停</span>');
@@ -433,7 +499,7 @@ function renderMemberList(members) {
         tags.push(`<span class="role-tag pine">${Number(m.onlineDeviceCount)} 台设备</span>`);
       }
       if (!isArchived && m.isLegacyClient) {
-        tags.push(`<span class="role-tag muted" title="升级到 v1.9.0 后支持切号防混账、自动入组探测、模型分池修复与一键安全更新">v${escapeHtml(m.lastClientVersion)}</span>`);
+        tags.push(`<span class="role-tag muted" title="升级到 v1.10.0 后支持组长小号、Free 降档保护、切号防混账与一键安全更新">v${escapeHtml(m.lastClientVersion)}</span>`);
       }
       if (!isArchived && m.needsRuleConfirm) tags.push('<span class="role-tag warn">待确认新规则</span>');
       if (!isArchived && m.poolViolated) tags.push('<span class="role-tag warn">误用 3P</span>');
@@ -474,13 +540,15 @@ function renderMemberList(members) {
               const stLabel =
                 d.collectionStatus === "pending_join"
                   ? "待入组"
-                  : d.collectionStatus === "paused_account_mismatch"
-                    ? "切号暂停"
-                    : d.collectionStatus === "paused_manual"
-                      ? "手动暂停"
-                      : d.online
-                        ? "在线"
-                        : "离线";
+                  : d.collectionStatus === "paused_tier_degraded"
+                    ? "降档暂停"
+                    : d.collectionStatus === "paused_account_mismatch"
+                      ? "切号暂停"
+                      : d.collectionStatus === "paused_manual"
+                        ? "手动暂停"
+                        : d.online
+                          ? "在线"
+                          : "离线";
               return `<span class="device-pill ${d.online ? "on" : ""}" title="${escapeHtml(d.deviceId)}">设备 #${escapeHtml(d.deviceId.slice(-4))} · ${stLabel}</span>`;
             })
             .join("")}</div>`
@@ -521,13 +589,13 @@ function renderMemberList(members) {
             <div class="drawer-grid">
               <div class="drawer-cell">
                 <div class="dk">本周期 Gemini 用量</div>
-                <div class="dv">${gPct}%${prepaid && !isOwner ? "（" + yuan(m.week?.geminiChargeFen) + "）" : ""}</div>
+                <div class="dv">${gPct}%${prepaid && !isOwnerLike ? "（" + yuan(m.week?.geminiChargeFen) + "）" : ""}</div>
               </div>
               <div class="drawer-cell">
                 <div class="dk">本周期 Claude 3P 用量</div>
-                <div class="dv">${pPct}%${prepaid && !isOwner ? "（" + yuan(m.week?.thirdPartyChargeFen) + "）" : ""}</div>
+                <div class="dv">${pPct}%${prepaid && !isOwnerLike ? "（" + yuan(m.week?.thirdPartyChargeFen) + "）" : ""}</div>
                 ${
-                  l3p
+                  l3p && !isOwnerLike
                     ? `<div class="dv-sub">补贴 ${Number(l3p.subsidizedPct || 0).toFixed(1)}%（${yuan(l3p.subFenPerPct)}/1%） · 超出 ${Number(l3p.overPct || 0).toFixed(1)}%（${yuan(l3p.overFenPerPct)}/1%） · 关联 Gemini ${Number(l3p.linkedGeminiPct || 0).toFixed(1)}%</div>`
                     : ""
                 }
@@ -549,12 +617,13 @@ function renderMemberList(members) {
               <span class="token-code">规则已确认 v${Number(m.acceptedRuleVersion || 1)} · 近 7 天 ${req7dCount} 次请求${m.lastClientVersion ? ` · v${escapeHtml(m.lastClientVersion)}` : ""}</span>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
                 ${isPendingJoin ? `<button class="btn-pine-soft" data-op="confirm-joined" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">确认已入组</button>` : ""}
-                ${isPendingJoin && prepaid ? `<button class="btn-soft" data-op="topup" data-id="${escapeHtml(m.id)}">记录余额</button>` : ""}
+                ${isPendingJoin && prepaid && !isOwnerLike ? `<button class="btn-soft" data-op="topup" data-id="${escapeHtml(m.id)}">记录余额</button>` : ""}
                 ${!isArchived ? `<button class="btn-soft" data-op="invite" data-id="${escapeHtml(m.id)}">查看绑定码</button>` : ""}
                 ${!isArchived ? `<button class="btn-soft" data-op="account-lock" data-id="${escapeHtml(m.id)}">账号锁</button>` : ""}
-                ${!isOwner && !isArchived ? `<button class="btn-soft" data-op="toggle-pause" data-id="${escapeHtml(m.id)}" data-paused="${isPaused ? "1" : "0"}">${isPaused ? "恢复同步" : "暂停同步"}</button>` : ""}
-                ${!isOwner && !isArchived ? `<button class="btn-soft" data-op="rotate-token" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">重置绑定码</button>` : ""}
-                ${!isOwner && !isArchived ? `<button class="btn-danger-soft" data-op="delete" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">停用移除</button>` : ""}
+                ${!isPrimaryOwner && !isArchived ? `<button class="btn-soft" data-op="set-role" data-role="${isCoOwner ? "member" : "co_owner"}" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">${isCoOwner ? "转为普通成员" : "设为组长小号"}</button>` : ""}
+                ${!isPrimaryOwner && !isArchived ? `<button class="btn-soft" data-op="toggle-pause" data-id="${escapeHtml(m.id)}" data-paused="${isPaused ? "1" : "0"}">${isPaused ? "恢复同步" : "暂停同步"}</button>` : ""}
+                ${!isPrimaryOwner && !isArchived ? `<button class="btn-soft" data-op="rotate-token" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">重置绑定码</button>` : ""}
+                ${!isPrimaryOwner && !isArchived ? `<button class="btn-danger-soft" data-op="delete" data-id="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">停用移除</button>` : ""}
               </div>
             </div>
           </div>
@@ -775,12 +844,12 @@ function applyDashboard(dash, { forceRefillForms = false } = {}) {
 
   $("ov-gem-week-pct").textContent = pct(gw?.remainingPct);
   $("ov-gem-week-bar").style.width = (gw ? Math.max(0, Math.min(100, gw.remainingPct)) : 0) + "%";
-  $("ov-gem-5h-pct").textContent = pct(g5?.remainingPct);
+  $("ov-gem-5h-pct").textContent = fmt5hPct(gw, g5);
   $("ov-gem-reset").textContent = fmtReset(gw?.resetAt);
 
   $("ov-3p-week-pct").textContent = pct(pw?.remainingPct);
   $("ov-3p-week-bar").style.width = (pw ? Math.max(0, Math.min(100, pw.remainingPct)) : 0) + "%";
-  $("ov-3p-5h-pct").textContent = pct(p5?.remainingPct);
+  $("ov-3p-5h-pct").textContent = fmt5hPct(pw, p5);
   $("ov-3p-reset").textContent = fmtReset(pw?.resetAt);
 
   const qs = fmtQuotaSourceSummary(dash.quotaSource);
@@ -927,6 +996,50 @@ function applyDashboard(dash, { forceRefillForms = false } = {}) {
   syncSettingsFormVisibility();
 }
 
+function renderOwnerSyncBanner() {
+  const box = $("owner-sync-warn");
+  const textEl = $("owner-sync-warn-text");
+  const actionsEl = $("owner-sync-warn-actions");
+  if (!box || !textEl || !actionsEl) return;
+
+  const h = currentHostPluginHealth;
+  const hasDup = Boolean(h && Array.isArray(h.duplicateOwnerHashGroups) && h.duplicateOwnerHashGroups.length > 0);
+  const hasPaused = Boolean(h && Array.isArray(h.pausedOwnerGroups) && h.pausedOwnerGroups.length > 0);
+  const needsSync = Boolean(h ? h.needsSync : currentConsoleCfg?.ownerPluginNeedsSync);
+  const reasons = Array.isArray(h?.reasons) && h.reasons.length > 0 ? h.reasons : [];
+
+  if (!hasDup && !needsSync && !hasPaused) {
+    box.hidden = true;
+    box.classList.remove("is-danger");
+    textEl.innerHTML = "";
+    actionsEl.innerHTML = "";
+    return;
+  }
+
+  box.hidden = false;
+  box.classList.toggle("is-danger", hasDup);
+
+  if (reasons.length > 0) {
+    textEl.innerHTML = reasons.map((r) => `<div>${escapeHtml(r)}</div>`).join("");
+  } else {
+    const oldUrl = currentConsoleCfg?.ownerPluginServerUrl || "旧地址";
+    textEl.innerHTML = `<div>检测到本机已安装的组长插件当前指向（<strong>${escapeHtml(oldUrl)}</strong>），与当前管理台存储位置不一致。</div>`;
+  }
+
+  const btns = [];
+  if (needsSync) {
+    const lbl = hasPaused ? "同步全部组长档案并解除暂停" : "立即同步全部组长档案到本机";
+    btns.push(
+      `<button type="button" class="btn-ink btn-compact" data-owner-banner-sync="1" data-clear-paused="${hasPaused ? "1" : "0"}">${escapeHtml(lbl)}</button>`
+    );
+  } else if (hasPaused) {
+    btns.push(
+      `<button type="button" class="btn-soft btn-compact" data-owner-banner-sync="1" data-clear-paused="1">解除本机侧边栏手动暂停</button>`
+    );
+  }
+  actionsEl.innerHTML = btns.join("");
+}
+
 function applyConsoleConfig(cfg, { forceRefillForm = false } = {}) {
   currentConsoleCfg = cfg;
   const badge = $("hdr-storage-badge");
@@ -935,10 +1048,7 @@ function applyConsoleConfig(cfg, { forceRefillForm = false } = {}) {
   badge.className = "status-stamp" + (isCloud ? " cloud" : "");
   $("btn-demo-seed").hidden = isCloud;
 
-  $("owner-sync-warn").hidden = !Boolean(cfg.ownerPluginNeedsSync);
-  if (cfg.ownerPluginNeedsSync) {
-    $("owner-old-url").textContent = cfg.ownerPluginServerUrl || "旧地址";
-  }
+  renderOwnerSyncBanner();
 
   if (forceRefillForm || !consoleCfgFormDirty) {
     for (const r of document.querySelectorAll('input[name="console-mode"]')) {
@@ -960,14 +1070,19 @@ async function refreshAll({ showLoading = false, forceRefillForms = false } = {}
     applyConsoleConfig(cfgRes.config, { forceRefillForm: forceRefillForms });
 
     let groupsList = [];
+    let hostHealth = null;
     try {
       const grpRes = await api("/api/admin/groups");
       groupsList = Array.isArray(grpRes.groups) ? grpRes.groups : [];
+      hostHealth = grpRes.hostPluginHealth || null;
     } catch {
       groupsList = [];
+      hostHealth = null;
     }
     if (mySeq !== dashboardReqSeq) return;
     currentGroups = groupsList;
+    currentHostPluginHealth = hostHealth;
+    renderOwnerSyncBanner();
     const activeGroups = groupsList.filter((g) => g.status !== "archived");
     if (activeGroups.length > 0 && !activeGroups.some((g) => g.id === activeGroupId)) {
       setActiveGroupId(activeGroups[0].id);
@@ -1700,6 +1815,13 @@ document.querySelectorAll("[data-close-modal]").forEach((btn) => {
 });
 
 document.addEventListener("click", async (e) => {
+  const bannerSyncBtn = e.target.closest("[data-owner-banner-sync]");
+  if (bannerSyncBtn) {
+    const clearManualPaused = bannerSyncBtn.dataset.clearPaused === "1";
+    await handleInstallOwner(bannerSyncBtn, { clearManualPaused });
+    return;
+  }
+
   const retryTplBtn = e.target.closest("[data-retry-templates]");
   if (retryTplBtn) {
     void loadTemplates();
@@ -1745,12 +1867,12 @@ document.addEventListener("click", async (e) => {
     const gid = restoreBtn.dataset.restoreGroup;
     restoreBtn.disabled = true;
     try {
-      await api(`/api/admin/groups/${encodeURIComponent(gid)}`, {
+      const out = await api(`/api/admin/groups/${encodeURIComponent(gid)}`, {
         method: "PATCH",
         body: JSON.stringify({ status: "active" }),
       });
       setActiveGroupId(gid);
-      showToast("已恢复该家庭组显示");
+      showToast(out.hostPluginSynced ? "已恢复该家庭组显示并已自动同步到本机侧边栏" : "已恢复该家庭组显示");
       await refreshAll({ showLoading: true });
     } catch (err) {
       showToast(err.message);
@@ -1822,6 +1944,35 @@ document.addEventListener("click", async (e) => {
       $("topup-yuan").value = "10";
       $("topup-note").value = "补充预存余额";
       $("modal-topup").hidden = false;
+    } else if (op === "set-role") {
+      const targetRole = opBtn.dataset.role === "co_owner" ? "co_owner" : "member";
+      const mName = opBtn.dataset.name || "该成员";
+      const confirmMsg =
+        targetRole === "co_owner"
+          ? `确认将「${mName}」设为「组长小号 / 代理组长」吗？\n\n设为组长小号后：该账号豁免按量扣费、豁免 3P 禁令与规则确认阻断，主号送中或离线时可自动接管权威水位，并自动同步到本机侧边栏。`
+          : `确认将「${mName}」转为「普通成员」吗？\n\n转为普通成员后：后续用量将按组内规则正常参与计费与限制，并从本机自动同步的组长档案列表中移出。`;
+      if (!confirm(confirmMsg)) return;
+      opBtn.disabled = true;
+      try {
+        const res = await api(withGroupQuery(`/api/admin/members/${encodeURIComponent(id)}`), {
+          method: "PATCH",
+          body: JSON.stringify({ role: targetRole }),
+        });
+        showToast(
+          targetRole === "co_owner"
+            ? res.hostPluginSynced
+              ? `已将「${mName}」设为组长小号，并自动同步到本机侧边栏`
+              : `已将「${mName}」设为组长小号（免计费）`
+            : res.hostPluginSynced
+              ? `已将「${mName}」转为普通成员，并已更新本机侧边栏`
+              : `已将「${mName}」转为普通成员`
+        );
+        await refreshAll();
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        opBtn.disabled = false;
+      }
     } else if (op === "toggle-pause") {
       const currentlyPaused = opBtn.dataset.paused === "1";
       opBtn.disabled = true;
@@ -2108,21 +2259,87 @@ $("btn-confirm-apply-template")?.addEventListener("click", async () => {
 $("btn-sync-all-owners")?.addEventListener("click", () => handleInstallOwner($("btn-sync-all-owners")));
 $("btn-retry-load")?.addEventListener("click", () => refreshAll({ showLoading: true }));
 
+function syncAddMemberRoleUi(role, { adjustJoinStage = false } = {}) {
+  const isCoOwner = role === "co_owner";
+  $("add-prepaid-fields").hidden = isCoOwner || !isPrepaidMode();
+  $("add-name").placeholder = isCoOwner ? "例如：组长小号、备用号" : "例如：林屿、小明";
+  $("add-lock-email").placeholder = isCoOwner
+    ? "建议填入小号邮箱，避免首次切号混绑（留空则首次同步时自动锁定）"
+    : "留空则由成员首次同步时自动锁定当前账号";
+  if (adjustJoinStage) {
+    const targetStage = isCoOwner ? "active" : "pending_join";
+    for (const r of document.querySelectorAll('input[name="add-join-stage"]')) {
+      r.checked = r.value === targetStage;
+    }
+  }
+}
+
+document.querySelectorAll('input[name="add-member-role"]').forEach((el) => {
+  el.addEventListener("change", () => {
+    syncAddMemberRoleUi(el.value, { adjustJoinStage: true });
+  });
+});
+
 $("btn-open-add-member").addEventListener("click", () => {
   $("add-name").value = "";
   $("add-note").value = "";
   $("add-lock-email").value = "";
   $("add-lock-hash-preview").textContent = "填后将锁定该成员仅统计指定邮箱，防止首次绑定挂错个人号。";
   $("add-lock-hash-preview").className = "hash-preview-line";
-  for (const r of document.querySelectorAll('input[name="add-join-stage"]')) {
-    r.checked = r.value === "pending_join";
+  for (const r of document.querySelectorAll('input[name="add-member-role"]')) {
+    r.checked = r.value === "member";
   }
-  $("add-prepaid-fields").hidden = !isPrepaidMode();
+  syncAddMemberRoleUi("member", { adjustJoinStage: true });
   $("modal-add-member").hidden = false;
   $("add-name").focus();
 });
 
-async function bindEmailHashPreview(inputId, previewId, emptyHint) {
+function findCrossGroupHashConflictLocal(hash, excludeGroupId = "", { checkSameGroupMembers = false, excludeMemberId = "" } = {}) {
+  const clean = String(hash || "").trim().toLowerCase();
+  if (!clean) return null;
+  for (const g of currentGroups || []) {
+    if (!g || g.status === "archived") continue;
+    if (excludeGroupId && g.id === excludeGroupId) continue;
+    const ownerAccounts = Array.isArray(g.ownerAccounts) && g.ownerAccounts.length > 0
+      ? g.ownerAccounts
+      : g.ownerBoundAccountHash
+        ? [{ boundAccountHash: g.ownerBoundAccountHash, name: g.ownerName || "组长", role: "owner" }]
+        : [];
+    for (const acc of ownerAccounts) {
+      const ownerH = String(acc?.boundAccountHash || "").trim().toLowerCase();
+      if (ownerH && ownerH === clean) {
+        return {
+          scope: "cross_group",
+          groupId: g.id,
+          groupName: g.name || g.id,
+          memberName: acc?.name || "组长",
+        };
+      }
+    }
+  }
+  if (
+    checkSameGroupMembers &&
+    currentDash &&
+    currentDash.settings?.account_isolation_mode !== "shared_owner_account"
+  ) {
+    for (const m of currentDash.members || []) {
+      if (!m || m.status === "archived") continue;
+      if (excludeMemberId && m.id === excludeMemberId) continue;
+      const mh = String(m.boundAccountHash || "").trim().toLowerCase();
+      if (mh && mh === clean) {
+        return {
+          scope: "same_group",
+          groupId: currentDash.group?.id || activeGroupId,
+          groupName: currentDash.group?.name || "当前家庭组",
+          memberName: m.name || (m.role === "owner" ? "组长" : m.role === "co_owner" ? "组长小号" : "成员"),
+        };
+      }
+    }
+  }
+  return null;
+}
+
+async function bindEmailHashPreview(inputId, previewId, emptyHint, opts = {}) {
   const inputEl = $(inputId);
   const previewEl = $(previewId);
   if (!inputEl || !previewEl) return;
@@ -2139,6 +2356,23 @@ async function bindEmailHashPreview(inputId, previewId, emptyHint) {
       previewEl.className = "hash-preview-line";
       return;
     }
+    const excludeGid = typeof opts.excludeGroupId === "function" ? opts.excludeGroupId() : "";
+    const excludeMid = typeof opts.excludeMemberId === "function" ? opts.excludeMemberId() : "";
+    const conflict = opts.checkCrossGroupConflict
+      ? findCrossGroupHashConflictLocal(h, excludeGid, {
+          checkSameGroupMembers: Boolean(opts.checkSameGroupMembers),
+          excludeMemberId: excludeMid,
+        })
+      : null;
+    if (conflict) {
+      if (conflict.scope === "same_group") {
+        previewEl.textContent = `警告：该邮箱指纹 (#${h.slice(0, 8)}…) 已绑定给本家庭组的「${conflict.memberName}」，独立账号锁模式下两位成员不能使用同一邮箱，请核对！`;
+      } else {
+        previewEl.textContent = `警告：该邮箱指纹 (#${h.slice(0, 8)}…) 已绑定给活跃家庭组「${conflict.groupName}」，同一邮箱不能同时绑定两个活跃家庭组，请核对邮箱！`;
+      }
+      previewEl.className = "hash-preview-line warn";
+      return;
+    }
     previewEl.textContent = `本地短指纹预览：#${h}（仅上传此 20 位不可逆哈希，明文邮箱不离开浏览器）`;
     previewEl.className = "hash-preview-line ready";
   });
@@ -2147,22 +2381,35 @@ async function bindEmailHashPreview(inputId, previewId, emptyHint) {
 void bindEmailHashPreview(
   "create-group-owner-email",
   "create-group-hash-preview",
-  "填后将直接为新组组长预锁账号指纹，避免切号时误绑其他组邮箱。"
+  "填后将直接为新组组长预锁账号指纹，避免切号时误绑其他组邮箱。",
+  { checkCrossGroupConflict: true }
 );
 void bindEmailHashPreview(
   "add-lock-email",
   "add-lock-hash-preview",
-  "填后将锁定该成员仅统计指定邮箱，防止首次绑定挂错个人号。"
+  "填后将锁定该成员仅统计指定邮箱，防止首次绑定挂错个人号。",
+  {
+    checkCrossGroupConflict: true,
+    checkSameGroupMembers: true,
+    excludeGroupId: () => currentDash?.group?.id || activeGroupId,
+  }
 );
 void bindEmailHashPreview(
   "edit-lock-email",
   "edit-lock-hash-preview",
-  "输入完整邮箱后将实时显示 20 位不可逆短指纹"
+  "输入完整邮箱后将实时显示 20 位不可逆短指纹",
+  {
+    checkCrossGroupConflict: true,
+    checkSameGroupMembers: true,
+    excludeGroupId: () => activeLockTarget?.groupId || currentDash?.group?.id || activeGroupId,
+    excludeMemberId: () => activeLockTarget?.memberId || "",
+  }
 );
 void bindEmailHashPreview(
   "set-shared-email",
   "shared-email-hash-preview",
-  "留空则保持上方已锁指纹不变"
+  "留空则保持上方已锁指纹不变",
+  { checkCrossGroupConflict: true, excludeGroupId: () => currentDash?.group?.id || activeGroupId }
 );
 
 $("btn-confirm-create-group")?.addEventListener("click", async () => {
@@ -2205,7 +2452,11 @@ $("btn-confirm-create-group")?.addEventListener("click", async () => {
       settingsFormDirty = false;
       isolationFormDirty = false;
     }
-    showToast(`已创建家庭组「${name}」，点击「同步全部组长档案」即可写入本机插件`);
+    showToast(
+      out.hostPluginSynced
+        ? `已创建家庭组「${name}」，并已自动同步到本机侧边栏（切换 Google 账号自动跟随）`
+        : `已创建家庭组「${name}」，点击「同步全部组长档案」即可写入本机插件`
+    );
     await refreshAll({ showLoading: true, forceRefillForms: true });
   } catch (err) {
     showToast(err.message);
@@ -2223,7 +2474,7 @@ $("btn-archive-current-group")?.addEventListener("click", async () => {
   const btn = $("btn-archive-current-group");
   btn.disabled = true;
   try {
-    await api(`/api/admin/groups/${encodeURIComponent(targetGroupId)}`, {
+    const out = await api(`/api/admin/groups/${encodeURIComponent(targetGroupId)}`, {
       method: "PATCH",
       body: JSON.stringify({ status: "archived" }),
     });
@@ -2232,7 +2483,7 @@ $("btn-archive-current-group")?.addEventListener("click", async () => {
     expandedMemberIds.clear();
     settingsFormDirty = false;
     isolationFormDirty = false;
-    showToast(`已归档「${curName}」，历史账目完整保留`);
+    showToast(out.hostPluginSynced ? `已归档「${curName}」并从本机侧边栏清理，历史账目完整保留` : `已归档「${curName}」，历史账目完整保留`);
     await refreshAll({ showLoading: true, forceRefillForms: true });
   } catch (err) {
     showToast(err.message);
@@ -2251,21 +2502,25 @@ $("btn-confirm-add-member").addEventListener("click", async () => {
     boundAccountHash = await computeAccountFingerprintLocal(rawEmail);
     if (!boundAccountHash) return showToast("预锁邮箱格式不正确，需包含 @ 或留空");
   }
+  const role =
+    document.querySelector('input[name="add-member-role"]:checked')?.value === "co_owner"
+      ? "co_owner"
+      : "member";
   const joinStage =
     document.querySelector('input[name="add-join-stage"]:checked')?.value === "active"
       ? "active"
       : "pending_join";
-  const prepaid = isPrepaidMode();
+  const prepaid = isPrepaidMode() && role !== "co_owner";
   btn.disabled = true;
   try {
     const out = await api(withGroupQuery("/api/admin/members"), {
       method: "POST",
       body: JSON.stringify({
         name,
-        role: "member",
+        role,
         joinStage,
         initialBalanceFen: prepaid ? Math.round((Number($("add-init-yuan").value) || 0) * 100) : 0,
-        lowBalanceFen: prepaid ? Math.round((Number($("add-low-yuan").value) || 2) * 100) : 200,
+        lowBalanceFen: prepaid ? Math.round((Number($("add-low-yuan").value) || 2) * 100) : role === "co_owner" ? 0 : 200,
         note: $("add-note").value.trim(),
         boundAccountHash,
         boundAccountLockedByAdmin: Boolean(boundAccountHash),
@@ -2274,7 +2529,13 @@ $("btn-confirm-add-member").addEventListener("click", async () => {
     $("add-lock-email").value = "";
     $("modal-add-member").hidden = true;
     await refreshAll();
-    if (out.member?.id) {
+    if (role === "co_owner") {
+      showToast(
+        out.hostPluginSynced
+          ? `已添加组长小号「${name}」，并已自动同步到本机侧边栏（切号登录小号时自动跟随切换）`
+          : `已添加组长小号「${name}」（免计费），点击「装到本机」或右上角「同步全部组长档案」即可写入本机插件`
+      );
+    } else if (out.member?.id) {
       await openInviteModal(out.member.id);
     }
   } catch (err) {
@@ -2294,13 +2555,17 @@ $("btn-save-member-lock").addEventListener("click", async () => {
   const btn = $("btn-save-member-lock");
   btn.disabled = true;
   try {
-    await api(withGroupQuery(`/api/admin/members/${encodeURIComponent(target.memberId)}`, target.groupId), {
+    const out = await api(withGroupQuery(`/api/admin/members/${encodeURIComponent(target.memberId)}`, target.groupId), {
       method: "PATCH",
       body: JSON.stringify({ boundAccountHash: hash, boundAccountLockedByAdmin: true }),
     });
     $("edit-lock-email").value = "";
     $("modal-account-lock").hidden = true;
-    showToast(`已锁定成员账号指纹 (#${hash.slice(0, 8)}…)`);
+    showToast(
+      out.hostPluginSynced
+        ? `已锁定成员账号指纹 (#${hash.slice(0, 8)}…) 并同步到本机侧边栏`
+        : `已锁定成员账号指纹 (#${hash.slice(0, 8)}…)`
+    );
     await refreshAll();
   } catch (err) {
     showToast(err.message);
@@ -2315,13 +2580,17 @@ $("btn-clear-member-lock").addEventListener("click", async () => {
   const btn = $("btn-clear-member-lock");
   btn.disabled = true;
   try {
-    await api(withGroupQuery(`/api/admin/members/${encodeURIComponent(target.memberId)}`, target.groupId), {
+    const out = await api(withGroupQuery(`/api/admin/members/${encodeURIComponent(target.memberId)}`, target.groupId), {
       method: "PATCH",
       body: JSON.stringify({ clearAccountLock: true }),
     });
     $("edit-lock-email").value = "";
     $("modal-account-lock").hidden = true;
-    showToast("已清除该成员账号锁，允许其重新绑定账号");
+    showToast(
+      out.hostPluginSynced
+        ? "已清除账号锁并同步更新本机侧边栏"
+        : "已清除该成员账号锁，允许其重新绑定账号"
+    );
     await refreshAll();
   } catch (err) {
     showToast(err.message);
@@ -2559,16 +2828,21 @@ $("btn-save-console-cfg").addEventListener("click", async () => {
   }
 });
 
-async function handleInstallOwner(triggerBtn = null) {
+async function handleInstallOwner(triggerBtn = null, { clearManualPaused = false } = {}) {
   if (triggerBtn) triggerBtn.disabled = true;
   try {
-    const out = await api("/api/install-owner-local", { method: "POST", body: "{}" });
+    const out = await api("/api/install-owner-local", {
+      method: "POST",
+      body: JSON.stringify({ clearManualPaused: Boolean(clearManualPaused) }),
+    });
     const count = Number(out.syncedGroupsCount || 1);
-    const total = Number(out.totalProfilesCount || count);
+    const ownerAccs = Number(out.syncedOwnerAccountsCount || count);
+    const total = Number(out.totalProfilesCount || ownerAccs);
+    const resumeNote = clearManualPaused ? "，并已解除手动暂停" : "";
     showToast(
-      count > 1
-        ? `已备份旧插件并同步全部 ${count} 个家庭组组长档案到本机（共 ${total} 个档案）`
-        : `已备份旧插件并同步组长档案到本机（${out.memberName}）`
+      ownerAccs > 1
+        ? `已备份旧插件并同步 ${count} 个家庭组共 ${ownerAccs} 个组长/小号档案到本机（本机共 ${total} 个档案${resumeNote}）`
+        : `已备份旧插件并同步组长档案到本机（${out.memberName}${resumeNote}）`
     );
     await refreshAll();
   } catch (err) {
@@ -2596,7 +2870,7 @@ $("btn-demo-seed").addEventListener("click", async () => {
 });
 
 function renderConsoleUpdateUi() {
-  const curVer = String(currentUpdateMeta?.version || "1.9.0");
+  const curVer = String(currentUpdateMeta?.version || "1.10.0");
   const fallbackRel = sanitizeGithubUpdateUrl(currentUpdateMeta?.releasesUrl, DEFAULT_RELEASES_URL);
   $("console-cur-ver-badge").textContent = "v" + curVer;
   $("console-releases-link").href = sanitizeGithubUpdateUrl(currentUpdateInfo?.releasesUrl, fallbackRel);
@@ -2701,7 +2975,7 @@ async function checkConsoleUpdates(force = false) {
       if (force) {
         if (!res.ok) showToast(res.error || "更新检查未连通");
         else if (res.updateAvailable) showToast("发现新版本 v" + res.latestVersion);
-        else showToast("当前已是最新版本 v" + (res.currentVersion || currentUpdateMeta?.version || "1.9.0"));
+        else showToast("当前已是最新版本 v" + (res.currentVersion || currentUpdateMeta?.version || "1.10.0"));
       }
     }
   } catch (err) {

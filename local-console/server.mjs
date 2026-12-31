@@ -1,5 +1,5 @@
 /**
- * Antigravity 家庭组共享额度看板 · 本地管理控制台后端 (v1.9.0)
+ * Antigravity 家庭组共享额度看板 · 本地管理控制台后端 (v1.10.0)
  *
  * 特性：
  * - 支持 Cloudflare Workers 云端同步与本机 SQLite 离线存储切换（懒加载 node:sqlite，Node 20 可正常运行云端模式），原生支持多家庭组切换、建组、重命名、规则模板库与归档。
@@ -15,7 +15,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { LedgerStore, wrapNodeSqliteAdapter } from "../shared/ledger-store.mjs";
 import { formatPricingRuleSummary } from "../shared/billing-engine.mjs";
-import { buildInviteCode, deriveProfileId } from "../member-plugin/sidecars/ledger/collector.mjs";
+import { buildInviteCode, deriveProfileId, normalizeAccountHash } from "../member-plugin/sidecars/ledger/collector.mjs";
 import { UpdateService } from "../member-plugin/sidecars/ledger/update-service.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -33,7 +33,7 @@ const CONFIG_FILE = path.join(DATA_DIR, "console_config.json");
 const LOCAL_DB_FILE = path.join(DATA_DIR, "local_ledger.sqlite");
 const GITHUB_REPO_URL = "https://github.com/Curelove/agy-family-ledger";
 const SESSION_TOKEN = crypto.randomBytes(24).toString("hex");
-const CONSOLE_VERSION = "1.9.0";
+const CONSOLE_VERSION = "1.10.0";
 const MAX_CONSOLE_BODY_BYTES = 256 * 1024;
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -153,40 +153,241 @@ const consoleUpdateService = new UpdateService({
   getIgnoredVersion: () => loadConsoleConfig().ignoredUpdateVersion || "",
 });
 
-function inspectOwnerLocalPluginTarget(cfg, serverPort) {
+function getHostPluginDir() {
+  const override = String(process.env.FAMILY_LEDGER_HOST_PLUGIN_DIR || "").trim();
+  if (override) return path.resolve(override);
+  return path.join(os.homedir(), ".gemini", "config", "plugins", "agy-family-ledger");
+}
+
+function getHostPluginConfigPath() {
+  return path.join(getHostPluginDir(), "sidecars", "ledger", "config.json");
+}
+
+function readHostPluginProfiles(pluginCfgPath) {
+  if (!fs.existsSync(pluginCfgPath) || fs.lstatSync(pluginCfgPath).isSymbolicLink()) {
+    return { exists: false, parsed: null, profiles: [] };
+  }
+  const raw = fs.readFileSync(pluginCfgPath, "utf8").replace(/^\uFEFF/, "");
+  const parsed = raw.trim() ? JSON.parse(raw) : {};
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { exists: true, parsed: null, profiles: [] };
+  }
+  const profiles = [];
+  if (Array.isArray(parsed.profiles) && parsed.profiles.length > 0) {
+    for (const p of parsed.profiles) {
+      if (p && p.serverUrl && p.memberToken) profiles.push({ ...p });
+    }
+  } else if (parsed.serverUrl && parsed.memberToken) {
+    profiles.push({
+      profileId: deriveProfileId(parsed.serverUrl, parsed.memberToken),
+      serverUrl: String(parsed.serverUrl).trim().replace(/\/+$/, ""),
+      memberToken: String(parsed.memberToken).trim(),
+      label: parsed.label || "",
+      memberName: parsed.memberName || "",
+      agreedRules: parsed.agreedRules || null,
+      boundAccountHash: parsed.boundAccountHash || "",
+      boundAccountMasked: parsed.boundAccountMasked || "",
+      targetAccountHash: parsed.targetAccountHash || "",
+      joinStageHint: parsed.joinStageHint || "",
+      manualPaused: Boolean(parsed.manualPaused),
+    });
+  }
+  return { exists: true, parsed, profiles };
+}
+
+function extractGroupOwnerAccounts(g) {
+  if (!g || typeof g !== "object") return [];
+  if (Array.isArray(g.ownerAccounts) && g.ownerAccounts.length > 0) {
+    return g.ownerAccounts
+      .filter((a) => a && a.memberToken && a.status !== "archived")
+      .map((a) => ({
+        id: String(a.id || ""),
+        name: String(a.name || (a.role === "co_owner" ? "组长小号" : "组长")),
+        role: a.role === "co_owner" ? "co_owner" : "owner",
+        memberToken: String(a.memberToken || "").trim(),
+        status: String(a.status || "active"),
+        joinStage: a.role === "owner" ? "active" : String(a.joinStage || "active"),
+        boundAccountHash: normalizeAccountHash(a.boundAccountHash || ""),
+        boundAccountLockedByAdmin: Boolean(a.boundAccountLockedByAdmin),
+      }));
+  }
+  const fallbackToken = String(g.ownerMemberToken || "").trim();
+  if (!fallbackToken) return [];
+  return [
+    {
+      id: String(g.ownerMemberId || ""),
+      name: String(g.ownerName || "组长"),
+      role: "owner",
+      memberToken: fallbackToken,
+      status: "active",
+      joinStage: "active",
+      boundAccountHash: normalizeAccountHash(g.ownerBoundAccountHash || ""),
+      boundAccountLockedByAdmin: Boolean(g.ownerBoundAccountLockedByAdmin),
+    },
+  ];
+}
+
+function formatOwnerProfileLabel(groupName, acc) {
+  const gName = String(groupName || "家庭组").trim() || "家庭组";
+  if (acc?.role === "co_owner") {
+    const mName = String(acc.name || "组长小号").trim() || "组长小号";
+    return `${gName} · ${mName}`.slice(0, 60);
+  }
+  return gName.slice(0, 60);
+}
+
+function inspectOwnerLocalPluginTarget(cfg, serverPort, allGroups = null) {
   const expectedUrl =
     cfg.mode === "cloud" && cfg.cloudWorkerUrl
       ? cfg.cloudWorkerUrl.replace(/\/+$/, "")
       : `http://127.0.0.1:${serverPort}`;
-  const pluginCfgPath = path.join(
-    os.homedir(),
-    ".gemini",
-    "config",
-    "plugins",
-    "agy-family-ledger",
-    "sidecars",
-    "ledger",
-    "config.json"
-  );
-  try {
-    if (!fs.existsSync(pluginCfgPath)) {
-      return { installed: false, currentServerUrl: "", needsSync: false, profileCount: 0 };
+  const pluginCfgPath = getHostPluginConfigPath();
+  const baseHealth = {
+    installed: false,
+    currentServerUrl: "",
+    expectedServerUrl: expectedUrl,
+    needsSync: false,
+    urlMismatch: false,
+    profileCount: 0,
+    missingGroups: [],
+    staleArchivedGroups: [],
+    mismatchedLockGroups: [],
+    duplicateOwnerHashGroups: [],
+    pausedOwnerGroups: [],
+    reasons: [],
+  };
+
+  const groupsArr = Array.isArray(allGroups) ? allGroups : [];
+  const activeGroups = groupsArr.filter((g) => g && g.status !== "archived" && extractGroupOwnerAccounts(g).length > 0);
+  const archivedGroups = groupsArr.filter((g) => g && g.status === "archived" && extractGroupOwnerAccounts(g).length > 0);
+
+  const activeOwnerItems = [];
+  const staleOwnerItems = [];
+  for (const g of activeGroups) {
+    for (const acc of extractGroupOwnerAccounts(g)) {
+      if (acc.status === "active") {
+        activeOwnerItems.push({ group: g, acc, label: formatOwnerProfileLabel(g.name, acc) });
+      } else {
+        staleOwnerItems.push({ id: g.id, name: formatOwnerProfileLabel(g.name, acc), token: acc.memberToken });
+      }
     }
-    const parsed = JSON.parse(fs.readFileSync(pluginCfgPath, "utf8").replace(/^\uFEFF/, ""));
-    const profiles = Array.isArray(parsed?.profiles) ? parsed.profiles : [];
+  }
+  for (const ag of archivedGroups) {
+    for (const acc of extractGroupOwnerAccounts(ag)) {
+      staleOwnerItems.push({ id: ag.id, name: formatOwnerProfileLabel(ag.name, acc), token: acc.memberToken });
+    }
+  }
+
+  // 即使本机未安装插件，也检测云端多个活跃组长/组长小号档案是否撞了同一个账号指纹
+  const hashToOwners = new Map();
+  for (const item of activeOwnerItems) {
+    const h = normalizeAccountHash(item.acc.boundAccountHash || "");
+    if (!h) continue;
+    const list = hashToOwners.get(h) || [];
+    list.push({ id: item.group.id, memberId: item.acc.id, role: item.acc.role, name: item.label });
+    hashToOwners.set(h, list);
+  }
+  for (const [hash, list] of hashToOwners.entries()) {
+    if (list.length > 1) {
+      baseHealth.duplicateOwnerHashGroups.push({ hash, groups: list });
+    }
+  }
+  if (baseHealth.duplicateOwnerHashGroups.length > 0) {
+    const conflictSummary = baseHealth.duplicateOwnerHashGroups
+      .map((c) => c.groups.map((g) => `「${g.name}」`).join("与"))
+      .join("；");
+    baseHealth.reasons.push(`存在多个组长/小号档案绑定了同一账号指纹（${conflictSummary}），请先在对应成员行修正账号锁`);
+  }
+
+  try {
+    const { exists, parsed, profiles } = readHostPluginProfiles(pluginCfgPath);
+    if (!exists || !parsed) {
+      return baseHealth;
+    }
     const curUrl = String(parsed?.serverUrl || profiles[0]?.serverUrl || "").trim().replace(/\/+$/, "");
     const anyMatchesExpected =
       curUrl === expectedUrl ||
       profiles.some((p) => String(p?.serverUrl || "").trim().replace(/\/+$/, "") === expectedUrl);
-    const needsSync = Boolean((curUrl || profiles.length > 0) && !anyMatchesExpected);
+    const urlMismatch = Boolean((curUrl || profiles.length > 0) && !anyMatchesExpected);
+
+    const byToken = new Map();
+    for (const p of profiles) {
+      byToken.set(String(p.memberToken || "").trim(), p);
+    }
+
+    const missingGroups = [];
+    const mismatchedLockGroups = [];
+    const pausedOwnerGroups = [];
+    for (const item of activeOwnerItems) {
+      const localP = byToken.get(item.acc.memberToken);
+      if (!localP) {
+        missingGroups.push({ id: item.group.id, memberId: item.acc.id, role: item.acc.role, name: item.label });
+        continue;
+      }
+      const localUrl = String(localP.serverUrl || "").trim().replace(/\/+$/, "");
+      if (localUrl !== expectedUrl) {
+        mismatchedLockGroups.push({ id: item.group.id, memberId: item.acc.id, role: item.acc.role, name: item.label, kind: "url" });
+      } else {
+        const srvHash = normalizeAccountHash(item.acc.boundAccountHash || "");
+        const localHash = normalizeAccountHash(localP.targetAccountHash || localP.boundAccountHash || "");
+        const srvLocked = Boolean(item.acc.boundAccountLockedByAdmin);
+        const localTarget = normalizeAccountHash(localP.targetAccountHash || "");
+        if ((srvHash && localHash && srvHash !== localHash) || (srvLocked && srvHash && localTarget !== srvHash)) {
+          mismatchedLockGroups.push({ id: item.group.id, memberId: item.acc.id, role: item.acc.role, name: item.label, kind: "lock" });
+        }
+      }
+      if (localP.manualPaused) {
+        pausedOwnerGroups.push({ id: item.group.id, memberId: item.acc.id, role: item.acc.role, name: item.label });
+      }
+    }
+
+    const staleArchivedGroups = [];
+    for (const st of staleOwnerItems) {
+      if (st.token && byToken.has(st.token)) {
+        staleArchivedGroups.push({ id: st.id, name: st.name });
+      }
+    }
+
+    const reasons = [...baseHealth.reasons];
+    if (missingGroups.length > 0) {
+      reasons.push(`本机侧边栏缺少 ${missingGroups.length} 个活跃组长档案：${missingGroups.map((x) => `「${x.name}」`).join("、")}`);
+    }
+    if (mismatchedLockGroups.length > 0) {
+      reasons.push(`本机侧边栏的组长账号锁或服务地址与管理台不一致：${mismatchedLockGroups.map((x) => `「${x.name}」`).join("、")}`);
+    }
+    if (staleArchivedGroups.length > 0) {
+      reasons.push(`本机侧边栏仍残留已归档或已暂停的自有组长档案：${staleArchivedGroups.map((x) => `「${x.name}」`).join("、")}`);
+    }
+    if (urlMismatch && missingGroups.length === 0 && mismatchedLockGroups.length === 0) {
+      reasons.push(`本机侧边栏当前指向（${curUrl || "旧地址"}），与当前管理台存储位置不一致`);
+    }
+    if (pausedOwnerGroups.length > 0) {
+      reasons.push(`本机侧边栏以下档案正处于「手动暂停」：${pausedOwnerGroups.map((x) => `「${x.name}」`).join("、")}`);
+    }
+
+    const needsSync = Boolean(
+      urlMismatch ||
+        missingGroups.length > 0 ||
+        mismatchedLockGroups.length > 0 ||
+        staleArchivedGroups.length > 0
+    );
+
     return {
       installed: true,
       currentServerUrl: curUrl,
+      expectedServerUrl: expectedUrl,
       needsSync,
+      urlMismatch,
       profileCount: profiles.length > 0 ? profiles.length : curUrl ? 1 : 0,
+      missingGroups,
+      staleArchivedGroups,
+      mismatchedLockGroups,
+      duplicateOwnerHashGroups: baseHealth.duplicateOwnerHashGroups,
+      pausedOwnerGroups,
+      reasons,
     };
   } catch {
-    return { installed: false, currentServerUrl: "", needsSync: false, profileCount: 0 };
+    return baseHealth;
   }
 }
 
@@ -315,72 +516,259 @@ async function callBackend(apiPathWithSearch, method = "GET", body = null, cfgSn
 }
 
 /**
- * 家庭组重命名时，若本机已安装侧边栏插件且存在匹配该组组长 Token 的档案，无损同步更新其 label
- * 仅原子修改匹配档案的 label，绝不覆盖其他字段；失败或不存在时静默忽略，永不影响主接口返回。
+ * 将云端/本地所有活跃家庭组的组长档案权威合并同步到本机侧边栏插件 config.json：
+ * - configOnly=true（自动联动模式）：仅在本机已安装插件且指向同一后端地址时静默原子更新 config.json（不覆盖源码，不因本机离线调试篡改云端插件）；
+ * - configOnly=false（显式「同步全部组长档案到本机」）：完整备份旧插件目录 -> 同步最新插件源码 -> 写入权威 config.json -> 刷新 latest-current。
+ *
+ * 关键不变量：
+ * 1. 以服务端权威 ownerBoundAccountHash / ownerBoundAccountLockedByAdmin 为准，修改或清除组长账号锁后本机旧锁/旧脱敏邮箱即时同步；
+ * 2. 自动清理已归档自有家庭组与被重置的旧组长 Token，同时 100% 保留用户手动添加的外部第三方家庭组档案；
+ * 3. 保留既有 proxyUrl、syncIntervalSec、autoCheckUpdates、agreedRules、followActiveAccount 等全部用户偏好。
  */
-async function syncRenamedGroupToHostPlugin(groupId, newName, cfgSnapshot = null) {
-  if (process.env.FAMILY_LEDGER_SKIP_HOST_PLUGIN_SYNC === "1") return;
-  const cleanName = String(newName || "").trim().slice(0, 60);
-  if (!cleanName) return;
+async function syncOwnerProfilesToHostPlugin({
+  serverPort,
+  cfgSnapshot = null,
+  configOnly = false,
+  replacedTokens = [],
+  preferSelectGroupId = "",
+  clearManualPaused = false,
+} = {}) {
+  if (configOnly && process.env.FAMILY_LEDGER_SKIP_HOST_PLUGIN_SYNC === "1") {
+    return { ok: true, synced: false, reason: "skipped_by_env" };
+  }
 
-  const pluginCfgPath = path.join(
-    os.homedir(),
-    ".gemini",
-    "config",
-    "plugins",
-    "agy-family-ledger",
-    "sidecars",
-    "ledger",
-    "config.json"
-  );
-  try {
-    if (!fs.existsSync(pluginCfgPath)) return;
-    // 先完成后端查询拿到权威 ownerMemberToken，再紧邻写盘前重读最新 config.json，避免等待期间覆盖并发写入
-    const groupsRes = await callBackend("/api/admin/groups", "GET", null, cfgSnapshot);
-    const targetGroup = (groupsRes?.groups || []).find((g) => g.id === groupId);
-    const ownerToken = String(targetGroup?.ownerMemberToken || "").trim();
-    if (!ownerToken) return;
+  const cfg = cfgSnapshot || loadConsoleConfig();
+  const targetUrl =
+    cfg.mode === "cloud" && cfg.cloudWorkerUrl
+      ? cfg.cloudWorkerUrl.replace(/\/+$/, "")
+      : `http://127.0.0.1:${serverPort}`;
 
-    if (!fs.existsSync(pluginCfgPath) || fs.lstatSync(pluginCfgPath).isSymbolicLink()) return;
-    const rawText = fs.readFileSync(pluginCfgPath, "utf8").replace(/^\uFEFF/, "");
-    const parsed = rawText.trim() ? JSON.parse(rawText) : null;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+  const dst = getHostPluginDir();
+  const cfgFile = path.join(dst, "sidecars", "ledger", "config.json");
 
-    const cfg = cfgSnapshot || loadConsoleConfig();
-    const expectedCloudUrl =
-      cfg.mode === "cloud" && cfg.cloudWorkerUrl ? cfg.cloudWorkerUrl.replace(/\/+$/, "") : "";
+  if (configOnly) {
+    if (!fs.existsSync(cfgFile)) return { ok: true, synced: false, reason: "plugin_not_installed" };
+    try {
+      if (fs.lstatSync(cfgFile).isSymbolicLink()) return { ok: true, synced: false, reason: "symlink_blocked" };
+    } catch {
+      return { ok: true, synced: false, reason: "stat_failed" };
+    }
+  }
 
-    let changed = false;
-    if (Array.isArray(parsed.profiles)) {
-      for (const p of parsed.profiles) {
-        if (!p || typeof p !== "object") continue;
-        if (String(p.memberToken || "").trim() !== ownerToken) continue;
-        const pUrl = String(p.serverUrl || "").trim().replace(/\/+$/, "");
-        if (expectedCloudUrl && pUrl && !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(pUrl) && pUrl !== expectedCloudUrl) {
-          continue;
-        }
-        if (p.label !== cleanName) {
-          p.label = cleanName;
-          changed = true;
-        }
+  const groupsRes = await callBackend("/api/admin/groups", "GET", null, cfg);
+  const allGroups = Array.isArray(groupsRes?.groups) ? groupsRes.groups : [];
+  const activeGroups = allGroups.filter((g) => g.status !== "archived" && extractGroupOwnerAccounts(g).length > 0);
+  const activeOwnerItems = [];
+  const staleOwnedTokens = new Set();
+  const allKnownOwnedTokens = new Set();
+  for (const g of allGroups) {
+    const accounts = extractGroupOwnerAccounts(g);
+    for (const acc of accounts) {
+      if (acc.memberToken) allKnownOwnedTokens.add(acc.memberToken);
+      if (g.status === "archived" || acc.status !== "active") {
+        if (acc.memberToken) staleOwnedTokens.add(acc.memberToken);
+      } else {
+        activeOwnerItems.push({ group: g, acc, label: formatOwnerProfileLabel(g.name, acc) });
       }
     }
-    if (String(parsed.memberToken || "").trim() === ownerToken && typeof parsed.label === "string" && parsed.label !== cleanName) {
-      parsed.label = cleanName;
-      changed = true;
-    }
-    if (!changed) return;
+  }
+  if (activeOwnerItems.length === 0) {
+    if (configOnly) return { ok: true, synced: false, reason: "no_active_groups" };
+    throw new Error("未找到任何活跃家庭组的组长记录");
+  }
 
-    const payload = JSON.stringify(parsed, null, 2);
-    const tmpFile = `${pluginCfgPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  let prevCfg = {};
+  if (fs.existsSync(cfgFile)) {
+    let parsed;
     try {
-      fs.writeFileSync(tmpFile, payload, "utf8");
-      fs.renameSync(tmpFile, pluginCfgPath);
-    } catch {
-      try {
-        fs.unlinkSync(tmpFile);
-      } catch {}
+      const rawCfg = fs.readFileSync(cfgFile, "utf8").replace(/^\uFEFF/, "");
+      parsed = rawCfg.trim() ? JSON.parse(rawCfg) : {};
+    } catch (parseErr) {
+      if (configOnly) return { ok: false, synced: false, reason: "invalid_config_json" };
+      throw new Error(`本机插件现有 config.json 格式损坏，已中止覆盖以保护原文件：${parseErr?.message || parseErr}`);
     }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      prevCfg = parsed;
+    }
+  }
+
+  const existingProfiles = [];
+  if (Array.isArray(prevCfg.profiles) && prevCfg.profiles.length > 0) {
+    for (const p of prevCfg.profiles) {
+      if (p && p.serverUrl && p.memberToken) existingProfiles.push({ ...p });
+    }
+  } else if (prevCfg.serverUrl && prevCfg.memberToken) {
+    existingProfiles.push({
+      profileId: deriveProfileId(prevCfg.serverUrl, prevCfg.memberToken),
+      serverUrl: String(prevCfg.serverUrl).trim().replace(/\/+$/, ""),
+      memberToken: String(prevCfg.memberToken).trim(),
+      label: prevCfg.label || "",
+      memberName: prevCfg.memberName || "",
+      agreedRules: prevCfg.agreedRules || null,
+      boundAccountHash: prevCfg.boundAccountHash || "",
+      boundAccountMasked: prevCfg.boundAccountMasked || "",
+      targetAccountHash: prevCfg.targetAccountHash || "",
+      joinStageHint: prevCfg.joinStageHint || "",
+      manualPaused: Boolean(prevCfg.manualPaused),
+    });
+  }
+
+  // 自动联动安全门：若控制台是离线调试模式或换了完全不同的云端地址，而本机插件尚无任何档案连向 targetUrl，
+  // 不静默篡改本机正式插件，留给控制台顶部黄色横幅让用户显式一键确认同步。
+  if (configOnly && existingProfiles.length > 0) {
+    const knownTokens = new Set(allKnownOwnedTokens);
+    for (const rt of replacedTokens || []) {
+      if (rt) knownTokens.add(String(rt).trim());
+    }
+    const matchesEndpointOrToken = existingProfiles.some(
+      (p) =>
+        String(p.serverUrl || "").trim().replace(/\/+$/, "") === targetUrl ||
+        knownTokens.has(String(p.memberToken || "").trim())
+    );
+    const isLocalConsole = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(targetUrl);
+    const pluginAllCloud = existingProfiles.every(
+      (p) => !/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(String(p.serverUrl || "").trim())
+    );
+    if (!matchesEndpointOrToken || (isLocalConsole && pluginAllCloud)) {
+      return { ok: true, synced: false, reason: "endpoint_mismatch_guard" };
+    }
+  }
+
+  let backupDir = "";
+  if (!configOnly) {
+    backupDir = backupInstalledPluginDir(dst);
+    copyDirSync(MEMBER_PLUGIN_SRC, dst, { includeConfig: false });
+  }
+
+  const replacedSet = new Set((replacedTokens || []).map((t) => String(t || "").trim()).filter(Boolean));
+  const mergedProfiles = [];
+  const handledTokens = new Set();
+
+  for (const item of activeOwnerItems) {
+    const { acc, label } = item;
+    const token = acc.memberToken;
+    const prevMatch = existingProfiles.find((p) => String(p.memberToken || "").trim() === token) || null;
+    const pid = deriveProfileId(targetUrl, token);
+
+    const serverHash = normalizeAccountHash(acc.boundAccountHash || "");
+    const serverLockedByAdmin = Boolean(acc.boundAccountLockedByAdmin);
+    const prevBoundHash = normalizeAccountHash(prevMatch?.boundAccountHash || "");
+    const prevBoundMasked = String(prevMatch?.boundAccountMasked || "").trim().slice(0, 80);
+
+    // 权威账号锁收敛：以服务端为准（修改锁更新指纹并清空旧脱敏邮箱；清除锁同步清空本地旧锁）
+    let nextBoundHash = "";
+    let nextBoundMasked = "";
+    let nextTargetHash = "";
+    if (serverHash) {
+      nextBoundHash = serverHash;
+      nextBoundMasked = prevBoundHash === serverHash ? prevBoundMasked : "";
+      nextTargetHash = serverLockedByAdmin ? serverHash : "";
+    } else {
+      nextBoundHash = "";
+      nextBoundMasked = "";
+      nextTargetHash = "";
+    }
+
+    mergedProfiles.push({
+      ...(prevMatch && typeof prevMatch === "object" ? prevMatch : {}),
+      profileId: pid,
+      serverUrl: targetUrl,
+      memberToken: token,
+      label,
+      memberName: acc.name || prevMatch?.memberName || (acc.role === "co_owner" ? "组长小号" : "组长"),
+      agreedRules: prevMatch?.agreedRules || null,
+      boundAccountHash: nextBoundHash,
+      boundAccountMasked: nextBoundMasked,
+      targetAccountHash: nextTargetHash,
+      joinStageHint: acc.joinStage || "active",
+      manualPaused: clearManualPaused ? false : Boolean(prevMatch?.manualPaused),
+    });
+    handledTokens.add(token);
+  }
+
+  // 保留用户手动添加的外部第三方家庭组档案，但剔除本控制台已归档/已暂停自有组长与刚重置/降级的旧组长凭证
+  for (const ep of existingProfiles) {
+    const tok = String(ep.memberToken || "").trim();
+    if (!tok || handledTokens.has(tok) || staleOwnedTokens.has(tok) || replacedSet.has(tok)) {
+      continue;
+    }
+    mergedProfiles.push(ep);
+  }
+
+  let selectedId = mergedProfiles.some((p) => p.profileId === prevCfg.selectedViewProfileId)
+    ? prevCfg.selectedViewProfileId
+    : mergedProfiles[0].profileId;
+  if (preferSelectGroupId) {
+    const preferredItem = activeOwnerItems.find(
+      (it) => it.group.id === preferSelectGroupId && it.acc.role === "owner"
+    ) || activeOwnerItems.find((it) => it.group.id === preferSelectGroupId);
+    if (preferredItem?.acc?.memberToken) {
+      const prefPid = deriveProfileId(targetUrl, preferredItem.acc.memberToken);
+      if (mergedProfiles.some((p) => p.profileId === prefPid)) {
+        selectedId = prefPid;
+      }
+    }
+  }
+  const primaryProfile = mergedProfiles.find((p) => p.profileId === selectedId) || mergedProfiles[0];
+
+  const mergedCfg = {
+    proxyUrl: "",
+    syncIntervalSec: 90,
+    autoCheckUpdates: true,
+    ignoredUpdateVersion: "",
+    followActiveAccount: true,
+    ...prevCfg,
+    profiles: mergedProfiles,
+    selectedViewProfileId: selectedId,
+    followActiveAccount: prevCfg.followActiveAccount !== false,
+    // 顶层字段同步镜像当前主档案
+    serverUrl: primaryProfile.serverUrl,
+    memberToken: primaryProfile.memberToken,
+    memberName: primaryProfile.memberName,
+    boundAccountHash: primaryProfile.boundAccountHash || "",
+    boundAccountMasked: primaryProfile.boundAccountMasked || "",
+    targetAccountHash: primaryProfile.targetAccountHash || "",
+    manualPaused: Boolean(primaryProfile.manualPaused),
+  };
+
+  const cfgPayload = JSON.stringify(mergedCfg, null, 2);
+  const cfgTmp = `${cfgFile}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
+    fs.writeFileSync(cfgTmp, cfgPayload, "utf8");
+    fs.renameSync(cfgTmp, cfgFile);
+  } catch (writeErr) {
+    try { fs.unlinkSync(cfgTmp); } catch {}
+    if (configOnly) return { ok: false, synced: false, reason: String(writeErr?.message || writeErr) };
+    throw writeErr;
+  }
+
+  if (!configOnly) {
+    try {
+      const latestDir = path.join(dst, "backups", "latest-current");
+      fs.rmSync(latestDir, { recursive: true, force: true });
+      copyDirSync(dst, latestDir, { includeConfig: true });
+    } catch {}
+  }
+
+  return {
+    ok: true,
+    synced: true,
+    installDir: dst,
+    backupDir,
+    memberName: primaryProfile.memberName,
+    syncedGroupsCount: activeGroups.length,
+    syncedOwnerAccountsCount: activeOwnerItems.length,
+    totalProfilesCount: mergedProfiles.length,
+    removedArchivedCount: staleOwnedTokens.size,
+    groupNames: activeGroups.map((g) => g.name),
+    targetUrl,
+  };
+}
+
+async function syncRenamedGroupToHostPlugin(groupId, newName, cfgSnapshot = null, serverPort = REQUESTED_PORT) {
+  try {
+    await syncOwnerProfilesToHostPlugin({ serverPort, cfgSnapshot, configOnly: true });
   } catch {
     // 非关键联动：静默忽略本机插件缺失或读取异常
   }
@@ -538,150 +926,14 @@ async function buildMemberInviteInfo(memberId, serverPort, groupId = "default") 
  * 将全部活跃家庭组的组长凭证无损合并同步到本机 Antigravity 插件目录：
  * 1. 先完整备份已安装目录至 backups/auto 与 backups/latest-current；
  * 2. 同步最新插件源码（不覆盖 config.json）；
- * 3. 无损合并全部活跃组组长档案进 profiles[]，保留既有 boundAccountMasked、proxyUrl、外部第三方档案等全部用户字段。
+ * 3. 无损合并全部活跃组组长档案进 profiles[]，对齐权威账号锁、剔除已归档自有组并保留外部第三方档案。
  */
-async function installOwnerPluginLocally(serverPort) {
-  const cfg = loadConsoleConfig();
-  const groupsRes = await callBackend("/api/admin/groups", "GET", null, cfg);
-  const activeGroups = (groupsRes.groups || []).filter((g) => g.status !== "archived" && g.ownerMemberToken);
-  if (activeGroups.length === 0) {
-    throw new Error("未找到任何活跃家庭组的组长记录");
-  }
-
-  const targetUrl =
-    cfg.mode === "cloud" && cfg.cloudWorkerUrl
-      ? cfg.cloudWorkerUrl
-      : `http://127.0.0.1:${serverPort}`;
-
-  const dst = path.join(os.homedir(), ".gemini", "config", "plugins", "agy-family-ledger");
-  const cfgFile = path.join(dst, "sidecars", "ledger", "config.json");
-  let prevCfg = {};
-  if (fs.existsSync(cfgFile)) {
-    let parsed;
-    try {
-      const rawCfg = fs.readFileSync(cfgFile, "utf8").replace(/^\uFEFF/, "");
-      parsed = rawCfg.trim() ? JSON.parse(rawCfg) : {};
-    } catch (parseErr) {
-      throw new Error(`本机插件现有 config.json 格式损坏，已中止覆盖以保护原文件：${parseErr?.message || parseErr}`);
-    }
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      prevCfg = parsed;
-    }
-  }
-
-  const backupDir = backupInstalledPluginDir(dst);
-  copyDirSync(MEMBER_PLUGIN_SRC, dst, { includeConfig: false });
-
-  // 汇总已有档案（兼容单配置旧 config.json）
-  const existingProfiles = [];
-  if (Array.isArray(prevCfg.profiles) && prevCfg.profiles.length > 0) {
-    for (const p of prevCfg.profiles) {
-      if (p && p.serverUrl && p.memberToken) existingProfiles.push({ ...p });
-    }
-  } else if (prevCfg.serverUrl && prevCfg.memberToken) {
-    existingProfiles.push({
-      profileId: deriveProfileId(prevCfg.serverUrl, prevCfg.memberToken),
-      serverUrl: String(prevCfg.serverUrl).trim().replace(/\/+$/, ""),
-      memberToken: String(prevCfg.memberToken).trim(),
-      label: prevCfg.label || "",
-      memberName: prevCfg.memberName || "",
-      agreedRules: prevCfg.agreedRules || null,
-      boundAccountHash: prevCfg.boundAccountHash || "",
-      boundAccountMasked: prevCfg.boundAccountMasked || "",
-      targetAccountHash: prevCfg.targetAccountHash || "",
-      joinStageHint: prevCfg.joinStageHint || "",
-      manualPaused: Boolean(prevCfg.manualPaused),
-    });
-  }
-
-  const ownerTokensSet = new Set(activeGroups.map((g) => g.ownerMemberToken));
-  const mergedProfiles = [];
-  const handledTokens = new Set();
-
-  // 先按组序合并所有活跃组长档案（保留既有已锁账号指纹与本地脱敏邮箱显示）
-  for (const g of activeGroups) {
-    const prevMatch =
-      existingProfiles.find((p) => p.memberToken === g.ownerMemberToken) ||
-      (g.id === "default" && existingProfiles.length === 1 && !ownerTokensSet.has(existingProfiles[0].memberToken)
-        ? null
-        : null);
-    const pid = deriveProfileId(targetUrl, g.ownerMemberToken);
-    mergedProfiles.push({
-      ...(prevMatch && typeof prevMatch === "object" ? prevMatch : {}),
-      profileId: pid,
-      serverUrl: targetUrl,
-      memberToken: g.ownerMemberToken,
-      label: g.name || "家庭组",
-      memberName: g.ownerName || prevMatch?.memberName || "组长",
-      agreedRules: prevMatch?.agreedRules || null,
-      boundAccountHash: prevMatch?.boundAccountHash || g.ownerBoundAccountHash || "",
-      boundAccountMasked: prevMatch?.boundAccountMasked || "",
-      targetAccountHash: prevMatch?.targetAccountHash || g.ownerBoundAccountHash || "",
-      joinStageHint: "active",
-      manualPaused: Boolean(prevMatch?.manualPaused),
-    });
-    handledTokens.add(g.ownerMemberToken);
-  }
-
-  // 保留用户此前手动添加的外部第三方家庭组档案（绝不丢失）
-  for (const ep of existingProfiles) {
-    if (!handledTokens.has(ep.memberToken)) {
-      mergedProfiles.push(ep);
-    }
-  }
-
-  const selectedId = mergedProfiles.some((p) => p.profileId === prevCfg.selectedViewProfileId)
-    ? prevCfg.selectedViewProfileId
-    : mergedProfiles[0].profileId;
-  const primaryProfile = mergedProfiles.find((p) => p.profileId === selectedId) || mergedProfiles[0];
-
-  const mergedCfg = {
-    proxyUrl: "",
-    syncIntervalSec: 90,
-    autoCheckUpdates: true,
-    ignoredUpdateVersion: "",
-    followActiveAccount: true,
-    ...prevCfg,
-    profiles: mergedProfiles,
-    selectedViewProfileId: selectedId,
-    followActiveAccount: prevCfg.followActiveAccount !== false,
-    // 顶层字段同步镜像当前主档案
-    serverUrl: primaryProfile.serverUrl,
-    memberToken: primaryProfile.memberToken,
-    memberName: primaryProfile.memberName,
-    boundAccountHash: primaryProfile.boundAccountHash || "",
-    boundAccountMasked: primaryProfile.boundAccountMasked || "",
-    targetAccountHash: primaryProfile.targetAccountHash || "",
-    manualPaused: Boolean(primaryProfile.manualPaused),
-  };
-
-  const cfgPayload = JSON.stringify(mergedCfg, null, 2);
-  const cfgTmp = `${cfgFile}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  try {
-    fs.mkdirSync(path.dirname(cfgFile), { recursive: true });
-    fs.writeFileSync(cfgTmp, cfgPayload, "utf8");
-    fs.renameSync(cfgTmp, cfgFile);
-  } catch (writeErr) {
-    try { fs.unlinkSync(cfgTmp); } catch {}
-    throw writeErr;
-  }
-  // 刷新 latest-current 以便回滚目录保持结构最新
-  try {
-    const latestDir = path.join(dst, "backups", "latest-current");
-    fs.rmSync(latestDir, { recursive: true, force: true });
-    copyDirSync(dst, latestDir, { includeConfig: true });
-  } catch {}
-
-  return {
-    ok: true,
-    installDir: dst,
-    backupDir,
-    memberName: primaryProfile.memberName,
-    syncedGroupsCount: activeGroups.length,
-    totalProfilesCount: mergedProfiles.length,
-    groupNames: activeGroups.map((g) => g.name),
-    targetUrl,
-  };
+async function installOwnerPluginLocally(serverPort, options = {}) {
+  return await syncOwnerProfilesToHostPlugin({
+    serverPort,
+    configOnly: false,
+    clearManualPaused: Boolean(options?.clearManualPaused),
+  });
 }
 
 /**
@@ -1180,7 +1432,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/install-owner-local" && method === "POST") {
-      return sendJson(res, await installOwnerPluginLocally(currentPort));
+      return sendJson(
+        res,
+        await installOwnerPluginLocally(currentPort, {
+          clearManualPaused: Boolean(body?.clearManualPaused),
+        })
+      );
     }
 
     if (pathname === "/api/demo/seed" && method === "POST") {
@@ -1190,18 +1447,80 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname.startsWith("/api/admin/")) {
       const cfg = loadConsoleConfig();
-      const result = await callBackend(`${pathname}${url.search}`, method, body, cfg);
-      const groupRenameMatch = method === "PATCH" ? pathname.match(/^\/api\/admin\/groups\/([^/]+)$/) : null;
-      if (groupRenameMatch && body?.name !== undefined && result?.group?.name) {
-        await syncRenamedGroupToHostPlugin(
-          result.group.id || decodeURIComponent(groupRenameMatch[1]),
-          result.group.name,
-          cfg
-        );
-      } else if (method === "PATCH" && pathname === "/api/admin/settings" && body?.family_name !== undefined && result?.settings?.family_name) {
-        const gid = String(url.searchParams.get("groupId") || "default").trim() || "default";
-        await syncRenamedGroupToHostPlugin(gid, result.settings.family_name, cfg);
+      const memberPatchMatch = method === "PATCH" ? pathname.match(/^\/api\/admin\/members\/([^/]+)$/) : null;
+      const memberDeleteMatch = method === "DELETE" ? pathname.match(/^\/api\/admin\/members\/([^/]+)$/) : null;
+      const targetMemberId = memberPatchMatch
+        ? decodeURIComponent(memberPatchMatch[1])
+        : memberDeleteMatch
+          ? decodeURIComponent(memberDeleteMatch[1])
+          : "";
+      let prevOwnerAccBeforeChange = null;
+      if (targetMemberId) {
+        try {
+          const gid = String(url.searchParams.get("groupId") || "default").trim() || "default";
+          const preGroups = await callBackend("/api/admin/groups", "GET", null, cfg);
+          const preG = (preGroups?.groups || []).find((g) => g.id === gid);
+          if (preG) {
+            prevOwnerAccBeforeChange =
+              extractGroupOwnerAccounts(preG).find((a) => a.id === targetMemberId) || null;
+          }
+        } catch {}
       }
+
+      const result = await callBackend(`${pathname}${url.search}`, method, body, cfg);
+
+      if (method === "GET" && pathname === "/api/admin/groups" && Array.isArray(result?.groups)) {
+        result.hostPluginHealth = inspectOwnerLocalPluginTarget(cfg, currentPort, result.groups);
+        return sendJson(res, result);
+      }
+
+      const groupPatchMatch = method === "PATCH" ? pathname.match(/^\/api\/admin\/groups\/([^/]+)$/) : null;
+      const resultRole = String(result?.member?.role || "");
+      const resultIsOwnerLike = resultRole === "owner" || resultRole === "co_owner";
+      const shouldAutoSyncPlugin =
+        (method === "POST" && pathname === "/api/admin/groups" && Boolean(result?.group?.id)) ||
+        (Boolean(groupPatchMatch) && (body?.name !== undefined || body?.status !== undefined)) ||
+        (method === "PATCH" &&
+          pathname === "/api/admin/settings" &&
+          (body?.family_name !== undefined ||
+            body?.account_isolation_mode !== undefined ||
+            body?.shared_account_hash !== undefined ||
+            body?.lockOwnerAccount === true)) ||
+        (method === "POST" && pathname === "/api/admin/members" && resultIsOwnerLike) ||
+        (Boolean(memberPatchMatch) && (Boolean(prevOwnerAccBeforeChange) || resultIsOwnerLike)) ||
+        (Boolean(memberDeleteMatch) && Boolean(prevOwnerAccBeforeChange));
+
+      const replacedTokens = [];
+      if (prevOwnerAccBeforeChange?.memberToken) {
+        const wasRemovedFromActiveOwners =
+          Boolean(memberDeleteMatch) ||
+          Boolean(body?.rotateToken) ||
+          (Boolean(memberPatchMatch) && (!resultIsOwnerLike || result?.member?.status !== "active"));
+        if (wasRemovedFromActiveOwners) {
+          replacedTokens.push(prevOwnerAccBeforeChange.memberToken);
+        }
+      }
+
+      if (shouldAutoSyncPlugin) {
+        try {
+          const syncOut = await syncOwnerProfilesToHostPlugin({
+            serverPort: currentPort,
+            cfgSnapshot: cfg,
+            configOnly: true,
+            replacedTokens,
+            preferSelectGroupId:
+              method === "POST" && pathname === "/api/admin/groups" ? String(result?.group?.id || "") : "",
+          });
+          if (result && typeof result === "object") {
+            result.hostPluginSynced = Boolean(syncOut?.synced);
+          }
+        } catch {
+          if (result && typeof result === "object") {
+            result.hostPluginSynced = false;
+          }
+        }
+      }
+
       return sendJson(res, result);
     }
 

@@ -343,6 +343,70 @@
     text-underline-offset: 2px;
   }
   .rebind-link-btn:hover { color: #19443E; }
+  .rebind-link-btn.is-owner-danger {
+    color: var(--vermilion);
+    font-weight: 600;
+  }
+  .rebind-link-btn.is-owner-danger:hover { color: #942B1C; }
+  .cfg-profile-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 12px;
+    padding-bottom: 10px;
+    border-bottom: 1px dashed var(--border);
+  }
+  .cfg-profile-head {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--muted);
+  }
+  .cfg-profile-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    background: var(--paper);
+    border: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .cfg-profile-item.is-viewed {
+    border-color: var(--pine);
+    background: #F4FAF8;
+  }
+  .cfg-profile-info {
+    min-width: 0;
+    flex: 1;
+  }
+  .cfg-profile-name {
+    font-weight: 700;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .cfg-profile-meta {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cfg-profile-ops {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .cfg-mini-btn {
+    padding: 2px 7px;
+    font-size: 11.5px;
+    border-radius: 6px;
+  }
   .rebind-confirm-panel {
     margin-top: 6px;
     padding: 8px 9px;
@@ -1541,6 +1605,7 @@
       <span style="color:var(--muted);font-weight:400;" id="cfg-status">未连接</span>
     </summary>
     <div class="details-body">
+      <div class="cfg-profile-list" id="cfg-profile-list" hidden></div>
       <div class="field">
         <label for="inp-add-profile">添加新家庭组绑定码（多组共存，按登录号自动切换）</label>
         <input id="inp-add-profile" placeholder="粘贴另一个家庭组的单行绑定码…"/>
@@ -1665,7 +1730,7 @@ function compareSemverClient(a, b) {
 
 function renderUpdateUi(state) {
   const meta = state?.pluginMeta || {};
-  const curVer = String(meta.version || state?.clientVersion || "1.9.0");
+  const curVer = String(meta.version || state?.clientVersion || "1.10.0");
   const fallbackReleasesUrl = sanitizeGithubUpdateUrl(meta.releasesUrl, DEFAULT_RELEASES_URL);
   const autoCheck = state?.config?.autoCheckUpdates !== false;
   const isOwnerInspecting = Boolean(state?.configured && state?.ownerInspect?.active);
@@ -1905,6 +1970,21 @@ function fmtReset(iso) {
   return "重置于 " + d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
+function fmt5hPctText(weeklySnap, h5Snap) {
+  if (weeklySnap && Number.isFinite(Number(weeklySnap.remainingPct)) && Number(weeklySnap.remainingPct) <= 0.001) {
+    return "周限已满";
+  }
+  if (!h5Snap || h5Snap.remainingPct === null || h5Snap.remainingPct === undefined) return "--";
+  const nowMs = Date.now();
+  const h5ResetMs = h5Snap.resetAt ? Date.parse(h5Snap.resetAt) : NaN;
+  const wCapMs = Number(weeklySnap?.capturedAtMs || 0);
+  const h5CapMs = Number(h5Snap.capturedAtMs || 0);
+  if (Number.isFinite(h5ResetMs) && h5ResetMs < nowMs - 5 * 60_000 && wCapMs > h5CapMs + 5 * 60_000) {
+    return "待刷新";
+  }
+  return pctText(h5Snap.remainingPct);
+}
+
 function fmtShortTime(iso) {
   if (!iso) return "";
   const d = new Date(iso);
@@ -2002,6 +2082,10 @@ const GUARD_ICONS = {
     '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>',
 };
 
+function isOwnerLike(role) {
+  return role === "owner" || role === "co_owner";
+}
+
 function fmtTierLabel(tier) {
   if (tier === "ultra") return "Ultra";
   if (tier === "pro") return "Pro";
@@ -2025,7 +2109,25 @@ function formatQuotaSourceLabel(qs, hasPools) {
     return "水位由组员 " + (qs.reporterName || "已验真成员") + " 接管同步中" + (tStr ? "（" + tStr + "）" : "");
   }
   if (qs.state === "owner_active") {
+    if (qs.reporterRole === "co_owner") {
+      return "水位由组长小号 " + (qs.reporterName || "") + " 实时同步" + (tStr ? "（" + tStr + "）" : "");
+    }
     return "水位由组长实时同步" + (tStr ? "（" + tStr + "）" : "");
+  }
+  if (qs.state === "owner_paused") {
+    const reasonTxt =
+      qs.ownerCollectionStatus === "paused_tier_degraded"
+        ? "组长账号已降档为 Free（可能送中）"
+        : qs.ownerCollectionStatus === "paused_manual"
+          ? "组长已手动暂停"
+          : qs.ownerCollectionStatus === "paused_identity_unavailable"
+            ? "组长本地接口未连通"
+            : "组长已切号暂停";
+    const waitTxt =
+      qs.ownerCollectionStatus === "paused_tier_degraded"
+        ? "等待组长小号或已验真成员接管水位"
+        : "等待已验真成员接管水位";
+    return reasonTxt + " · " + waitTxt + (tStr ? "（上次 " + tStr + "）" : "");
   }
   if (tStr) {
     return "全组离线 · 水位停留在 " + tStr;
@@ -2214,7 +2316,7 @@ function renderOwnerInspectUi(state) {
 
   if (oi.active) {
     const diag = oi.diagnostics || {};
-    const curVer = String(state?.pluginMeta?.version || state?.clientVersion || "1.9.0");
+    const curVer = String(state?.pluginMeta?.version || state?.clientVersion || "1.10.0");
     const mVer = String(diag.lastClientVersion || "").trim();
     const isOutdated = Boolean(mVer && compareSemverClient(mVer, curVer) < 0);
     const verHtml = mVer
@@ -2235,16 +2337,87 @@ function renderOwnerInspectUi(state) {
   return false;
 }
 
+function fmtProfileStateTag(p) {
+  if (p.manualPaused || p.collectionState === "PAUSED_MANUAL") return "手动暂停";
+  if (p.collectionState === "PAUSED_TIER_DEGRADED") return "降档暂停";
+  if (p.isActiveCollector && p.collectionState === "ACTIVE_MATCH") return "采集中";
+  if (p.collectionState === "PENDING_JOIN") return "待入组";
+  if (p.collectionState === "PAUSED_ACCOUNT_MISMATCH") return "切号暂停";
+  if (p.collectionState === "BLOCKED_BY_SERVER") return "受限";
+  return p.isActiveCollector ? "当前号" : "旁观";
+}
+
+function renderCfgProfileList(state) {
+  const listEl = $("cfg-profile-list");
+  if (!listEl) return;
+  const profiles = Array.isArray(state?.multiGroup?.profiles) ? state.multiGroup.profiles : [];
+  if (profiles.length === 0) {
+    listEl.hidden = true;
+    listEl.innerHTML = "";
+    return;
+  }
+  listEl.hidden = false;
+  const rows = profiles
+    .map((p) => {
+      const roleTxt = p.role === "owner" ? "组长" : p.role === "co_owner" ? "组长小号" : p.role === "member" ? "组员" : "";
+      const acctDesc =
+        p.boundAccountMasked ||
+        (p.targetAccountHash ? "指纹 #" + p.targetAccountHash.slice(0, 8) + "…" : "尚未锁号");
+      const stTxt = fmtProfileStateTag(p);
+      const switchBtn = p.isViewed
+        ? ""
+        : '<button type="button" class="cfg-mini-btn" data-cfg-select-profile="' + esc(p.profileId) + '">切看</button>';
+      const rmBtn =
+        '<button type="button" class="cfg-mini-btn danger-soft" data-cfg-remove-profile="' + esc(p.profileId) + '">移除</button>';
+      return (
+        '<div class="cfg-profile-item' + (p.isViewed ? " is-viewed" : "") + '">' +
+        '<div class="cfg-profile-info">' +
+        '<div class="cfg-profile-name">' +
+        '<span class="dot' + (p.isActiveCollector && !p.manualPaused ? " ok" : "") + '"></span>' +
+        "<span>" + esc(p.label || "家庭组") + "</span>" +
+        (roleTxt ? '<span class="peer-tag">' + roleTxt + "</span>" : "") +
+        '<span class="peer-tag">' + esc(stTxt) + "</span>" +
+        "</div>" +
+        '<div class="cfg-profile-meta" title="' + esc(acctDesc) + '">绑定账号：' + esc(acctDesc) + "</div>" +
+        "</div>" +
+        '<div class="cfg-profile-ops">' + switchBtn + rmBtn + "</div>" +
+        "</div>"
+      );
+    })
+    .join("");
+  listEl.innerHTML = '<div class="cfg-profile-head">已接入家庭组档案（' + profiles.length + "）</div>" + rows;
+}
+
 function renderMultiGroupUi(state) {
   const rail = $("profile-rail");
   const otherAlertBar = $("other-group-alert-bar");
   const bystanderBar = $("bystander-bar");
   const mg = state?.multiGroup || null;
   const profiles = Array.isArray(mg?.profiles) ? mg.profiles : [];
+  const isOwnerSingle =
+    profiles.length === 1 &&
+    isOwnerLike(state?.memberView?.role) &&
+    !state?.ownerInspect?.active;
+
+  renderCfgProfileList(state);
 
   if (profiles.length <= 1) {
-    rail.hidden = true;
-    rail.innerHTML = "";
+    if (isOwnerSingle) {
+      const p = profiles[0];
+      const dotCls = p.isActiveCollector && !p.manualPaused ? "dot ok" : "dot";
+      const pctStr = typeof p.geminiWeeklyPct === "number" ? p.geminiWeeklyPct.toFixed(0) + "%" : "--";
+      rail.hidden = false;
+      rail.innerHTML =
+        '<button type="button" class="profile-tab is-viewed" data-select-profile="' + esc(p.profileId) + '" title="' + esc(p.label || "当前家庭组") + '">' +
+        '<span class="' + dotCls + '"></span>' +
+        "<span>" + esc(p.label || "家庭组") + "</span>" +
+        '<span class="profile-tab-pct">' + esc(pctStr) + "</span>" +
+        "</button>" +
+        '<button type="button" class="profile-tab profile-tab-add" id="btn-rail-add-profile" title="添加更多家庭组（多组按登录号自动切换）">+ 添加家庭组</button>';
+    } else {
+      rail.hidden = true;
+      rail.innerHTML = "";
+    }
     otherAlertBar.hidden = true;
     otherAlertBar.innerHTML = "";
     bystanderBar.hidden = true;
@@ -2257,14 +2430,14 @@ function renderMultiGroupUi(state) {
   rail.innerHTML =
     profiles
       .map((p) => {
-        const dotCls = p.isActiveCollector ? "dot ok" : "dot";
+        const dotCls = p.isActiveCollector && !p.manualPaused ? "dot ok" : p.manualPaused ? "dot warn" : "dot";
         const pctStr = typeof p.geminiWeeklyPct === "number" ? p.geminiWeeklyPct.toFixed(0) + "%" : "--";
         const alertDot = p.hasAlert ? '<span class="profile-tab-alert" title="有未读提醒或同步异常"></span>' : "";
         return (
           '<button type="button" class="profile-tab' + (p.isViewed ? " is-viewed" : "") + '"' +
           ' data-select-profile="' + esc(p.profileId) + '"' +
           (profileSwitchBusy ? " disabled" : "") +
-          ' title="' + esc(p.label) + (p.isActiveCollector ? "（当前登录采集中）" : "（点击只读旁观）") + '">' +
+          ' title="' + esc(p.label) + (p.isActiveCollector ? (p.manualPaused ? "（当前登录号 · 手动暂停）" : "（当前登录采集中）") : "（点击只读旁观）") + '">' +
           '<span class="' + dotCls + '"></span>' +
           '<span>' + esc(p.label || "家庭组") + "</span>" +
           '<span class="profile-tab-pct">' + esc(pctStr) + "</span>" +
@@ -2295,18 +2468,31 @@ function renderMultiGroupUi(state) {
   const isBystander = Boolean(mg?.isViewingBystander);
   bystanderBar.hidden = !isBystander;
   if (isBystander) {
+    const activeP = profiles.find((p) => p.profileId === mg?.activeCollectProfileId) || null;
     const qs = state?.memberView?.quotaSource || null;
     const tStr = fmtHHMM(qs?.lastCapturedAtMs);
     let desc = "旁观预览（等待首次同步水位）";
-    if (qs?.state === "member_failover") {
+    if (activeP && activeP.manualPaused) {
+      desc = "旁观预览（注意：当前登录组「" + (activeP.label || "本机号") + "」已手动暂停）";
+    } else if (qs?.state === "member_failover") {
       desc = "旁观预览（组员 " + (qs.reporterName || "已验真成员") + " 接管水位中）";
     } else if (qs?.state === "owner_active") {
-      desc = "旁观预览（组长同步中" + (tStr ? " · " + tStr : "") + "）";
+      desc =
+        "旁观预览（" +
+        (qs.reporterRole === "co_owner" ? "组长小号同步中" : "组长同步中") +
+        (tStr ? " · " + tStr : "") +
+        "）";
+    } else if (qs?.state === "owner_paused") {
+      desc =
+        qs.ownerCollectionStatus === "paused_tier_degraded"
+          ? "旁观预览（组长已降档为 Free · 等待小号或组员接管）"
+          : "旁观预览（组长已切号/暂停 · 等待组员接管）";
     } else if (tStr) {
       desc = "旁观预览（全组离线 · 停留在 " + tStr + "）";
     }
     $("bystander-text").textContent = desc;
     $("btn-follow-active").hidden = !Boolean(mg?.activeCollectProfileId);
+    $("btn-follow-active").textContent = activeP && activeP.manualPaused ? "切回恢复" : "回到当前号";
   }
 }
 
@@ -2329,8 +2515,8 @@ function renderAccountGuardUi(state) {
   }
 
   // 多组模式下正在旁观其他组，且本机当前登录号已在后台正常采集对应家庭组 -> 仅显示上方平和旁观条，不弹切号告警卡
-  // 注意：组长切换预览本组组员真实面板时，不能被旁观短路，必须真实复现被预览组员的守卫态
-  if (!isOwnerInspecting && mg.isViewingBystander && mg.activeCollectProfileId) {
+  // 注意：组长切换预览本组组员真实面板、当前组处于手动暂停或存在跨组冲突时，不能被旁观短路
+  if (!isOwnerInspecting && mg.isViewingBystander && mg.activeCollectProfileId && cs !== "PAUSED_MANUAL" && !ag.accountConflict) {
     bar.hidden = true;
     card.hidden = true;
     return;
@@ -2371,8 +2557,13 @@ function renderAccountGuardUi(state) {
     const boundMasked = ag.boundAccountMasked || "";
     const targetShort = ag.targetAccountHash ? "#" + ag.targetAccountHash.slice(0, 8) + "…" : "";
     const boundDesc = boundMasked || (targetShort ? "指纹 " + targetShort : "家庭组账号");
+    const isOwnerRole = !isOwnerInspecting && isOwnerLike(state?.memberView?.role);
+    const groupLabel = state?.memberView?.pricing?.familyName || "当前家庭组";
 
-    if (ag.currentLoggedIn && curMasked) {
+    if (isOwnerRole && ag.currentLoggedIn && curMasked) {
+      $("acct-card-body").textContent =
+        "检测到当前登录 " + curMasked + "，并非「" + groupLabel + "」的组长账号（" + boundDesc + "），本机统计已自动暂停防混账。如果你切换到了新开的另一个家庭组，请不要覆盖旧组，直接点下方按钮接入新组（或在管理台点击「同步全部组长档案」），之后切号将自动跟随切换。";
+    } else if (ag.currentLoggedIn && curMasked) {
       $("acct-card-body").textContent =
         "检测到当前登录 " + curMasked + "，并非已锁定的家庭组账号（" + boundDesc + "）。你在当前账号下的对话与配额不会计入家庭组看板，下方仍可实时查看全组剩余额度；切回家庭组账号后将自动恢复。";
     } else if (isOwnerInspecting) {
@@ -2384,17 +2575,27 @@ function renderAccountGuardUi(state) {
     }
 
     const actionsEl = $("acct-card-actions");
-    actionsEl.hidden = true;
-    actionsEl.innerHTML = "";
+    if (isOwnerRole && ag.currentLoggedIn) {
+      actionsEl.hidden = false;
+      actionsEl.innerHTML =
+        '<button type="button" class="pine-btn" id="btn-open-add-group-from-guard">接入 / 添加新家庭组</button>';
+    } else {
+      actionsEl.hidden = true;
+      actionsEl.innerHTML = "";
+    }
 
     const rebindBox = $("acct-rebind-box");
-    const canRebind = Boolean(ag.canSelfRebind);
+    const canRebind = Boolean(ag.canSelfRebind && !ag.accountConflict);
     rebindBox.hidden = !canRebind;
     const openRebindBtn = $("btn-open-rebind");
     const confirmRebindBtn = $("btn-confirm-rebind");
     if (openRebindBtn) {
       openRebindBtn.disabled = isOwnerInspecting;
       openRebindBtn.title = isOwnerInspecting ? OWNER_INSPECT_LOCK_TITLE : "";
+      openRebindBtn.className = isOwnerRole ? "rebind-link-btn is-owner-danger" : "rebind-link-btn";
+      openRebindBtn.textContent = isOwnerRole
+        ? "高危：永久覆盖「" + groupLabel + "」的原组长账号（切新家庭组请勿点此）"
+        : "将当前账号改设为我的家庭组账号";
     }
     if (confirmRebindBtn) {
       confirmRebindBtn.disabled = isOwnerInspecting;
@@ -2402,8 +2603,9 @@ function renderAccountGuardUi(state) {
     }
     if (canRebind) {
       $("rebind-confirm-panel").hidden = isOwnerInspecting || !rebindConfirmOpen;
-      $("rebind-confirm-text").textContent =
-        "确认将当前登录账号（" + (curMasked || "当前账号") + "）改设为你的家庭组统计账号吗？切换后将立即清空待传队列并从此刻起算，绝不混入此前对话。";
+      $("rebind-confirm-text").textContent = isOwnerRole
+        ? "注意：此操作会把旧家庭组「" + groupLabel + "」的组长账号永久改为 " + (curMasked || "当前账号") + "！若你只是想管理第二个家庭组，请点「取消」并改用上方「接入 / 添加新家庭组」。仅在原组长号彻底更换时才确认覆盖。"
+        : "确认将当前登录账号（" + (curMasked || "当前账号") + "）改设为你的家庭组统计账号吗？切换后将立即清空待传队列并从此刻起算，绝不混入此前对话。";
     } else {
       rebindConfirmOpen = false;
       $("rebind-confirm-panel").hidden = true;
@@ -2423,6 +2625,29 @@ function renderAccountGuardUi(state) {
     const actionsEl = $("acct-card-actions");
     actionsEl.hidden = false;
     actionsEl.innerHTML = '<button type="button" class="amber-btn" id="btn-resume-manual"' + roAttr + ">恢复统计（从此刻起算）</button>";
+    $("acct-rebind-box").hidden = true;
+    rebindConfirmOpen = false;
+    return;
+  }
+
+  if (cs === "PAUSED_TIER_DEGRADED") {
+    bar.hidden = true;
+    card.hidden = false;
+    card.className = "acct-guard-card is-identity-lost";
+    $("acct-card-ico").innerHTML = ALERT_ICONS.shield;
+    $("acct-card-title").textContent = "账号已降档为 Free · 自动暂停防污染";
+    $("acct-card-badge").textContent = "降档保护";
+    const curMasked = ag.currentAccountMasked || ag.boundAccountMasked || "当前账号";
+    const expTier = fmtTierLabel(ag.expectedPlanTier || state?.memberView?.pricing?.effectivePlanTier || "");
+    const tierNote = expTier ? "本家庭组为 " + expTier + " 付费组，" : "本家庭组为付费组，";
+    $("acct-card-body").textContent =
+      tierNote +
+      "检测到 " +
+      curMasked +
+      " 当前已降档为 Free 个人池（疑似遇到送中降区或订阅失效）。系统已自动暂停本机统计并拦截水位上报，防止个人 Free 额度覆盖全组水位或触发误扣；待账号恢复正常，或切入已配置的组长小号后将自动恢复同步。";
+    const actionsEl = $("acct-card-actions");
+    actionsEl.hidden = false;
+    actionsEl.innerHTML = '<button type="button" id="btn-retry-identity"' + roAttr + ">立即重检账号档位</button>";
     $("acct-rebind-box").hidden = true;
     rebindConfirmOpen = false;
     return;
@@ -2513,6 +2738,9 @@ function renderSyncQueueUi(state) {
   } else if (colState === "PAUSED_MANUAL") {
     cls = "is-pending";
     label = "手动已暂停";
+  } else if (colState === "PAUSED_TIER_DEGRADED") {
+    cls = "is-err";
+    label = "降档已暂停";
   } else if (colState === "PAUSED_IDENTITY_UNAVAILABLE") {
     cls = "is-pending";
     label = "暂停防串号";
@@ -2657,6 +2885,7 @@ function render(state) {
   }
 
   const colState = String(state.accountGuard?.collectionState || "ACTIVE_MATCH");
+  const acctConflict = !isOwnerInspecting ? state.accountGuard?.accountConflict || null : null;
   const mg = state.multiGroup || {};
   if (!state.configured) {
     dot.className = "dot warn";
@@ -2664,6 +2893,9 @@ function render(state) {
   } else if (isOwnerInspecting) {
     dot.className = "dot pine";
     syncText.textContent = "正在预览「" + (oi.targetName || "组员") + "」真实视角 · 本机采集照常运行";
+  } else if (acctConflict) {
+    dot.className = "dot err";
+    syncText.textContent = "多组账号指纹冲突 · 已暂停采集防混账";
   } else if (blocked) {
     dot.className = "dot err";
     syncText.textContent =
@@ -2688,6 +2920,9 @@ function render(state) {
   } else if (colState === "PAUSED_MANUAL") {
     dot.className = "dot warn";
     syncText.textContent = "已手动暂停本机统计";
+  } else if (colState === "PAUSED_TIER_DEGRADED") {
+    dot.className = "dot err";
+    syncText.textContent = "账号已降档为 Free · 已暂停防污染";
   } else if (colState === "PAUSED_IDENTITY_UNAVAILABLE") {
     dot.className = "dot warn";
     syncText.textContent = "本地状态接口未连通 · 已暂停防串号";
@@ -2718,6 +2953,16 @@ function render(state) {
   if (state.configured && oi && oi.error) {
     $("banner-err").classList.add("show");
     $("banner-err-text").textContent = oi.error;
+  }
+
+  if (state.configured && acctConflict) {
+    alertCards.push({
+      level: "critical",
+      icon: "shield",
+      title: "检测到多家庭组账号指纹冲突",
+      badge: "已暂停防混账",
+      body: acctConflict.message || "同一账号指纹被绑定到多个活跃家庭组，已自动暂停采集。请在管理台修正对应组的账号锁后重新同步。",
+    });
   }
 
   if (state.configured && blocked) {
@@ -2781,14 +3026,22 @@ function render(state) {
   const p3Violated = Boolean(ur.poolRestriction?.thirdPartyViolated);
   const fmtLimit = (v) => (Number.isInteger(v) ? v + "%" : v.toFixed(1) + "%");
 
+  const isOwnerLikeSelf = isOwnerLike(mv.role);
+  const isCoOwnerSelf = mv.role === "co_owner";
   $("family-title").textContent = mv.pricing?.familyName || "家庭组额度看板";
-  const selfCleanName = String(mv.name || "").replace(/[（(]我自己[）)]$/, "").trim() || (mv.role === "owner" ? "组长" : "成员");
+  const selfCleanName =
+    String(mv.name || "").replace(/[（(]我自己[）)]$/, "").trim() ||
+    (mv.role === "owner" ? "组长" : isCoOwnerSelf ? "组长小号" : "成员");
   $("member-name-badge").textContent =
     mv.role === "owner"
       ? selfCleanName === "组长" || /[（(]组长[）)]$/.test(selfCleanName)
         ? selfCleanName
         : selfCleanName + "（组长）"
-      : selfCleanName;
+      : isCoOwnerSelf
+        ? /小号|代理组长|组长/.test(selfCleanName)
+          ? selfCleanName
+          : selfCleanName + "（组长小号）"
+        : selfCleanName;
 
   $("my-gem-pct").textContent = (mv.weekSummary?.geminiPct || 0).toFixed(2) + "%";
   $("my-3p-pct").textContent = (mv.weekSummary?.thirdPartyPct || 0).toFixed(2) + "%";
@@ -2799,10 +3052,11 @@ function render(state) {
   const gemSubParts = [];
   const p3SubParts = [];
   let p3LinkedDetail = "";
+  const ownerExemptLabel = isCoOwnerSelf ? "组长小号免计费" : "组长免计费";
   if (isPrepaid) {
-    gemSubParts.push(mv.role === "owner" ? "组长免计费" : yuan(mv.weekSummary?.geminiChargeFen));
-    if (mv.role === "owner") {
-      p3SubParts.push("组长免计费");
+    gemSubParts.push(isOwnerLikeSelf ? ownerExemptLabel : yuan(mv.weekSummary?.geminiChargeFen));
+    if (isOwnerLikeSelf) {
+      p3SubParts.push(ownerExemptLabel);
     } else if (linked3p?.enabled) {
       p3SubParts.push(yuan(mv.weekSummary?.thirdPartyChargeFen));
       p3LinkedDetail =
@@ -2838,8 +3092,8 @@ function render(state) {
   $("my-gem-cell").className = "stat-cell" + (ur.memberCap?.geminiReached ? " warn" : "");
   $("my-3p-cell").className = "stat-cell" + (p3Violated ? " danger" : ur.memberCap?.thirdPartyReached ? " warn" : "");
 
-  $("prepaid-strip").hidden = !isPrepaid || mv.role === "owner";
-  $("tx-details").hidden = !isPrepaid || mv.role === "owner";
+  $("prepaid-strip").hidden = !isPrepaid || isOwnerLikeSelf;
+  $("tx-details").hidden = !isPrepaid || isOwnerLikeSelf;
 
   // 1) 约定外使用 Claude 3P 池（红色强警示）
   if (p3Violated) {
@@ -2858,7 +3112,7 @@ function render(state) {
   }
 
   // 2) 余额用完/欠费（红色强警示）或余额偏低（琥珀提醒）
-  if (isPrepaid && mv.role !== "owner") {
+  if (isPrepaid && !isOwnerLikeSelf) {
     const balEl = $("balance-display");
     balEl.textContent = yuan(mv.balanceFen);
     balEl.className = "balance-val" + (mv.isDepleted ? " depleted" : mv.isLowBalance ? " low" : "");
@@ -2961,9 +3215,9 @@ function render(state) {
     });
   }
 
-  // 5) 组长本人专属告警流（24h 余量回收、成员超上限、误用 3P、低余额与黑洞异常，支持一键「已知晓」）
+  // 5) 组长 / 组长小号专属告警流（24h 余量回收、账号降档、成员超上限、误用 3P、低余额与黑洞异常，支持一键「已知晓」）
   const ownerAlertIds = new Set();
-  if (mv.role === "owner" && !isOwnerInspecting && Array.isArray(mv.ownerAlerts) && mv.ownerAlerts.length > 0) {
+  if (isOwnerLikeSelf && !isOwnerInspecting && Array.isArray(mv.ownerAlerts) && mv.ownerAlerts.length > 0) {
     for (const oa of mv.ownerAlerts.slice(0, 6)) {
       if (!oa || typeof oa !== "object") continue;
       const aid = String(oa.id || "");
@@ -2979,6 +3233,11 @@ function render(state) {
         icon = "clock";
         badge = "余量回收";
         fallbackTitle = "距重置临近且剩余额度充足，可切号回收";
+      } else if (kind === "tier_degraded") {
+        level = "warning";
+        icon = "shield";
+        badge = "账号降档";
+        fallbackTitle = "检测到付费组账号已降档为 Free";
       } else if (kind === "member_cap_reached") {
         level = "warning";
         icon = "triangle";
@@ -3035,7 +3294,7 @@ function render(state) {
   $("usage-rules-card").hidden = !showUsageRulesCard;
   if (showUsageRulesCard) {
     const rVer = Number(mv.pricing?.ruleVersion || 1);
-    const statusLabel = mv.role === "owner" ? "组长视角" : mv.needsRuleConfirm || (rm && rm.mismatch) ? "待确认" : "已确认";
+    const statusLabel = isCoOwnerSelf ? "组长小号视角" : isOwnerLikeSelf ? "组长视角" : mv.needsRuleConfirm || (rm && rm.mismatch) ? "待确认" : "已确认";
     $("usage-rules-ver").textContent = "v" + rVer + " · " + statusLabel;
     const ruleItems = [];
     if (floorPct > 0) {
@@ -3078,12 +3337,12 @@ function render(state) {
   const p35 = mv.pools?.["3p"]?.["5h"];
   $("gem-week-pct").textContent = pctText(gemW?.remainingPct);
   $("gem-week-bar").style.width = (gemW ? Math.max(0, Math.min(100, gemW.remainingPct)) : 0) + "%";
-  $("gem-5h-pct").textContent = pctText(gem5?.remainingPct);
+  $("gem-5h-pct").textContent = fmt5hPctText(gemW, gem5);
   $("gem-reset").textContent = fmtReset(gemW?.resetAt);
 
   $("p3-week-pct").textContent = pctText(p3W?.remainingPct);
   $("p3-week-bar").style.width = (p3W ? Math.max(0, Math.min(100, p3W.remainingPct)) : 0) + "%";
-  $("p3-5h-pct").textContent = pctText(p35?.remainingPct);
+  $("p3-5h-pct").textContent = fmt5hPctText(p3W, p35);
   $("p3-reset").textContent = fmtReset(p3W?.resetAt);
 
   const qsLabel = formatQuotaSourceLabel(mv.quotaSource, Boolean(gemW || p3W));
@@ -3111,9 +3370,18 @@ function render(state) {
     $("peer-list").innerHTML = peers
       .map((p) => {
         const dotCls = p.online ? "dot ok" : "dot";
-        const displayName = String(p.name || "").replace(/[（(]我自己[）)]$/, "").trim() || (p.role === "owner" ? "组长" : "成员");
-        const tag = p.isSelf ? "我" : (p.role === "owner" && displayName !== "组长" ? "组长" : "");
+        const displayName =
+          String(p.name || "").replace(/[（(]我自己[）)]$/, "").trim() ||
+          (p.role === "owner" ? "组长" : p.role === "co_owner" ? "组长小号" : "成员");
+        const tag = p.isSelf
+          ? "我"
+          : p.role === "owner" && displayName !== "组长"
+            ? "组长"
+            : p.role === "co_owner" && !/小号|代理组长/.test(displayName)
+              ? "组长小号"
+              : "";
         const pendingBadge = p.joinStage === "pending_join" ? '<span class="peer-tag">待入组</span>' : "";
+        const degradedBadge = p.collectionStatus === "paused_tier_degraded" ? '<span class="peer-tag warn">降档暂停</span>' : "";
         const capBadge = p.capReached ? '<span class="peer-tag warn">达上限</span>' : "";
         const poolBadge = p.poolViolated ? '<span class="peer-tag danger">误用 3P</span>' : "";
         const h5Parts = [];
@@ -3123,7 +3391,7 @@ function render(state) {
         return (
           '<div class="peer-row">' +
           '<div class="peer-name"><span class="' + dotCls + '"></span><span>' + esc(displayName) + "</span>" +
-          (tag ? '<span class="peer-tag">' + tag + "</span>" : "") + pendingBadge + poolBadge + capBadge +
+          (tag ? '<span class="peer-tag">' + tag + "</span>" : "") + pendingBadge + degradedBadge + poolBadge + capBadge +
           "</div>" +
           '<div class="peer-right"><div class="peer-nums">Gemini ' + Number(p.geminiPct || 0).toFixed(1) + "% · 3P " + Number(p.thirdPartyPct || 0).toFixed(1) + "%</div>" + h5Line + "</div>" +
           "</div>"
@@ -3133,7 +3401,7 @@ function render(state) {
   }
 
   const rcsAll = mv.recentRuleChanges || [];
-  const showStandaloneRuleLog = (!isPrepaid || mv.role === "owner") && rcsAll.length > 0;
+  const showStandaloneRuleLog = (!isPrepaid || isOwnerLikeSelf) && rcsAll.length > 0;
   $("rule-log-details").hidden = !showStandaloneRuleLog;
   if (showStandaloneRuleLog) {
     $("rule-log-count").textContent = rcsAll.length + " 条";
@@ -3147,7 +3415,7 @@ function render(state) {
       .join("");
   }
 
-  if (isPrepaid && mv.role !== "owner") {
+  if (isPrepaid && !isOwnerLikeSelf) {
     const txs = mv.recentTransactions || [];
     const allocs = mv.recentAllocations || [];
     const rcs = mv.recentRuleChanges || [];
@@ -3723,12 +3991,45 @@ $("profile-rail").addEventListener("click", (e) => {
   }
 });
 
+$("cfg-profile-list")?.addEventListener("click", async (e) => {
+  if (latestStateCache?.ownerInspect?.active) return;
+  const selBtn = e.target.closest("[data-cfg-select-profile]");
+  if (selBtn) {
+    const pid = selBtn.getAttribute("data-cfg-select-profile") || "";
+    if (pid) await handleSelectProfile({ profileId: pid });
+    return;
+  }
+  const rmBtn = e.target.closest("[data-cfg-remove-profile]");
+  if (rmBtn) {
+    const pid = rmBtn.getAttribute("data-cfg-remove-profile") || "";
+    if (!pid) return;
+    rmBtn.disabled = true;
+    try {
+      const res = await fetch("/api/profile/remove", {
+        method: "POST",
+        headers: postHeaders(),
+        body: JSON.stringify({ profileId: pid }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        $("banner-err").classList.add("show");
+        $("banner-err-text").textContent = data.error || "移除档案失败";
+        return;
+      }
+      if (data.state) commitState(data.state);
+    } finally {
+      rmBtn.disabled = false;
+    }
+  }
+});
+
 async function setManualPause(paused) {
   if (latestStateCache?.ownerInspect?.active) return;
+  const viewedProfileId = latestStateCache?.multiGroup?.viewedProfileId || "";
   const res = await fetch("/api/pause-toggle", {
     method: "POST",
     headers: postHeaders(),
-    body: JSON.stringify({ paused: Boolean(paused) }),
+    body: JSON.stringify({ paused: Boolean(paused), profileId: viewedProfileId }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data.ok === false) {
@@ -3746,6 +4047,13 @@ $("btn-manual-pause").addEventListener("click", () => {
 
 $("acct-card-actions").addEventListener("click", async (e) => {
   if (latestStateCache?.ownerInspect?.active) return;
+  const openAddBtn = e.target.closest("#btn-open-add-group-from-guard");
+  if (openAddBtn) {
+    $("cfg-details").open = true;
+    $("inp-add-profile")?.focus();
+    $("cfg-details").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    return;
+  }
   const joinBtn = e.target.closest("#btn-check-join-now");
   if (joinBtn) {
     joinBtn.disabled = true;
@@ -3795,11 +4103,17 @@ $("btn-confirm-rebind").addEventListener("click", async () => {
   const btn = $("btn-confirm-rebind");
   btn.disabled = true;
   try {
-    const res = await fetch("/api/rebind-account", { method: "POST", headers: postHeaders(), body: "{}" });
+    const isOwnerRole = isOwnerLike(latestStateCache?.memberView?.role);
+    const res = await fetch("/api/rebind-account", {
+      method: "POST",
+      headers: postHeaders(),
+      body: JSON.stringify({ confirmOwnerRebind: Boolean(isOwnerRole) }),
+    });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || data.ok === false) {
       $("banner-err").classList.add("show");
       $("banner-err-text").textContent = data.error || "换绑账号失败";
+      if (data.state) commitState(data.state);
       return;
     }
     rebindConfirmOpen = false;
